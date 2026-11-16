@@ -195,10 +195,9 @@ Bun 1.4.4, real SQLite:
    unchanged children, then a new parent grant enables controlled child rebind.
    No new child task/quota reset and no silent inheritance.
 3. UI/panel work only after the service contract is stable; the raw nonce is
-
    never a view field.
 
-Not implemented/verified: `watchRecovery` service/RPC/view, delegated child
-rebind, parent cascade transfer, host observation adapter, UI, real host
+Not implemented/verified: delegated child rebind, parent cascade transfer, a
+production verified host observation adapter/runtime tuple, UI, real host
 multiprocess/fault/real-host acceptance. No model force/clear-unknown path is
-exposed.
+exposed; `resume`/`transfer` remain unavailable.
