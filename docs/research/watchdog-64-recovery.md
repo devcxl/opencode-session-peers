@@ -1,11 +1,12 @@
 # #64 responsibility recovery: policy and ledger slice
 
-Status: domain/ledger slice only. Service, private `watchRecovery`
-RPC/view, delegated parent/child rebind, host observation adapter and UI are
-not implemented yet. The model-facing `resume`/`transfer` operations remain
+Status: the controlled ordinary-task service and private `watchRecovery`
+view/prepare/confirm are implemented. Delegated parent/child rebind, a
+production verified host observation adapter, UI and real-host acceptance are
+not implemented. The model-facing `resume`/`transfer` operations remain
 explicitly unavailable. `resume-monitoring` is accepted by the pure gate but
-the ledger refuses it until a verified new observation baseline exists, so a
-paused task is not silently resumed by a changed owner.
+the service and ledger refuse it until a verified new observation baseline
+exists, so a paused task is not silently resumed by a changed owner.
 
 ## Schema 12
 
@@ -131,8 +132,9 @@ coverage come from an optional internal observation adapter. The external
 `view` is read-only and returns no nonce or mutation; it reports the review
 items, the resulting watch state and `missingEvidence` even when recovery is
 not ready. `prepare` returns the raw challenge only through this controlled
-response (plus the private challenge row). `confirm` recomputes fresh
-scope/observation after every await, rechecks the reviewed terms and current
+response (plus the private challenge row). `confirm` re-reads the durable task binding after each await, re-reads the
+location/scope around the observation await and compares scope versions (or
+directory/peerScope when unversioned), rechecks the reviewed terms and current
 task binding, then lets the synchronous ledger transaction repeat the durable
 checks. A successful confirm calls the existing `watchChanged` nudge, whose
 event payload is only `{ at }`.
@@ -144,8 +146,12 @@ is present. A `host_inbox_coverage='live'` adapter is refused; only `exact` is
 usable, and `inboxFrontier` is the next aggregate durable sequence. Host
 enqueue/observer attachment is not part of this transaction: after confirm the
 new owner must attach real monitoring, and an old observer snapshot is not a
-new baseline. Alert transfer remains alert-only; it does not claim automatic
-correction readiness.
+new baseline. The observer is bound to task owner+generation: a transfer
+discards the old session facts (execution/forms/retry/lifecycle/idle/waits)
+before the next sample, `observationFor` immediately refuses an observation
+from the old binding, a late old sample cannot store over the new binding, and
+a paused task is not sampled. Alert transfer remains alert-only; it does not
+claim automatic correction readiness.
 
 ## Tests
 
@@ -168,16 +174,23 @@ Bun 1.4.4, real SQLite:
   strict/digest-bound and live coverage is refused; audit/grant keep only
   `challenge_ref`; limited full review required; schema 11→12 additive
   migration keeps task/grant/stop history.
-- `test/watch-recovery-service.test.ts`: 4 pass — view is read-only and shows
+- `test/watch-recovery-service.test.ts`: 9 pass — view is read-only and shows
   missing evidence; prepare/confirm keep identity/budget, hide the nonce from
   view/audit and keep it only in the private challenge row; paused
   transfer-only stays paused; resume-monitoring is refused; limited is
   unavailable without an observation adapter, refuses live coverage, and with
-  an exact test adapter signs an explicit new grant.
-- `test/watch-recovery-rpc.test.ts`: 3 pass — the narrow external fields; all
+  an exact test adapter signs an explicit new grant; scope-version/scope-value
+  changes and task owner/version changes during an await are stale; closing
+  during an await is refused with real settled tracking; the same activation
+  cannot name itself.
+- `test/watch-recovery-rpc.test.ts`: 4 pass — the narrow external fields; all
   forbidden authority fields refused before a challenge; disabled/unknown
-  session/resume refusal; view/confirm never carry the nonce; payload reader
-  round-trips.
+  session/resume refusal; a fresh scope recheck refuses a moved caller;
+  view/confirm never carry the nonce; payload reader round-trips.
+- `test/watch-recovery-observer.test.ts`: 2 pass — a real observer has trusted
+  old idle facts before transfer; after transfer they are gone, the late old
+  sample cannot seed the new owner, and the new binding starts unknown; a
+  paused transfer is not sampled and has no ready observation.
 - `test/watch-lifecycle.test.ts` includes the `10→11` migration accepting
   another opener already at 12 without downgrading metadata.
 - Targeted (recovery, RPC, lifecycle/shutdown/delegation entry/ledger/executor/
