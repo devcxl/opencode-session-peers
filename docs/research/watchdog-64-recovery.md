@@ -154,6 +154,48 @@ from the old binding, a late old sample cannot store over the new binding, and
 a paused task is not sampled. Alert transfer remains alert-only; it does not
 claim automatic correction readiness.
 
+## Delegated recovery ledger (first checkpoint)
+
+The delegated ledger branch is implemented; its service/RPC wire is not yet.
+It adds additive tables inside unreleased schema 12:
+
+- `watch_delegated_recovery_challenges` / `watch_delegated_recovery_audit`:
+  child same-task rebind. The challenge binds the child old owner/generation/
+  version, parent task/owner/generation/version, current active source grant
+  id/version, target, directory/scope, mode/intent, terms digest, host fence
+  and expiry. The audit records old/new source and derived grants plus the
+  parent binding; it stores `challenge_ref`, never the raw nonce.
+- `watch_parent_cascade_challenges`, `watch_parent_cascade_children`,
+  `watch_parent_cascade_grants`, `watch_parent_cascade_audit` and
+  `watch_parent_cascade_audit_children`: parent cascade. The challenge snapshots
+  the complete affected child set (task/owner/generation/version/watch state,
+  stop closure, source grant id/version/state, derived grant id/version/state)
+  and the complete active source-grant set. Confirmation recomputes both sets
+  and refuses any addition/removal/version change as stale.
+
+Child rebind keeps the original child taskID/goal/target/session, attempt
+budget and episode window. Its new owner must be the current parent owner; the
+active source grant must cover the exact parent/target/mode/location/scope.
+The old child quiescence proof must be closed with no unresolved attempt. On
+confirm the child owner/generation/version change, the old derived grant is
+revoked, the link is rebound to the new source grant, and a limited review signs
+a new source-bound derived grant. Alert mode signs no automatic correction
+grant. The original enrollment request/fingerprint and attempts are not
+rewritten.
+
+Parent cascade requires the parent and every affected child to be really
+quiesced; a missing/stopping proof, pending attempt, or end/completed task
+refuses the whole review. On confirm it revokes the reviewed source and derived
+grants, pauses each unchanged child with a version bump (budget/window kept),
+and gives the parent one explicit new owner plus its own limited correction
+grant when reviewed as limited. It never creates a delegation source for the
+new parent; that still requires a separate controlled delegation grant, after
+which the child same-task rebind can run. An old stop row binds only the old
+owner/generation and cannot be reused for the new generation.
+
+Ordinary recovery still refuses delegated children and parents with live
+delegation links; it never guesses child fields or cascades automatically.
+
 ## Tests
 
 Bun 1.4.4, real SQLite:
@@ -192,6 +234,14 @@ Bun 1.4.4, real SQLite:
   old idle facts before transfer; after transfer they are gone, the late old
   sample cannot seed the new owner, and the new binding starts unknown; a
   paused transfer is not sampled and has no ready observation.
+- `test/watch-delegated-recovery-ledger.test.ts`: 11 pass — fully quiesced
+  parent cascade revokes source/derived grants, pauses unchanged children and
+  keeps budget/window; pending/missing proof refuses; late child/source/parent
+  changes are stale with no mutation; ordinary recovery refuses delegated tasks;
+  new parent source then original-child rebind keeps budget; limited child
+  rebind signs a source-bound derived grant; wrong parent/target/scope/mode/
+  resume, source version change and concurrent second confirmation refuse;
+  schema 11→12 creates the delegated tables additively.
 - `test/watch-lifecycle.test.ts` includes the `10→11` migration accepting
   another opener already at 12 without downgrading metadata.
 - Targeted (recovery, RPC, lifecycle/shutdown/delegation entry/ledger/executor/
@@ -211,7 +261,7 @@ Bun 1.4.4, real SQLite:
 3. UI/panel work only after the service contract is stable; the raw nonce is
    never a view field.
 
-Not implemented/verified: delegated child rebind, parent cascade transfer, a
-production verified host observation adapter/runtime tuple, UI, real host
-multiprocess/fault/real-host acceptance. No model force/clear-unknown path is
+Not implemented/verified: delegated service/RPC wire, a production verified
+host observation adapter/runtime tuple, UI, real host multiprocess/fault/
+real-host acceptance. No model force/clear-unknown path is
 exposed; `resume`/`transfer` remain unavailable.
