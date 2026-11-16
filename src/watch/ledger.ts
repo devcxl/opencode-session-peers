@@ -13,7 +13,7 @@
  * processes can race for the same session without both succeeding.
  */
 
-import { createHash, randomUUID } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import {
   accessSync,
   chmodSync,
@@ -29,6 +29,23 @@ import { dirname, isAbsolute, join, resolve } from "node:path"
 
 import { Database } from "bun:sqlite"
 
+import { correctionTermsDigestFor } from "./correction-terms.ts"
+import {
+  confirmRecovery,
+  LedgerRecoveryFailure,
+  prepareRecovery,
+  RECOVERY_DDL,
+  RECOVERY_REQUIRED_TABLES,
+  recoveryAuditFor,
+  recoveryChallengeFor,
+  REQUIRED_RECOVERY_AUDIT_COLUMNS,
+  REQUIRED_RECOVERY_CHALLENGE_COLUMNS,
+  type RecoveryAuditRecord,
+  type RecoveryChallengeRecord,
+  type RecoveryConfirmInput,
+  type RecoveryLedgerHost,
+  type RecoveryPrepareInput,
+} from "./ledger-recovery.ts"
 import {
   canonicalJson,
   enrollmentFingerprint,
@@ -105,7 +122,14 @@ export type {
   RevokeDelegationGrantInput,
 } from "./ledger-delegation.ts"
 
-export const WATCH_LEDGER_SCHEMA_VERSION = 11
+export type {
+  RecoveryAuditRecord,
+  RecoveryChallengeRecord,
+  RecoveryConfirmInput,
+  RecoveryPrepareInput,
+} from "./ledger-recovery.ts"
+
+export const WATCH_LEDGER_SCHEMA_VERSION = 12
 export const WATCH_LEDGER_PROTOCOL_VERSION = 1
 
 export type WatchLedgerErrorCode =
@@ -397,6 +421,14 @@ export interface WatchLedger {
     readonly generation: number
     readonly ownerActivation: string
   }): LedgerResult<ExecutorStopRecord | null>
+  prepareRecovery(input: RecoveryPrepareInput): LedgerResult<RecoveryChallengeRecord>
+  confirmRecovery(input: RecoveryConfirmInput): LedgerResult<{
+    readonly task: WatchTaskRecord
+    readonly audit: RecoveryAuditRecord
+    readonly changed: boolean
+  }>
+  recoveryAudit(taskID: string): LedgerResult<RecoveryAuditRecord | null>
+  recoveryChallenge(taskID: string): LedgerResult<RecoveryChallengeRecord | null>
   alerts(taskID: string): LedgerResult<WatchAlertsSnapshot>
   upsertAlert(input: UpsertWatchAlertInput): LedgerResult<{
     readonly alert: WatchAlertRecord
@@ -831,7 +863,7 @@ CREATE TABLE IF NOT EXISTS watch_executor_stops (
   PRIMARY KEY (task_id, generation, owner_activation),
   CHECK ((state = 'stopping' AND closed_at IS NULL) OR (state = 'quiesced' AND closed_at IS NOT NULL))
 );
-` + DELEGATION_DDL
+` + DELEGATION_DDL + RECOVERY_DDL
 
 const REQUIRED_TABLES = [
   "meta",
@@ -845,7 +877,11 @@ const REQUIRED_TABLES = [
   "watch_correction_attempts",
   "watch_executor_stops",
   ...DELEGATION_REQUIRED_TABLES,
+  ...RECOVERY_REQUIRED_TABLES,
 ]
+const REQUIRED_SCHEMA11_TABLES = REQUIRED_TABLES.filter(
+  (table) => !RECOVERY_REQUIRED_TABLES.includes(table as (typeof RECOVERY_REQUIRED_TABLES)[number]),
+)
 const REQUIRED_EXECUTOR_STOP_COLUMNS = [
   "task_id",
   "generation",
@@ -857,7 +893,7 @@ const REQUIRED_EXECUTOR_STOP_COLUMNS = [
   "open_attempt_ids",
   "evidence_version",
 ]
-const REQUIRED_SCHEMA10_TABLES = REQUIRED_TABLES.filter((table) => table !== "watch_executor_stops")
+const REQUIRED_SCHEMA10_TABLES = REQUIRED_SCHEMA11_TABLES.filter((table) => table !== "watch_executor_stops")
 const REQUIRED_TASK_COLUMNS = [
   "task_id",
   "ledger_id",
@@ -1042,7 +1078,7 @@ function readAnchor(path: string): LedgerAnchor | undefined {
   ) {
     throw new LedgerFailure("corrupt", "the ledger identity anchor is incomplete")
   }
-  const migratable = schemaVersion === WATCH_LEDGER_SCHEMA_VERSION - 1
+  const migratable = schemaVersion >= 10 && schemaVersion <= WATCH_LEDGER_SCHEMA_VERSION
   if (
     (schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION && !migratable) ||
     protocolVersion !== WATCH_LEDGER_PROTOCOL_VERSION
@@ -1214,11 +1250,13 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
           `identity anchor ledger=${anchor.ledgerId} database=${early.ledgerId}`,
         )
       }
-      const older = early.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION - 1
-      if (!older && early.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION) {
-        throw new LedgerFailure("unsupported_schema", `schema_version=${String(early.schemaVersion)}`)
+      let schema = early.schemaVersion
+      if (schema === undefined || schema < 10 || schema > WATCH_LEDGER_SCHEMA_VERSION) {
+        throw new LedgerFailure("unsupported_schema", `schema_version=${String(schema)}`)
       }
-      for (const table of older ? REQUIRED_SCHEMA10_TABLES : REQUIRED_TABLES) {
+      const requiredTables =
+        schema === 10 ? REQUIRED_SCHEMA10_TABLES : schema === 11 ? REQUIRED_SCHEMA11_TABLES : REQUIRED_TABLES
+      for (const table of requiredTables) {
         if (!tables.has(table)) throw new LedgerFailure("corrupt", `the ledger is missing the ${table} table`)
       }
       assertColumns(db, "watch_tasks", REQUIRED_TASK_COLUMNS)
@@ -1229,10 +1267,14 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
       assertColumns(db, "watch_correction_grants", REQUIRED_CORRECTION_GRANT_COLUMNS)
       assertColumns(db, "watch_correction_challenges", REQUIRED_CORRECTION_CHALLENGE_COLUMNS)
       assertColumns(db, "watch_correction_attempts", REQUIRED_CORRECTION_ATTEMPT_COLUMNS)
-      if (!older) assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
+      if (schema >= 11) assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
       assertColumns(db, "watch_delegation_grants", REQUIRED_DELEGATION_GRANT_COLUMNS)
       assertColumns(db, "watch_delegation_challenges", REQUIRED_DELEGATION_CHALLENGE_COLUMNS)
       assertColumns(db, "watch_delegated_tasks", REQUIRED_DELEGATED_TASK_COLUMNS)
+      if (schema >= 12) {
+        assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
+        assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
+      }
       const mismatch = db
         .query("SELECT COUNT(*) AS n FROM watch_tasks WHERE ledger_id <> ?")
         .get(early.ledgerId) as { n: number }
@@ -1241,12 +1283,34 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
       }
       assertAttemptsIntegrity(db)
       assertDelegationIntegrity(db)
-      if (older) {
+      if (schema === 10) {
         migrateSchema10To11(db, {
           ledgerId: early.ledgerId,
           canonicalPath: path,
+          protocolVersion: early.protocolVersion,
         })
         tables.add("watch_executor_stops")
+        const after = readMetadata(db)
+        // Another opener may have completed both additive steps while this one
+        // waited for the lock. Trust the version it actually reached; never
+        // rerun 10→11 or downgrade the meta row to satisfy an assumption.
+        if (
+          (after.schemaVersion !== 11 && after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION) ||
+          after.ledgerId !== early.ledgerId ||
+          after.canonicalPath !== path
+        ) {
+          throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
+        }
+        assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
+        schema = after.schemaVersion
+      }
+      if (schema === 11) {
+        migrateSchema11To12(db, {
+          ledgerId: early.ledgerId,
+          canonicalPath: path,
+          protocolVersion: early.protocolVersion,
+        })
+        for (const table of RECOVERY_REQUIRED_TABLES) tables.add(table)
         const after = readMetadata(db)
         if (
           after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION ||
@@ -1255,7 +1319,13 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
         ) {
           throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
         }
-        assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
+        assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
+        assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
+        schema = after.schemaVersion
+      }
+      if (schema === WATCH_LEDGER_SCHEMA_VERSION) {
+        assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
+        assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
       }
     }
 
@@ -1369,16 +1439,20 @@ function initializeLedger(db: Database, canonical: string, now: number): void {
  * never rewritten or recreated. Unknown/older schemas are refused before any
  * mutation, and a failed migration rolls back completely.
  */
-function migrateSchema10To11(
+export function migrateSchema10To11(
   db: Database,
-  expected: { readonly ledgerId: string; readonly canonicalPath: string },
+  expected: {
+    readonly ledgerId: string
+    readonly canonicalPath: string
+    readonly protocolVersion: number
+  },
 ): void {
   db.transaction(() => {
     const metadata = readMetadata(db)
-    if (metadata.protocolVersion !== WATCH_LEDGER_PROTOCOL_VERSION) {
+    if (metadata.protocolVersion !== expected.protocolVersion) {
       throw new LedgerFailure(
         "unsupported_schema",
-        `protocol_version=${String(metadata.protocolVersion)}`,
+        `protocol_version changed: ${String(metadata.protocolVersion)}`,
       )
     }
     if (metadata.ledgerId !== expected.ledgerId) {
@@ -1393,7 +1467,7 @@ function migrateSchema10To11(
         `the schema migration canonical path changed: ${String(metadata.canonicalPath)}`,
       )
     }
-    if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
+    if (metadata.schemaVersion === 11 || metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
       // Another opener completed the same additive migration first.
       assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
       return
@@ -1416,6 +1490,46 @@ function migrateSchema10To11(
         CHECK ((state = 'stopping' AND closed_at IS NULL) OR (state = 'quiesced' AND closed_at IS NOT NULL))
       )`)
     assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
+    db.query("UPDATE meta SET value = '11' WHERE key = 'schema_version'").run()
+  }).immediate()
+}
+
+export function migrateSchema11To12(
+  db: Database,
+  expected: {
+    readonly ledgerId: string
+    readonly canonicalPath: string
+    readonly protocolVersion: number
+  },
+): void {
+  db.transaction(() => {
+    const metadata = readMetadata(db)
+    if (metadata.protocolVersion !== expected.protocolVersion) {
+      throw new LedgerFailure("unsupported_schema", `protocol_version changed: ${String(metadata.protocolVersion)}`)
+    }
+    if (metadata.ledgerId !== expected.ledgerId) {
+      throw new LedgerFailure(
+        "ledger_mismatch",
+        `the schema migration ledger id changed: ${String(metadata.ledgerId)}`,
+      )
+    }
+    if (metadata.canonicalPath !== expected.canonicalPath) {
+      throw new LedgerFailure(
+        "ledger_path_mismatch",
+        `the schema migration canonical path changed: ${String(metadata.canonicalPath)}`,
+      )
+    }
+    if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
+      assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
+      assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
+      return
+    }
+    if (metadata.schemaVersion !== 11) {
+      throw new LedgerFailure("unsupported_schema", `schema_version=${String(metadata.schemaVersion)}`)
+    }
+    db.run(RECOVERY_DDL)
+    assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
+    assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
     db.query("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(WATCH_LEDGER_SCHEMA_VERSION))
   }).immediate()
 }
@@ -1509,18 +1623,13 @@ function readMetadata(db: Database): Metadata {
 }
 
 function correctionTermsDigest(task: TaskRow, deployment: string): string {
-  return createHash("sha256")
-    .update(
-      canonicalJson([
-        WATCH_CORRECTION_TERMS,
-        deployment,
-        task.initiator_session_id,
-        task.target_session_id,
-        task.goal,
-        task.generation,
-      ]),
-    )
-    .digest("hex")
+  return correctionTermsDigestFor({
+    initiatorSessionID: task.initiator_session_id,
+    targetSessionID: task.target_session_id,
+    goal: task.goal,
+    generation: task.generation,
+    deployment,
+  })
 }
 
 class SqliteWatchLedger implements WatchLedger {
@@ -1936,6 +2045,26 @@ class SqliteWatchLedger implements WatchLedger {
       const row = this.executorStopRow(taskID, input.generation, owner)
       return row === null ? null : executorStopFromRow(row)
     })
+  }
+
+  prepareRecovery(input: RecoveryPrepareInput): LedgerResult<RecoveryChallengeRecord> {
+    return this.immediate(() => prepareRecovery(this.recoveryHost(), input))
+  }
+
+  confirmRecovery(input: RecoveryConfirmInput): LedgerResult<{
+    readonly task: WatchTaskRecord
+    readonly audit: RecoveryAuditRecord
+    readonly changed: boolean
+  }> {
+    return this.immediate(() => confirmRecovery(this.recoveryHost(), input))
+  }
+
+  recoveryAudit(taskID: string): LedgerResult<RecoveryAuditRecord | null> {
+    return this.read(() => recoveryAuditFor(this.recoveryHost(), taskID))
+  }
+
+  recoveryChallenge(taskID: string): LedgerResult<RecoveryChallengeRecord | null> {
+    return this.read(() => recoveryChallengeFor(this.recoveryHost(), taskID))
   }
 
   alerts(taskID: string): LedgerResult<WatchAlertsSnapshot> {
@@ -3081,6 +3210,16 @@ class SqliteWatchLedger implements WatchLedger {
     }
   }
 
+  private recoveryHost(): RecoveryLedgerHost {
+    return {
+      db: this.db,
+      ledgerId: this.ledgerId,
+      now: () => this.now(),
+      taskRow: (taskID) => this.taskRow(taskID),
+      task: (taskID) => this.task(taskID),
+    }
+  }
+
   private isDelegatedTask(taskID: string): boolean {
     return this.db.query("SELECT 1 AS yes FROM watch_delegated_tasks WHERE task_id = ?").get(taskID) !== null
   }
@@ -3673,6 +3812,7 @@ function versionAtLeast(actual: string, minimum: string): boolean {
 function mapError(error: unknown): { readonly code: WatchLedgerErrorCode; readonly detail: string } {
   if (error instanceof LedgerFailure) return { code: error.code, detail: error.detail }
   if (error instanceof LedgerDelegationFailure) return { code: error.code, detail: error.detail }
+  if (error instanceof LedgerRecoveryFailure) return { code: error.code, detail: error.detail }
   const code = (error as { code?: unknown } | null)?.code
   const text = error instanceof Error ? error.message : String(error)
   if (typeof code === "string") {
