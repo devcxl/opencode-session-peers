@@ -23,6 +23,10 @@ export interface WatchRecoveryRpcDeps {
   readonly watch?: WatchApplication
   readonly sessions: SessionLookup
   readonly directory: string
+  /** Fresh location/scope read; used again after each awaited caller check. */
+  readonly scopeFor?: (
+    sessionID: string,
+  ) => Promise<{ readonly directory: string; readonly peerScope: string } | null>
 }
 
 export async function watchRecoveryRpc(
@@ -34,7 +38,24 @@ export async function watchRecoveryRpc(
   if (!deps.enabled || deps.watch === undefined) {
     return failure("E_WATCH_DISABLED", "Session peers is disabled by configuration.")
   }
-  if (!(await sessionAtLocation(deps.sessions, request.value.sessionID, deps.directory))) {
+  const inScope = async (): Promise<boolean> => {
+    if (!(await sessionAtLocation(deps.sessions, request.value.sessionID, deps.directory))) {
+      return false
+    }
+    if (deps.scopeFor === undefined) return true
+    const scope = await deps.scopeFor(request.value.sessionID)
+    return scope !== null && scope.directory === deps.directory
+  }
+  if (!(await inScope())) {
+    return failure(
+      "E_WATCH_NOT_FOUND",
+      `This location does not serve session "${request.value.sessionID}".`,
+    )
+  }
+  // Re-read the caller's location/scope after the awaits above; a session can
+  // move between checks, and this is also the fresh one-hop foundation for the
+  // delegated source/child branch.
+  if (!(await inScope())) {
     return failure(
       "E_WATCH_NOT_FOUND",
       `This location does not serve session "${request.value.sessionID}".`,

@@ -66,6 +66,15 @@ export default {
       observationMs: config.watch.correctionObservationMs,
       windowMs: config.watch.correctionWindowMs,
     }
+    // The controlled recovery channel reuses this fresh, location-bound scope
+    // read. It is a port, not a cached fact.
+    const recoveryScopeFor = async (sessionID: string) => {
+      if (!(await sessionAtLocation(host.sessions, sessionID, host.location.directory))) return null
+      const scope = await scopeOf(sessionID)
+      return scope === null
+        ? null
+        : { directory: host.location.directory, peerScope: scope.scope }
+    }
     const watch = config.enabled
       ? createWatchApplication({
           ledgerPath: watchLedgerPath(),
@@ -89,17 +98,7 @@ export default {
           // Fresh scope for recovery. No observation adapter is wired: this
           // build has no verified host runtime tuple, so limited/resume stay
           // unavailable instead of trusting contractVersion 1 or caller facts.
-          recoveryPort: () => ({
-            scope: async (sessionID) => {
-              if (!(await sessionAtLocation(host.sessions, sessionID, host.location.directory))) {
-                return null
-              }
-              const scope = await scopeOf(sessionID)
-              return scope === null
-                ? null
-                : { directory: host.location.directory, peerScope: scope.scope }
-            },
-          }),
+          recoveryPort: () => ({ scope: recoveryScopeFor }),
         })
       : undefined
     watchRef = watch
@@ -234,6 +233,7 @@ export default {
             watch,
             sessions: host.sessions,
             directory: host.location.directory,
+            scopeFor: recoveryScopeFor,
           },
           input,
         ),

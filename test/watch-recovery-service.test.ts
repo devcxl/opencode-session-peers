@@ -68,25 +68,45 @@ interface Harness {
   readonly app: WatchApplication
   readonly clock: { value: number }
   readonly changes: { value: number }
-  readonly observe?: RecoveryObservation
   readonly close: () => void
 }
 
-function harness(options: { readonly observe?: RecoveryObservation } = {}): Harness {
+interface HarnessOptions {
+  readonly observe?: RecoveryObservation
+  readonly scopeVersion?: string
+  readonly scopeAfterObserve?: { readonly directory: string; readonly peerScope: string; readonly version?: string } | null
+  readonly onScope?: (call: number) => Promise<void>
+  readonly onObserve?: () => Promise<void>
+  readonly activationID?: string
+}
+
+function harness(options: HarnessOptions = {}): Harness {
   const directory = mkdtempSync(join(tmpdir(), "session-peers-recovery-service-"))
   scratch.push(directory)
   const path = join(directory, "watch-ledger.sqlite3")
   const clock = { value: 1_000 }
   const opened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
   if (!opened.ok) throw new Error(`${opened.code}: ${opened.detail}`)
+  let scopeCalls = 0
   const port: WatchRecoveryPort = {
     async scope(sessionID) {
-      return sessionID === TARGET ? { directory: DIRECTORY, peerScope: SCOPE } : null
+      scopeCalls += 1
+      await options.onScope?.(scopeCalls)
+      if (sessionID !== TARGET) return null
+      if (scopeCalls > 1 && options.scopeAfterObserve !== undefined) {
+        return options.scopeAfterObserve
+      }
+      return {
+        directory: DIRECTORY,
+        peerScope: SCOPE,
+        ...(options.scopeVersion === undefined ? {} : { version: options.scopeVersion }),
+      }
     },
     ...(options.observe === undefined
       ? {}
       : {
           async observe(input) {
+            await options.onObserve?.()
             return input.sessionID === TARGET ? options.observe! : null
           },
         }),
@@ -94,7 +114,7 @@ function harness(options: { readonly observe?: RecoveryObservation } = {}): Harn
   const changes = { value: 0 }
   const app = createWatchApplication({
     ledgerPath: path,
-    activationID: NEW_OWNER,
+    activationID: options.activationID ?? NEW_OWNER,
     now: () => clock.value,
     onChanged: () => {
       changes.value += 1
@@ -106,7 +126,6 @@ function harness(options: { readonly observe?: RecoveryObservation } = {}): Harn
     app,
     clock,
     changes,
-    ...(options.observe === undefined ? {} : { observe: options.observe }),
     close() {
       app.dispose()
       opened.ledger.close()
@@ -436,6 +455,192 @@ describeService("recovery service", () => {
       expect(grant.value.grant.confirmationID).toBe(audit.value.challengeRef)
     } finally {
       exact.close()
+    }
+  })
+
+  test("a scope change during observe refuses prepare without issuing a challenge", async () => {
+    const h = harness({
+      observe: observation(),
+      scopeVersion: "v1",
+      scopeAfterObserve: { directory: DIRECTORY, peerScope: SCOPE, version: "v2" },
+    })
+    try {
+      const task = seed(h.ledger)
+      quiesce(h.ledger, task, h.clock)
+      const prepared = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_STALE", detail: "scope-changed" },
+      })
+      const raw = new Database(h.ledger.path)
+      const rows = raw.query("SELECT COUNT(*) AS n FROM watch_recovery_challenges").get() as { n: number }
+      raw.close()
+      expect(rows.n).toBe(0)
+      expect(h.ledger.show({ taskID: task.taskID, sessionID: TARGET })).toMatchObject({
+        ok: true,
+        value: { ownerActivation: OLD_OWNER, generation: task.generation },
+      })
+    } finally {
+      h.close()
+    }
+  })
+
+  test("a task binding change during the scope await is stale", async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const observed = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const h = harness({
+      onScope: async (call) => {
+        if (call === 1) {
+          entered()
+          await gate
+        }
+      },
+    })
+    try {
+      const task = seed(h.ledger)
+      quiesce(h.ledger, task, h.clock)
+      const pending = h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      await observed
+      const raw = new Database(h.ledger.path)
+      raw.run("UPDATE watch_tasks SET owner_activation = 'act-other', version = version + 1 WHERE task_id = ?", [
+        task.taskID,
+      ])
+      raw.close()
+      release()
+      const result = await pending
+      expect(result).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_STALE", detail: "binding-changed" },
+      })
+      const audit = h.ledger.recoveryAudit(task.taskID)
+      expect(audit).toMatchObject({ ok: true, value: null })
+    } finally {
+      h.close()
+    }
+  })
+
+  test("beginClosing during observe refuses and settled tracks the real call", async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const observed = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const h = harness({
+      observe: observation(),
+      onObserve: async () => {
+        entered()
+        await gate
+      },
+    })
+    try {
+      const task = seed(h.ledger)
+      quiesce(h.ledger, task, h.clock)
+      const pending = h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      await observed
+      const during = await h.app.settled(10)
+      expect(during).toMatchObject({ drained: false, timedOut: true })
+      expect(during.pending).toBeGreaterThan(0)
+      h.app.beginClosing()
+      release()
+      const result = await pending
+      expect(result).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_UNAVAILABLE" } })
+      const after = await h.app.settled(100)
+      expect(after).toMatchObject({ drained: true, timedOut: false, pending: 0 })
+    } finally {
+      h.close()
+    }
+  })
+
+  test("the same activation cannot name itself as the new owner", async () => {
+    const h = harness({ activationID: OLD_OWNER })
+    try {
+      const task = seed(h.ledger)
+      quiesce(h.ledger, task, h.clock)
+      const prepared = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_INVALID" },
+      })
+    } finally {
+      h.close()
+    }
+  })
+
+  test("a task version change during the observe await is stale", async () => {
+    let release!: () => void
+    let entered!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const observed = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const h = harness({
+      observe: observation(),
+      onObserve: async () => {
+        entered()
+        await gate
+      },
+    })
+    try {
+      const task = seed(h.ledger)
+      quiesce(h.ledger, task, h.clock)
+      const pending = h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      await observed
+      const raw = new Database(h.ledger.path)
+      raw.run("UPDATE watch_tasks SET version = version + 1 WHERE task_id = ?", [task.taskID])
+      raw.close()
+      release()
+      const result = await pending
+      expect(result).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_STALE" } })
+      const challenges = new Database(h.ledger.path)
+        .query("SELECT COUNT(*) AS n FROM watch_recovery_challenges")
+        .get() as { n: number }
+      expect(challenges.n).toBe(0)
+    } finally {
+      h.close()
     }
   })
 })

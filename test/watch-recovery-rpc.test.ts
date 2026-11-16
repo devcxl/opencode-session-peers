@@ -305,4 +305,48 @@ describeRpc("recovery RPC", () => {
       h.close()
     }
   })
+
+  test("a fresh scope recheck can refuse a moved/unknown caller", async () => {
+    const h = harness()
+    try {
+      const task = seed(h.ledger)
+      quiesce(h.ledger, task, h.clock)
+      const moved = await watchRecoveryRpc(
+        {
+          enabled: true,
+          watch: h.app,
+          sessions: h.sessions,
+          directory: DIRECTORY,
+          scopeFor: async () => null,
+        },
+        {
+          operation: "view",
+          sessionID: TARGET,
+          taskID: task.taskID,
+          mode: "alert",
+          intent: "transfer-only",
+        },
+      )
+      expect(moved).toMatchObject({ ok: false, failure: { code: "E_WATCH_NOT_FOUND" } })
+      const elsewhere = await watchRecoveryRpc(
+        {
+          enabled: true,
+          watch: h.app,
+          sessions: h.sessions,
+          directory: DIRECTORY,
+          scopeFor: async () => ({ directory: "/tmp/opencode/elsewhere", peerScope: SCOPE }),
+        },
+        {
+          operation: "view",
+          sessionID: TARGET,
+          taskID: task.taskID,
+          mode: "alert",
+          intent: "transfer-only",
+        },
+      )
+      expect(elsewhere).toMatchObject({ ok: false, failure: { code: "E_WATCH_NOT_FOUND" } })
+    } finally {
+      h.close()
+    }
+  })
 })

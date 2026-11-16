@@ -626,7 +626,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         failure: mapLedgerFailure(current.failure?.code ?? "ledger_error", current.failure?.detail ?? "unknown"),
       }
     }
-    const shown = current.ledger.show({ taskID: input.taskID, sessionID: input.callerSessionID })
+    const ledger = current.ledger
+    const shown = ledger.show({ taskID: input.taskID, sessionID: input.callerSessionID })
     if (!shown.ok) return { ok: false, failure: mapLedgerFailure(shown.code, shown.detail) }
     if (shown.value === null) {
       return { ok: false, failure: { code: "E_WATCH_NOT_FOUND", reason: "No recoverable task matches this session." } }
@@ -640,41 +641,86 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         },
       }
     }
-    const first = current.ledger.recoveryFacts(input.taskID)
+    const first = ledger.recoveryFacts(input.taskID)
     if (!first.ok) return { ok: false, failure: mapLedgerFailure(first.code, first.detail) }
+    const firstTask = first.value.task
+    const staleBinding = (): { readonly ok: false; readonly failure: WatchFailure } => ({
+      ok: false,
+      failure: {
+        code: "E_WATCH_STALE",
+        reason: "The task binding changed during the recovery review; no challenge was issued or consumed.",
+        detail: "binding-changed",
+      },
+    })
+    const readBound = ():
+      | { readonly ok: true; readonly facts: RecoveryFacts }
+      | { readonly ok: false; readonly failure: WatchFailure } => {
+      const shown = ledger.show({ taskID: input.taskID, sessionID: input.callerSessionID })
+      if (!shown.ok) return { ok: false, failure: mapLedgerFailure(shown.code, shown.detail) }
+      if (shown.value === null) {
+        return { ok: false, failure: { code: "E_WATCH_NOT_FOUND", reason: "No recoverable task matches this session." } }
+      }
+      const facts = ledger.recoveryFacts(input.taskID)
+      if (!facts.ok) return { ok: false, failure: mapLedgerFailure(facts.code, facts.detail) }
+      const task = facts.value.task
+      if (
+        task.taskID !== firstTask.taskID ||
+        task.initiatorSessionID !== firstTask.initiatorSessionID ||
+        task.targetSessionID !== firstTask.targetSessionID ||
+        task.ownerActivation !== firstTask.ownerActivation ||
+        task.generation !== firstTask.generation
+      ) {
+        return staleBinding()
+      }
+      return { ok: true, facts: facts.value }
+    }
 
     const port = recoveryPortFor()
-    let scope: RecoveryScopeFacts | null = null
-    if (port !== undefined) {
+    const readScope = async (): Promise<RecoveryScopeFacts | null> => {
+      if (port === undefined) return null
       try {
-        scope = await port.scope(first.value.task.targetSessionID)
+        return await port.scope(firstTask.targetSessionID)
       } catch {
-        scope = null
+        return null
       }
     }
+    const scopeBefore = await readScope()
+    if (closing) return { ok: false, failure: closingFailure() }
+    const checkedBefore = readBound()
+    if (!checkedBefore.ok) return checkedBefore
+
     let observation: RecoveryObservation | null = null
     if (port?.observe !== undefined) {
       try {
         observation = await port.observe({
-          sessionID: first.value.task.targetSessionID,
-          taskID: first.value.task.taskID,
+          sessionID: firstTask.targetSessionID,
+          taskID: firstTask.taskID,
         })
       } catch {
         observation = null
       }
     }
     if (closing) return { ok: false, failure: closingFailure() }
+    const checkedAfterObserve = readBound()
+    if (!checkedAfterObserve.ok) return checkedAfterObserve
 
-    // The awaited ports may have taken time: re-read the durable binding rather
-    // than treating the first read as current.
-    const shownAfter = current.ledger.show({ taskID: input.taskID, sessionID: input.callerSessionID })
-    if (!shownAfter.ok) return { ok: false, failure: mapLedgerFailure(shownAfter.code, shownAfter.detail) }
-    if (shownAfter.value === null) {
-      return { ok: false, failure: { code: "E_WATCH_NOT_FOUND", reason: "No recoverable task matches this session." } }
+    const scopeFinal = await readScope()
+    if (closing) return { ok: false, failure: closingFailure() }
+    const checkedAfterScope = readBound()
+    if (!checkedAfterScope.ok) return checkedAfterScope
+    if (!sameRecoveryScope(scopeBefore, scopeFinal)) {
+      return {
+        ok: false,
+        failure: {
+          code: "E_WATCH_STALE",
+          reason: "The current location or plugin scope changed during the recovery review; review it again.",
+          detail: "scope-changed",
+        },
+      }
     }
-    const fresh = current.ledger.recoveryFacts(input.taskID)
-    if (!fresh.ok) return { ok: false, failure: mapLedgerFailure(fresh.code, fresh.detail) }
-    const task = fresh.value.task
+
+    const task = checkedAfterScope.facts.task
+    const scope = scopeFinal
     const host: RecoveryHostFacts = {
       contractVersion: observation?.contractVersion ?? null,
       location: scope?.directory ?? null,
@@ -698,9 +744,9 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       mode: input.mode,
       intent: input.intent,
       ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
-      stop: fresh.value.stop,
-      taskAttemptOpen: fresh.value.attemptOpen,
-      sessionUnresolved: fresh.value.sessionUnresolved,
+      stop: checkedAfterScope.facts.stop,
+      taskAttemptOpen: checkedAfterScope.facts.attemptOpen,
+      sessionUnresolved: checkedAfterScope.facts.sessionUnresolved,
       host,
       directory: scope?.directory ?? null,
       peerScope: scope?.peerScope ?? null,
@@ -709,7 +755,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     })
     return {
       ok: true,
-      value: { ledger: current.ledger, task, facts: fresh.value, scope, observation, host, gate },
+      value: {
+        ledger,
+        task,
+        facts: checkedAfterScope.facts,
+        scope,
+        observation,
+        host,
+        gate,
+      },
     }
   }
 
@@ -2041,6 +2095,14 @@ function invalid(reason: string): WatchFailure {
 
 function unsupported(reason: string): WatchFailure {
   return { code: "E_WATCH_UNSUPPORTED", reason }
+}
+
+function sameRecoveryScope(left: RecoveryScopeFacts | null, right: RecoveryScopeFacts | null): boolean {
+  if (left === null || right === null) return left === right
+  if (left.version !== undefined && right.version !== undefined && left.version !== right.version) {
+    return false
+  }
+  return left.directory === right.directory && left.peerScope === right.peerScope
 }
 
 function recoveryGateFailure(reason: RecoveryStopReason | null): WatchFailure {

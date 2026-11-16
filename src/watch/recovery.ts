@@ -64,6 +64,8 @@ export interface RecoveryObservation
 export interface RecoveryScopeFacts {
   readonly directory: string
   readonly peerScope: string
+  /** Optional freshness token; when both reads carry one they must match. */
+  readonly version?: string
 }
 
 /** The persisted fence subset; it carries no trust or permission flags. */
