@@ -312,13 +312,19 @@ export default {
         observer?.settled(),
         watch?.settled(),
       ])
-      if (stop !== undefined && !stop.quiesced) {
-        warn(`watch executor stopped without a quiescence record: ${stop.reason ?? "unknown reason"}`)
-      }
       const drained =
         (stop === undefined || stop.drained) &&
         (observerSettled === undefined || observerSettled.drained) &&
         (serviceSettled === undefined || serviceSettled.drained)
+      // The executor's close is provisional. Only this internal coordinator,
+      // after every tracked chain is drained, may let the ledger write proof.
+      const final =
+        drained && executor !== undefined
+          ? await executor.finalizeQuiescence({ allDrained: true })
+          : stop
+      if (final !== undefined && !final.quiesced) {
+        warn(`watch executor stopped without a quiescence record: ${final.reason ?? "unknown reason"}`)
+      }
       if (!drained) {
         // Keep the application/ledger handle alive so a late accepted/unknown
         // outcome can still be recorded monotonically. No proof is produced.

@@ -152,8 +152,14 @@ export interface CorrectionExecutor {
   kick(taskID: string): void
   /** Synchronously close the entry, cancel queued work, and track in-flight runs. */
   beginStopping(): void
-  /** Stop and wait bounded for tracked work; the report is evidence, not a user flag. */
+  /** Stop and wait bounded for tracked work; the report is provisional, not global proof. */
   close(options?: ExecutorCloseOptions): Promise<ExecutorStopReport>
+  /**
+   * Internal shutdown coordinator only: after the executor, observer and
+   * application have all reported drained, let the ledger write the quiescence
+   * proof. The boolean is control flow inside the plugin, never model input.
+   */
+  finalizeQuiescence(input: { readonly allDrained: boolean }): Promise<ExecutorStopReport>
   /** Wait for current runs without closing (use in tests/verification). */
   settle(): Promise<void>
   inFlight(): number
@@ -166,6 +172,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
   const touched = new Map<string, { readonly generation: number; readonly ownerActivation: string }>()
   let closing = false
   let barrierError: string | null = null
+  let lastStopReport: ExecutorStopReport | undefined
 
   const beginStopping = (): void => {
     const wasClosing = closing
@@ -558,7 +565,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       stopped: true,
       drained,
       timedOut,
-      quiesced: drained && !timedOut && !unknown && !pending && barrierError === null,
+      quiesced: false,
       inFlightAtStop,
       inventory: "available",
       barrier: barrierError === null ? "stored" : "unavailable",
@@ -572,7 +579,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
             ? "the ledger facts for a tracked task are unavailable"
             : pending
               ? "a tracked task still has an unresolved instruction attempt or receipt"
-              : null),
+              : "executor drain is provisional; global quiescence is not finalized"),
     }
   }
 
@@ -597,16 +604,67 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       beginStopping()
       const timeoutMs = Math.max(1, Math.trunc(closeOptions?.timeoutMs ?? 10_000))
       const drained = await settleWithin(pending, timeoutMs)
-      const report = stopReport(drained, !drained, inFlightAtStop)
-      if (!report.quiesced) return report
-      if (report.tasks.length === 0) return { ...report, proof: "empty" as const }
+      lastStopReport = stopReport(drained, !drained, inFlightAtStop)
+      return lastStopReport
+    },
+    async finalizeQuiescence(input) {
+      const report = lastStopReport
+      if (report === undefined) {
+        return {
+          stopped: true,
+          drained: false,
+          timedOut: false,
+          quiesced: false,
+          inFlightAtStop: 0,
+          inventory: "unavailable",
+          barrier: "unavailable",
+          proof: "none",
+          tasks: [],
+          reason: "the executor has not been closed",
+        }
+      }
+      if (!input.allDrained) {
+        return {
+          ...report,
+          quiesced: false,
+          proof: "none" as const,
+          reason: "global shutdown is not drained",
+        }
+      }
+      if (!report.drained || report.timedOut) {
+        return {
+          ...report,
+          quiesced: false,
+          proof: "none" as const,
+          reason: report.reason ?? "the executor did not drain",
+        }
+      }
+      if (report.inventory !== "available" || report.barrier !== "stored") {
+        return {
+          ...report,
+          quiesced: false,
+          proof: "none" as const,
+          reason: report.reason ?? "the stopping barrier is unavailable",
+        }
+      }
+      if (report.tasks.some((task) => task.status !== "clear")) {
+        return {
+          ...report,
+          quiesced: false,
+          proof: "none" as const,
+          reason: report.reason ?? "a tracked task is not clear",
+        }
+      }
+      if (report.tasks.length === 0) {
+        return { ...report, quiesced: true, proof: "empty" as const, reason: null }
+      }
       for (const task of report.tasks) {
         const completed = options.authority.completeExecutorStop({
           taskID: task.taskID,
           generation: task.generation ?? 0,
           ownerActivation: task.ownerActivation ?? "",
           at: options.now(),
-          inFlightAtStop,
+          inFlightAtStop: report.inFlightAtStop,
         })
         if (!completed.ok) {
           return {
@@ -617,7 +675,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
           }
         }
       }
-      return { ...report, proof: "stored" as const }
+      return { ...report, quiesced: true, proof: "stored" as const, reason: null }
     },
     async settle() {
       await Promise.allSettled([...runs.values()])

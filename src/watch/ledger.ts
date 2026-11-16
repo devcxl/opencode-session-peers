@@ -857,6 +857,7 @@ const REQUIRED_EXECUTOR_STOP_COLUMNS = [
   "open_attempt_ids",
   "evidence_version",
 ]
+const REQUIRED_SCHEMA10_TABLES = REQUIRED_TABLES.filter((table) => table !== "watch_executor_stops")
 const REQUIRED_TASK_COLUMNS = [
   "task_id",
   "ledger_id",
@@ -1197,13 +1198,27 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
       initializeLedger(db, path, options.now?.() ?? Date.now())
     } else {
       const early = readMetadata(db)
-      if (early.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION - 1) {
-        migrateSchema10To11(db)
-        tables.add("watch_executor_stops")
-      } else if (early.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION) {
+      if (early.canonicalPath === undefined) {
+        throw new LedgerFailure("corrupt", "the ledger has no canonical path")
+      }
+      if (early.canonicalPath !== path) {
+        throw new LedgerFailure("ledger_path_mismatch", `stored=${early.canonicalPath} opened=${path}`)
+      }
+      if (early.protocolVersion !== WATCH_LEDGER_PROTOCOL_VERSION) {
+        throw new LedgerFailure("unsupported_schema", `protocol_version=${String(early.protocolVersion)}`)
+      }
+      if (early.ledgerId === undefined) throw new LedgerFailure("corrupt", "the ledger has no ledger id")
+      if (anchor !== undefined && anchor.ledgerId !== early.ledgerId) {
+        throw new LedgerFailure(
+          "ledger_mismatch",
+          `identity anchor ledger=${anchor.ledgerId} database=${early.ledgerId}`,
+        )
+      }
+      const older = early.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION - 1
+      if (!older && early.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION) {
         throw new LedgerFailure("unsupported_schema", `schema_version=${String(early.schemaVersion)}`)
       }
-      for (const table of REQUIRED_TABLES) {
+      for (const table of older ? REQUIRED_SCHEMA10_TABLES : REQUIRED_TABLES) {
         if (!tables.has(table)) throw new LedgerFailure("corrupt", `the ledger is missing the ${table} table`)
       }
       assertColumns(db, "watch_tasks", REQUIRED_TASK_COLUMNS)
@@ -1214,10 +1229,31 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
       assertColumns(db, "watch_correction_grants", REQUIRED_CORRECTION_GRANT_COLUMNS)
       assertColumns(db, "watch_correction_challenges", REQUIRED_CORRECTION_CHALLENGE_COLUMNS)
       assertColumns(db, "watch_correction_attempts", REQUIRED_CORRECTION_ATTEMPT_COLUMNS)
-      assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
+      if (!older) assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
       assertColumns(db, "watch_delegation_grants", REQUIRED_DELEGATION_GRANT_COLUMNS)
       assertColumns(db, "watch_delegation_challenges", REQUIRED_DELEGATION_CHALLENGE_COLUMNS)
       assertColumns(db, "watch_delegated_tasks", REQUIRED_DELEGATED_TASK_COLUMNS)
+      const mismatch = db
+        .query("SELECT COUNT(*) AS n FROM watch_tasks WHERE ledger_id <> ?")
+        .get(early.ledgerId) as { n: number }
+      if (mismatch.n !== 0) {
+        throw new LedgerFailure("ledger_mismatch", "task rows carry a different ledger id")
+      }
+      assertAttemptsIntegrity(db)
+      assertDelegationIntegrity(db)
+      if (older) {
+        migrateSchema10To11(db)
+        tables.add("watch_executor_stops")
+        const after = readMetadata(db)
+        if (
+          after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION ||
+          after.ledgerId !== early.ledgerId ||
+          after.canonicalPath !== path
+        ) {
+          throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
+        }
+        assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
+      }
     }
 
     const metadata = readMetadata(db)
@@ -1333,11 +1369,19 @@ function initializeLedger(db: Database, canonical: string, now: number): void {
 function migrateSchema10To11(db: Database): void {
   db.transaction(() => {
     const metadata = readMetadata(db)
-    if (metadata.schemaVersion !== 10 || metadata.protocolVersion !== WATCH_LEDGER_PROTOCOL_VERSION) {
+    if (metadata.protocolVersion !== WATCH_LEDGER_PROTOCOL_VERSION) {
       throw new LedgerFailure(
         "unsupported_schema",
-        `schema_version=${String(metadata.schemaVersion)} protocol_version=${String(metadata.protocolVersion)}`,
+        `protocol_version=${String(metadata.protocolVersion)}`,
       )
+    }
+    if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
+      // Another opener completed the same additive migration first.
+      assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
+      return
+    }
+    if (metadata.schemaVersion !== 10) {
+      throw new LedgerFailure("unsupported_schema", `schema_version=${String(metadata.schemaVersion)}`)
     }
     db.run(`
       CREATE TABLE IF NOT EXISTS watch_executor_stops (

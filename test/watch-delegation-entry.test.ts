@@ -53,6 +53,7 @@ function stateDirectory(): string {
 interface Loaded {
   readonly host: FakeHost
   readonly rpc: NonNullable<FakeHost["rpcs"][number]>
+  readonly state: string
   readonly unload: () => Promise<void>
 }
 
@@ -88,7 +89,7 @@ async function loaded(): Promise<Loaded> {
   }
   const rpc = host.rpcs[0]
   if (rpc === undefined) throw new Error("the plugin registered no RPC surface")
-  return { host, rpc, async unload() { await dispose?.() } }
+  return { host, rpc, state, async unload() { await dispose?.() } }
 }
 
 function watchDetails(result: Awaited<ReturnType<FakeHost["call"]>>): Record<string, unknown> {
@@ -412,6 +413,40 @@ describeEntry("delegation plugin entry", () => {
       expect(host.interrupts).toEqual([])
     } finally {
       // `unload` already ran in the test body.
+    }
+  })
+
+  test("plugin unload keeps the stop row stopping until observer/service drain, then proves", async () => {
+    const { host, state, unload } = await loaded()
+    try {
+      await enrollParent(host)
+      let release: (() => void) | undefined
+      const hold = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      host.setSessionGetGate(hold)
+      const advancing = host.advance(1_000)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      const unloading = unload()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      const path = join(state, "watch-ledger.sqlite3")
+      const before = new Database(path)
+      const stopping = before.query("SELECT state FROM watch_executor_stops").all() as Array<{ state: string }>
+      before.close()
+      expect(stopping.some((row) => row.state === "stopping")).toBe(true)
+      release?.()
+      await advancing
+      await unloading
+      const after = new Database(path)
+      const rows = after.query("SELECT state, closed_at FROM watch_executor_stops").all() as Array<{
+        state: string
+        closed_at: number | null
+      }>
+      after.close()
+      expect(rows.length).toBeGreaterThan(0)
+      expect(rows.every((row) => row.state === "quiesced" && row.closed_at !== null)).toBe(true)
+    } finally {
+      // The test body awaited unload.
     }
   })
 

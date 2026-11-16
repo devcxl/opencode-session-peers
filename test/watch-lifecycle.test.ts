@@ -219,6 +219,16 @@ async function attempts(ledger: WatchLedger, taskID: string) {
   return snapshot.value.attempts
 }
 
+function downgradeToSchema10(path: string): void {
+  const raw = new Database(path)
+  raw.run("DROP TABLE IF EXISTS watch_executor_stops")
+  raw.run("UPDATE meta SET value = '10' WHERE key = 'schema_version'")
+  raw.close()
+  const anchorPath = join(dirname(path), "watch-ledger.identity.json")
+  const anchor = JSON.parse(readFileSync(anchorPath, "utf8")) as Record<string, unknown>
+  writeFileSync(anchorPath, `${JSON.stringify({ ...anchor, schemaVersion: 10 })}\n`, { mode: 0o600 })
+}
+
 describeLifecycle("executor lifecycle", () => {
   test("a synchronous stop inside the gate prevents the reservation entirely", async () => {
     const clock = { value: 1_000 }
@@ -239,7 +249,9 @@ describeLifecycle("executor lifecycle", () => {
       expect(sent).toHaveLength(0)
       expect(await attempts(ledger, task.taskID)).toHaveLength(0)
       const report = await executor.close({ timeoutMs: 1_000 })
-      expect(report).toMatchObject({ stopped: true, drained: true, timedOut: false, quiesced: true })
+      expect(report).toMatchObject({ stopped: true, drained: true, timedOut: false, quiesced: false, proof: "none" })
+      const finalized = await executor.finalizeQuiescence({ allDrained: true })
+      expect(finalized).toMatchObject({ quiesced: true, proof: "stored" })
     } finally {
       ledger.close()
     }
@@ -268,7 +280,8 @@ describeLifecycle("executor lifecycle", () => {
         stopped: true,
         drained: true,
         timedOut: false,
-        quiesced: true,
+        quiesced: false,
+        proof: "none",
         inFlightAtStop: 1,
         tasks: [
           {
@@ -280,6 +293,8 @@ describeLifecycle("executor lifecycle", () => {
           },
         ],
       })
+      const finalized = await executor.finalizeQuiescence({ allDrained: true })
+      expect(finalized).toMatchObject({ quiesced: true, proof: "stored" })
       expect(await attempts(ledger, task.taskID)).toHaveLength(1)
     } finally {
       ledger.close()
@@ -304,6 +319,10 @@ describeLifecycle("executor lifecycle", () => {
         taskID: task.taskID,
         status: "pending",
         openAttempts: [{ ordinal: 1, phase: "accepted" }],
+      })
+      expect(await executor.finalizeQuiescence({ allDrained: true })).toMatchObject({
+        quiesced: false,
+        proof: "none",
       })
       expect(await attempts(ledger, task.taskID)).toHaveLength(1)
     } finally {
@@ -336,6 +355,10 @@ describeLifecycle("executor lifecycle", () => {
         inFlightAtStop: 1,
       })
       expect(report.reason).toContain("timed out")
+      expect(await executor.finalizeQuiescence({ allDrained: true })).toMatchObject({
+        quiesced: false,
+        proof: "none",
+      })
       expect(await attempts(ledger, task.taskID)).toHaveLength(1)
       release?.()
       await executor.settle()
@@ -577,6 +600,10 @@ describeLifecycle("executor lifecycle", () => {
         proof: "none",
       })
       expect(report.reason).toContain("ledger unavailable")
+      expect(await executor.finalizeQuiescence({ allDrained: true })).toMatchObject({
+        quiesced: false,
+        proof: "none",
+      })
     } finally {
       ledger.close()
     }
@@ -637,6 +664,10 @@ describeLifecycle("executor lifecycle", () => {
         status: "pending",
         openAttempts: [{ ordinal: 1, phase: "accepted" }],
       })
+      expect(await executor.finalizeQuiescence({ allDrained: true })).toMatchObject({
+        quiesced: false,
+        proof: "none",
+      })
     } finally {
       ledger.close()
     }
@@ -652,10 +683,12 @@ describeLifecycle("executor lifecycle", () => {
         drained: true,
         inventory: "available",
         barrier: "stored",
-        quiesced: true,
-        proof: "empty",
+        quiesced: false,
+        proof: "none",
         tasks: [],
       })
+      const finalized = await executor.finalizeQuiescence({ allDrained: true })
+      expect(finalized).toMatchObject({ quiesced: true, proof: "empty", tasks: [] })
     } finally {
       ledger.close()
     }
@@ -748,24 +781,167 @@ describeLifecycle("executor lifecycle", () => {
     }
   })
 
+  test("a schema-10 ledger is fully validated before any migration mutation", () => {
+    const cases: Array<{
+      readonly name: string
+      readonly expected: string
+      readonly mutate: (path: string) => void
+    }> = [
+      {
+        name: "wrong anchor ledger id",
+        expected: "ledger_mismatch",
+        mutate: (path) => {
+          const anchorPath = join(dirname(path), "watch-ledger.identity.json")
+          const anchor = JSON.parse(readFileSync(anchorPath, "utf8")) as Record<string, unknown>
+          writeFileSync(anchorPath, `${JSON.stringify({ ...anchor, ledgerId: "foreign-ledger" })}\n`, { mode: 0o600 })
+        },
+      },
+      {
+        name: "copied canonical path",
+        expected: "ledger_path_mismatch",
+        mutate: (path) => {
+          const raw = new Database(path)
+          raw.run("UPDATE meta SET value = '/tmp/foreign-ledger.sqlite3' WHERE key = 'canonical_path'")
+          raw.close()
+        },
+      },
+      {
+        name: "missing old table",
+        expected: "corrupt",
+        mutate: (path) => {
+          const raw = new Database(path)
+          raw.run("DROP TABLE watch_correction_grants")
+          raw.close()
+        },
+      },
+      {
+        name: "invalid old column",
+        expected: "corrupt",
+        mutate: (path) => {
+          const raw = new Database(path)
+          raw.run("ALTER TABLE watch_reports RENAME COLUMN kind TO kind_changed")
+          raw.close()
+        },
+      },
+      {
+        name: "corrupt delegation source",
+        expected: "corrupt",
+        mutate: (path) => {
+          const raw = new Database(path)
+          raw.run(
+            "UPDATE watch_correction_grants SET source_delegation_grant_id = 'missing-source', source_delegation_grant_version = 1",
+          )
+          raw.close()
+        },
+      },
+    ]
+    for (const entry of cases) {
+      const clock = { value: 1_000 }
+      const ledger = open(clock)
+      try {
+        seed(ledger, clock)
+      } finally {
+        ledger.close()
+      }
+      const path = ledger.path
+      downgradeToSchema10(path)
+      entry.mutate(path)
+      const opened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 1 })
+      expect(opened.ok).toBe(false)
+      if (!opened.ok) expect(String(opened.code)).toBe(entry.expected)
+      const raw = new Database(path)
+      const version = raw.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string }
+      const stopTable = raw
+        .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'watch_executor_stops'")
+        .get() as { name: string } | null
+      raw.close()
+      expect(version.value, entry.name).toBe("10")
+      expect(stopTable, entry.name).toBeNull()
+    }
+  })
+
   test("a schema-10 ledger migrates to 11 in one transaction and keeps history", () => {
     const clock = { value: 1_000 }
     const ledger = open(clock)
     const path = ledger.path
     let taskID = ""
+    let childTaskID = ""
     try {
       const task = seed(ledger, clock)
       taskID = task.taskID
       const current = ledger.show({ taskID: task.taskID, sessionID: "ses_a" })
       if (!current.ok || current.value === null) throw new Error("task missing")
+      const waiting = ledger.report({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: current.value.version,
+        reportId: "migration-wait",
+        kind: "waiting",
+        evidence: {
+          waitKind: "peer",
+          waitFor: "reviewer",
+          reason: "review",
+          reference: "wait-ref",
+          waitID: "migration-wait",
+          waitUntil: 60_000,
+        },
+      })
+      if (!waiting.ok) throw new Error(`${waiting.code}: ${waiting.detail}`)
+      const prepared = ledger.prepareDelegationGrant({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        ownerActivation: "activation-a",
+        expectedVersion: waiting.value.task.version,
+        targetSessionId: "ses_child_mig",
+        mode: "alert",
+        scopeDirectory: "/tmp/opencode/lifecycle",
+        scopePeerScope: "default",
+        at: 2_100,
+      })
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      const confirmed = ledger.confirmDelegationGrant({
+        challenge: prepared.value.challenge,
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        ownerActivation: "activation-a",
+        expectedVersion: prepared.value.expectedVersion,
+        generation: prepared.value.generation,
+        targetSessionId: "ses_child_mig",
+        mode: "alert",
+        scopeDirectory: "/tmp/opencode/lifecycle",
+        scopePeerScope: "default",
+        termsDigest: prepared.value.termsDigest,
+        at: 2_101,
+      })
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      const child = ledger.delegatedEnroll({
+        requestId: "migration-child",
+        initiatorSessionId: "ses_a",
+        targetSessionId: "ses_child_mig",
+        parentTaskId: task.taskID,
+        goal: "preserve the delegated link",
+        mode: "alert",
+        ownerActivation: "activation-a",
+        expectedVersion: waiting.value.task.version,
+        grantId: confirmed.value.grant.grantID,
+        grantVersion: confirmed.value.grant.version,
+        verifiedParentId: "ses_a",
+        verifiedDirectory: "/tmp/opencode/lifecycle",
+        verifiedScope: "default",
+        verifiedScopeSource: "recorded",
+      })
+      if (!child.ok) throw new Error(`${child.code}: ${child.detail}`)
+      childTaskID = child.value.task.taskID
+      const afterWaiting = ledger.show({ taskID: task.taskID, sessionID: "ses_a" })
+      if (!afterWaiting.ok || afterWaiting.value === null) throw new Error("task missing")
       const reserved = ledger.reserveCorrection({
         taskId: task.taskID,
         callerSessionId: "ses_a",
         ownerActivation: "activation-a",
-        expectedVersion: current.value.version,
+        expectedVersion: afterWaiting.value.version,
         generation: task.generation,
         reservationId: "migration-reservation",
-        at: 2_000,
+        at: 2_200,
       })
       if (!reserved.ok) throw new Error(`${reserved.code}: ${reserved.detail}`)
       expect(ledger.correction(task.taskID)).toMatchObject({
@@ -788,7 +964,7 @@ describeLifecycle("executor lifecycle", () => {
     if (!migrated.ok) throw new Error(`${migrated.code}: ${migrated.detail}`)
     try {
       const task = migrated.ledger.show({ taskID, sessionID: "ses_a" })
-      expect(task).toMatchObject({ ok: true, value: { goal: "ship the lifecycle slice" } })
+      expect(task).toMatchObject({ ok: true, value: { goal: "ship the lifecycle slice", taskState: "waiting" } })
       const correction = migrated.ledger.correction(taskID)
       expect(correction).toMatchObject({
         ok: true,
@@ -797,14 +973,59 @@ describeLifecycle("executor lifecycle", () => {
           attempts: [{ reservationID: "migration-reservation", phase: "reserved" }],
         },
       })
+      expect(migrated.ledger.show({ taskID: childTaskID, sessionID: "ses_a" })).toMatchObject({
+        ok: true,
+        value: { goal: "preserve the delegated link" },
+      })
+      expect(migrated.ledger.delegatedTaskLink(childTaskID)).toMatchObject({
+        ok: true,
+        value: { parentTaskID: taskID, targetSessionID: "ses_child_mig" },
+      })
       const inspect = new Database(path)
       const table = inspect
         .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'watch_executor_stops'")
         .get() as { name: string } | null
       expect(table?.name).toBe("watch_executor_stops")
+      const wait = inspect
+        .query("SELECT wait_id FROM watch_reported_waits WHERE task_id = ?")
+        .get(taskID) as { wait_id: string } | null
+      expect(wait?.wait_id).toBe("migration-wait")
+      const episode = inspect
+        .query(
+          "SELECT episode_started_at, episode_deadline_at, episode_observation_ms, episode_window_ms FROM watch_correction_attempts WHERE reservation_id = 'migration-reservation'",
+        )
+        .get() as {
+        episode_started_at: number
+        episode_deadline_at: number
+        episode_observation_ms: number
+        episode_window_ms: number
+      } | null
+      expect(episode).not.toBeNull()
+      expect(episode?.episode_deadline_at).toBe(
+        (episode?.episode_started_at ?? 0) + (episode?.episode_window_ms ?? 0),
+      )
       inspect.close()
     } finally {
       migrated.ledger.close()
     }
+
+    // The database and anchor are separate files. A crash after the DB commit
+    // can leave the anchor at 10; the next open repairs the anchor, never the
+    // database or its history.
+    const migratedAnchor = JSON.parse(readFileSync(anchorPath, "utf8")) as Record<string, unknown>
+    expect(migratedAnchor["schemaVersion"]).toBe(11)
+    writeFileSync(anchorPath, `${JSON.stringify({ ...migratedAnchor, schemaVersion: 10 })}\n`, { mode: 0o600 })
+    const repaired = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
+    if (!repaired.ok) throw new Error(`${repaired.code}: ${repaired.detail}`)
+    try {
+      expect(repaired.ledger.show({ taskID, sessionID: "ses_a" })).toMatchObject({
+        ok: true,
+        value: { goal: "ship the lifecycle slice" },
+      })
+    } finally {
+      repaired.ledger.close()
+    }
+    const repairedAnchor = JSON.parse(readFileSync(anchorPath, "utf8")) as Record<string, unknown>
+    expect(repairedAnchor["schemaVersion"]).toBe(11)
   })
 })
