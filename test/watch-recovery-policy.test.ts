@@ -7,6 +7,7 @@ import { describe, expect, test } from "bun:test"
 
 import type { WatchTaskRecord } from "../src/domain/watch.ts"
 import {
+  readRecoveryIntent,
   readRecoveryMode,
   recoveryGate,
   recoveryTermsDigest,
@@ -43,6 +44,7 @@ function host(overrides: Partial<RecoveryHostFacts> = {}): RecoveryHostFacts {
     bootID: "boot-1",
     incarnation: "inc-1",
     revision: 5,
+    inboxFrontier: 7,
     trusted: true,
     gap: false,
     reason: null,
@@ -59,6 +61,7 @@ function input(overrides: Partial<RecoveryGateInput> = {}): RecoveryGateInput {
     newOwnerActivation: "act-new",
     targetSessionID: "ses_a",
     mode: "alert",
+    intent: "transfer-only",
     stop: { state: "quiesced", ownerActivation: "act-old", generation: 1, closedAt: 2_000 },
     taskAttemptOpen: false,
     sessionUnresolved: false,
@@ -76,7 +79,43 @@ describe("recovery gate", () => {
     const result = recoveryGate(input())
     expect(result.allowed).toBe(true)
     expect(result.stopReason).toBeNull()
+    expect(result.resultingWatchState).toBe("active")
     expect(result.gates.every((gate) => gate.ok)).toBe(true)
+  })
+
+  test("transfer-only preserves a paused watch and never silently resumes it", () => {
+    expect(recoveryGate(input({ task: task({ watchState: "paused" }) }))).toMatchObject({
+      allowed: true,
+      resultingWatchState: "paused",
+    })
+    expect(recoveryGate(input({ task: task({ watchState: "active" }) }))).toMatchObject({
+      allowed: true,
+      resultingWatchState: "active",
+    })
+  })
+
+  test("resume-monitoring needs the verified host baseline and returns active", () => {
+    expect(
+      recoveryGate(
+        input({
+          task: task({ watchState: "paused" }),
+          intent: "resume-monitoring",
+          host: null,
+        }),
+      ),
+    ).toMatchObject({ allowed: false, stopReason: "resume-host-unready" })
+    expect(
+      recoveryGate(
+        input({
+          task: task({ watchState: "paused" }),
+          intent: "resume-monitoring",
+          host: host({ inboxFrontier: null }),
+        }),
+      ),
+    ).toMatchObject({ allowed: false, stopReason: "resume-host-unready" })
+    expect(
+      recoveryGate(input({ task: task({ watchState: "paused" }), intent: "resume-monitoring" })),
+    ).toMatchObject({ allowed: true, resultingWatchState: "active" })
   })
 
   test("allows a paused task but never resurrects an ended or completed one", () => {
@@ -214,10 +253,16 @@ describe("recovery gate", () => {
     ).toMatchObject({ allowed: false, stopReason: "terms-mismatch" })
   })
 
-  test("only the two modes are accepted and there is no force/consent input", () => {
+  test("only the two modes and two intents are accepted and there is no force/consent input", () => {
     expect(readRecoveryMode("alert")).toEqual({ ok: true, value: "alert" })
     expect(readRecoveryMode("limited-correction")).toEqual({ ok: true, value: "limited-correction" })
     expect(readRecoveryMode("force")).toEqual({ ok: false, reason: "mode must be alert or limited-correction" })
+    expect(readRecoveryIntent("transfer-only")).toEqual({ ok: true, value: "transfer-only" })
+    expect(readRecoveryIntent("resume-monitoring")).toEqual({ ok: true, value: "resume-monitoring" })
+    expect(readRecoveryIntent("force")).toEqual({
+      ok: false,
+      reason: "intent must be transfer-only or resume-monitoring",
+    })
   })
 
   test("the terms digest binds the task, old/new owners, versions, scope, mode, deployment and stop closure", () => {
@@ -231,8 +276,14 @@ describe("recovery gate", () => {
       directory: "/tmp/project",
       peerScope: "default",
       mode: "alert" as const,
+      intent: "transfer-only" as const,
       deployment: null,
       stopClosedAt: 2_000,
+      hostContractVersion: null,
+      hostBootID: null,
+      hostIncarnation: null,
+      hostRevision: null,
+      hostInboxFrontier: null,
     }
     const digest = recoveryTermsDigest(base)
     expect(digest).toBe(recoveryTermsDigest({ ...base }))
@@ -241,7 +292,13 @@ describe("recovery gate", () => {
     expect(digest).not.toBe(recoveryTermsDigest({ ...base, expectedTaskVersion: 4 }))
     expect(digest).not.toBe(recoveryTermsDigest({ ...base, directory: "/tmp/other" }))
     expect(digest).not.toBe(recoveryTermsDigest({ ...base, mode: "limited-correction" }))
+    expect(digest).not.toBe(recoveryTermsDigest({ ...base, intent: "resume-monitoring" }))
+    expect(digest).not.toBe(
+      recoveryTermsDigest({ ...base, hostContractVersion: 1, hostBootID: "boot-1" }),
+    )
+    expect(digest).not.toBe(recoveryTermsDigest({ ...base, hostInboxFrontier: 9 }))
     expect(WATCH_RECOVERY_TERMS).toContain("same task")
     expect(WATCH_RECOVERY_TERMS).toContain("no force")
+    expect(WATCH_RECOVERY_TERMS).toContain("transfer-only")
   })
 })

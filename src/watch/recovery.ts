@@ -20,9 +20,12 @@ import {
 } from "../domain/watch.ts"
 
 export const WATCH_RECOVERY_TERMS =
-  "Responsibility recovery keeps the same task, target, session and cumulative three-attempt budget; it does not resume business work or reset the episode. The new owner must be explicitly named and must be the current plugin activation. The old executor must have a real persisted quiescence proof for its owner and generation, with no unresolved attempt or receipt. A timeout, missing/unknown proof, unknown wait, pending message, changed scope/parent/location or stale task version is safe pause only; there is no force, clear-unknown or model consent path. Limited correction additionally requires the verified host observation contract and a new explicit correction review; it is never copied from the old grant."
+  "Responsibility recovery keeps the same task, target, session and cumulative three-attempt budget; it does not resume business work or reset the episode. The new owner must be explicitly named and must be the current plugin activation. The old executor must have a real persisted quiescence proof for its owner and generation, with no unresolved attempt or receipt. A timeout, missing/unknown proof, unknown wait, pending message, changed scope/parent/location or stale task version is safe pause only; there is no force, clear-unknown or model consent path. The reviewed intent is either transfer-only, which preserves a paused watch, or resume-monitoring, which may only return to active from a verified new observation baseline. Limited correction additionally requires the verified host observation contract and a new explicit correction review; it is never copied from the old grant."
 
 export type RecoveryStopState = "missing" | "stopping" | "quiesced"
+
+/** The user's explicit recovery intent; never inferred from a changed owner. */
+export type RecoveryIntent = "transfer-only" | "resume-monitoring"
 
 export interface RecoveryStopFacts {
   readonly state: RecoveryStopState
@@ -39,9 +42,51 @@ export interface RecoveryHostFacts {
   readonly bootID: string | null
   readonly incarnation: string | null
   readonly revision: number | null
+  readonly inboxFrontier: number | null
   readonly trusted: boolean
   readonly gap: boolean
   readonly reason: string | null
+}
+
+/** The persisted fence subset; it carries no trust or permission flags. */
+export interface RecoveryHostFence {
+  readonly contractVersion: 1
+  readonly bootID: string
+  readonly incarnation: string
+  readonly revision: number
+  readonly inboxFrontier: number
+}
+
+export function readRecoveryHostFence(input: {
+  readonly contractVersion: unknown
+  readonly bootID: unknown
+  readonly incarnation: unknown
+  readonly revision: unknown
+  readonly inboxFrontier: unknown
+}): Checked<RecoveryHostFence> {
+  if (input.contractVersion !== 1) {
+    return { ok: false, reason: "host contractVersion must be 1" }
+  }
+  const boot = readIdentifier(input.bootID, "host bootID")
+  if (!boot.ok) return boot
+  const incarnation = readIdentifier(input.incarnation, "host incarnation")
+  if (!incarnation.ok) return incarnation
+  if (!Number.isSafeInteger(input.revision) || (input.revision as number) < 0) {
+    return { ok: false, reason: "host revision must be a non-negative safe integer" }
+  }
+  if (!Number.isSafeInteger(input.inboxFrontier) || (input.inboxFrontier as number) < 0) {
+    return { ok: false, reason: "host inbox frontier must be a non-negative safe integer" }
+  }
+  return {
+    ok: true,
+    value: {
+      contractVersion: 1,
+      bootID: boot.value,
+      incarnation: incarnation.value,
+      revision: input.revision as number,
+      inboxFrontier: input.inboxFrontier as number,
+    },
+  }
 }
 
 export interface RecoveryGateInput {
@@ -52,6 +97,7 @@ export interface RecoveryGateInput {
   readonly newOwnerActivation: string
   readonly targetSessionID: string
   readonly mode: WatchMode
+  readonly intent: RecoveryIntent
   readonly deployment?: "single-host-same-location"
   readonly stop: RecoveryStopFacts
   readonly taskAttemptOpen: boolean
@@ -80,6 +126,7 @@ export type RecoveryGate =
   | "location"
   | "scope"
   | "mode"
+  | "intent"
   | "deployment"
   | "host"
   | "terms"
@@ -94,6 +141,8 @@ export interface RecoveryGateView {
 
 export type RecoveryStopReason =
   | "closing"
+  | "intent-invalid"
+  | "resume-host-unready"
   | "task-ended"
   | "task-completed"
   | "old-owner-mismatch"
@@ -125,11 +174,18 @@ export interface RecoveryGateResult {
   readonly stopReason: RecoveryStopReason | null
   readonly missingEvidence: string | null
   readonly gates: readonly RecoveryGateView[]
+  /** Transfer-only preserves a paused watch; resume-monitoring only returns active. */
+  readonly resultingWatchState: "active" | "paused" | null
 }
 
 export function readRecoveryMode(value: unknown): Checked<WatchMode> {
   if (value === "alert" || value === "limited-correction") return { ok: true, value }
   return { ok: false, reason: "mode must be alert or limited-correction" }
+}
+
+export function readRecoveryIntent(value: unknown): Checked<RecoveryIntent> {
+  if (value === "transfer-only" || value === "resume-monitoring") return { ok: true, value }
+  return { ok: false, reason: "intent must be transfer-only or resume-monitoring" }
 }
 
 export function recoveryTermsDigest(input: {
@@ -142,8 +198,14 @@ export function recoveryTermsDigest(input: {
   readonly directory: string
   readonly peerScope: string
   readonly mode: WatchMode
+  readonly intent: RecoveryIntent
   readonly deployment: "single-host-same-location" | null
   readonly stopClosedAt: number
+  readonly hostContractVersion: number | null
+  readonly hostBootID: string | null
+  readonly hostIncarnation: string | null
+  readonly hostRevision: number | null
+  readonly hostInboxFrontier: number | null
 }): string {
   return createDigest([
     WATCH_RECOVERY_TERMS,
@@ -157,8 +219,14 @@ export function recoveryTermsDigest(input: {
     input.directory,
     input.peerScope,
     input.mode,
+    input.intent,
     input.deployment,
     input.stopClosedAt,
+    input.hostContractVersion,
+    input.hostBootID,
+    input.hostIncarnation,
+    input.hostRevision,
+    input.hostInboxFrontier,
   ])
 }
 
@@ -247,6 +315,56 @@ export function recoveryGate(input: RecoveryGateInput): RecoveryGateResult {
   push("target", targetOk, input.task.targetSessionID, "the same target session")
   if (!targetOk) return stop(gates, "target-mismatch")
 
+  const mode = readRecoveryMode(input.mode)
+  push("mode", mode.ok, mode.ok ? mode.value : mode.reason, "alert or limited-correction")
+  if (!mode.ok) return stop(gates, "mode-invalid")
+
+  const intent = readRecoveryIntent(input.intent)
+  push("intent", intent.ok, intent.ok ? intent.value : intent.reason, "transfer-only or resume-monitoring")
+  if (!intent.ok) return stop(gates, "intent-invalid")
+
+  const host = input.host
+  const hostContract =
+    host !== null &&
+    host.contractVersion === 1 &&
+    host.bootID !== null &&
+    host.incarnation !== null &&
+    host.revision !== null &&
+    host.inboxFrontier !== null
+  const requireHost =
+    input.mode === "limited-correction" ||
+    (intent.value === "resume-monitoring" && input.task.watchState === "paused")
+  if (requireHost) {
+    push(
+      "host",
+      hostContract,
+      host === null
+        ? "missing"
+        : `v${host.contractVersion ?? "?"}/${host.bootID ?? "?"}/${host.incarnation ?? "?"}/${host.revision ?? "?"}/${host.inboxFrontier ?? "?"}`,
+      "host observation contractVersion 1 with boot/incarnation/revision/inbox frontier",
+    )
+    if (!hostContract) {
+      return stop(
+        gates,
+        input.mode === "limited-correction" ? "host-contract-missing" : "resume-host-unready",
+      )
+    }
+    push("host", host.trusted, host.trusted ? "trusted" : "untrusted", "a trusted host snapshot")
+    if (!host.trusted) return stop(gates, "host-untrusted")
+    push("host", !host.gap, host.gap ? "gap" : "continuous", "a continuous snapshot without gap/overflow")
+    if (host.gap) return stop(gates, "host-gap")
+  }
+
+  if (input.mode === "limited-correction") {
+    push(
+      "deployment",
+      input.deployment === "single-host-same-location",
+      input.deployment ?? "unknown",
+      "the explicit single-host-same-location declaration",
+    )
+    if (input.deployment !== "single-host-same-location") return stop(gates, "deployment-required")
+  }
+
   const locationOk = input.directory !== null && input.host?.location === input.directory
   push(
     "location",
@@ -267,46 +385,22 @@ export function recoveryGate(input: RecoveryGateInput): RecoveryGateResult {
   if (input.peerScope === null || input.host?.peerScope == null) return stop(gates, "scope-unknown")
   if (!scopeOk) return stop(gates, "scope-mismatch")
 
-  const mode = readRecoveryMode(input.mode)
-  push("mode", mode.ok, mode.ok ? mode.value : mode.reason, "alert or limited-correction")
-  if (!mode.ok) return stop(gates, "mode-invalid")
-
-  if (input.mode === "limited-correction") {
-    push(
-      "deployment",
-      input.deployment === "single-host-same-location",
-      input.deployment ?? "unknown",
-      "the explicit single-host-same-location declaration",
-    )
-    if (input.deployment !== "single-host-same-location") return stop(gates, "deployment-required")
-
-    const host = input.host
-    const hostContract =
-      host !== null &&
-      host.contractVersion === 1 &&
-      host.bootID !== null &&
-      host.incarnation !== null &&
-      host.revision !== null
-    push(
-      "host",
-      hostContract,
-      host === null ? "missing" : `v${host.contractVersion ?? "?"}/${host.bootID ?? "?"}/${host.incarnation ?? "?"}/${host.revision ?? "?"}`,
-      "host observation contractVersion 1 with boot/incarnation/revision",
-    )
-    if (!hostContract) return stop(gates, "host-contract-missing")
-    push("host", host.trusted, host.trusted ? "trusted" : "untrusted", "a trusted host snapshot")
-    if (!host.trusted) return stop(gates, "host-untrusted")
-    push("host", !host.gap, host.gap ? "gap" : "continuous", "a continuous snapshot without gap/overflow")
-    if (host.gap) return stop(gates, "host-gap")
-  }
-
   if (input.expectedTermsDigest !== undefined) {
     const termsOk = input.termsDigest === input.expectedTermsDigest
     push("terms", termsOk, termsOk ? "current" : "changed", "the reviewed recovery terms")
     if (!termsOk) return stop(gates, "terms-mismatch")
   }
 
-  return { allowed: true, stopReason: null, missingEvidence: null, gates }
+  return {
+    allowed: true,
+    stopReason: null,
+    missingEvidence: null,
+    gates,
+    resultingWatchState:
+      input.intent === "resume-monitoring" || input.task.watchState === "active"
+        ? "active"
+        : "paused",
+  }
 }
 
 function stop(gates: readonly RecoveryGateView[], reason: RecoveryStopReason): RecoveryGateResult {
@@ -315,5 +409,6 @@ function stop(gates: readonly RecoveryGateView[], reason: RecoveryStopReason): R
     stopReason: reason,
     missingEvidence: gates.find((gate) => !gate.ok)?.reason ?? null,
     gates,
+    resultingWatchState: null,
   }
 }
