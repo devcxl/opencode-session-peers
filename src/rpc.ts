@@ -91,6 +91,7 @@ import type { Rpc } from "@opencode/plugin"
 
 import { watchChangedEvent, watchGrantRpcMethod, watchRpcMethod } from "./watch/contract.ts"
 import { watchDelegationRpcMethod, watchDelegationViewRpcMethod } from "./watch/delegation-contract.ts"
+import { watchRecoveryRpcMethod } from "./watch/recovery-contract.ts"
 
 export {
   readWatchGrantPayload,
@@ -121,6 +122,15 @@ export type {
   WatchDelegationFailure,
   WatchDelegationView,
 } from "./watch/delegation-view.ts"
+
+export {
+  readWatchRecoveryPayload,
+  WATCH_RECOVERY_UNAVAILABLE_REASON,
+  watchRecoveryRpcMethod,
+  type RecoveryChallengeView,
+  type RecoveryReviewView,
+  type WatchRecoveryPayload,
+} from "./watch/recovery-contract.ts"
 export const SESSION_PEERS_RPC_ID = "session-peers.v1"
 
 /** One peer, as the view reads it. */
@@ -217,6 +227,7 @@ export const SESSION_PEERS_RPC = {
     watchGrant: watchGrantRpcMethod,
     watchDelegation: watchDelegationRpcMethod,
     watchDelegationView: watchDelegationViewRpcMethod,
+    watchRecovery: watchRecoveryRpcMethod,
   },
   events: {
     changed: {

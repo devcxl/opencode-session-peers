@@ -408,7 +408,7 @@ const controlSchema = {
   required: ["enabled", "reason"],
 } as const
 
-const capabilitySchema = {
+export const capabilitySchema = {
   type: "object",
   additionalProperties: false,
   properties: {
@@ -445,7 +445,7 @@ const capabilitySchema = {
   ],
 } as const
 
-const controlsSchema = {
+export const controlsSchema = {
   type: "object",
   additionalProperties: false,
   properties: {
@@ -486,7 +486,7 @@ const ledgerSchema = {
   ],
 } as const
 
-const failureSchema = {
+export const failureSchema = {
   type: "object",
   additionalProperties: false,
   properties: {
@@ -1641,5 +1641,6 @@ export {
   readAlerts as readWatchAlertsView,
   readCapability as readWatchCapabilityView,
   readControls as readWatchControlsView,
+  readFailure as readWatchFailureView,
   readTask as readWatchTaskView,
 }

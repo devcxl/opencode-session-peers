@@ -85,6 +85,7 @@ export interface RecoveryPrepareInput {
   readonly hostIncarnation?: string
   readonly hostRevision?: number
   readonly hostInboxFrontier?: number
+  readonly hostInboxCoverage?: "exact" | "live"
   readonly at: number
   readonly ttlMs?: number
 }
@@ -109,6 +110,7 @@ export interface RecoveryConfirmInput {
   readonly hostIncarnation?: string
   readonly hostRevision?: number
   readonly hostInboxFrontier?: number
+  readonly hostInboxCoverage?: "exact" | "live"
   readonly at: number
 }
 
@@ -161,6 +163,26 @@ export interface RecoveryAuditRecord {
   readonly confirmedAt: number
 }
 
+/** Read-only facts the controlled view/prepare path needs; no authority flags. */
+export interface RecoveryFacts {
+  readonly task: WatchTaskRecord
+  readonly stop: {
+    readonly state: "missing" | "stopping" | "quiesced"
+    readonly ownerActivation: string | null
+    readonly generation: number | null
+    readonly closedAt: number | null
+  }
+  readonly attemptOpen: boolean
+  readonly sessionUnresolved: boolean
+  readonly delegatedChild: boolean
+  readonly parentDelegationLink: boolean
+  readonly grant: {
+    readonly grantID: string
+    readonly version: number
+    readonly state: "granted" | "revoked"
+  } | null
+}
+
 export const RECOVERY_DDL = `
 CREATE TABLE IF NOT EXISTS watch_recovery_challenges (
   challenge TEXT PRIMARY KEY,
@@ -184,13 +206,15 @@ CREATE TABLE IF NOT EXISTS watch_recovery_challenges (
   host_incarnation TEXT,
   host_revision INTEGER,
   host_inbox_frontier INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   consumed_at INTEGER,
   CHECK ((mode = 'limited-correction' AND deployment_statement IS NOT NULL
           AND grant_terms_digest IS NOT NULL AND host_contract_version IS NOT NULL
           AND host_boot_id IS NOT NULL AND host_incarnation IS NOT NULL
-          AND host_revision IS NOT NULL AND host_inbox_frontier IS NOT NULL)
+          AND host_revision IS NOT NULL AND host_inbox_frontier IS NOT NULL
+          AND host_inbox_coverage = 'exact')
       OR (mode = 'alert' AND deployment_statement IS NULL AND grant_terms_digest IS NULL))
 );
 
@@ -225,6 +249,7 @@ CREATE TABLE IF NOT EXISTS watch_recovery_audit (
   host_incarnation TEXT,
   host_revision INTEGER,
   host_inbox_frontier INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
   delegation_parent_task_id TEXT,
   delegation_parent_session_id TEXT,
   delegation_source_grant_id TEXT,
@@ -258,6 +283,7 @@ export const REQUIRED_RECOVERY_CHALLENGE_COLUMNS = [
   "host_incarnation",
   "host_revision",
   "host_inbox_frontier",
+  "host_inbox_coverage",
   "created_at",
   "expires_at",
   "consumed_at",
@@ -291,6 +317,7 @@ export const REQUIRED_RECOVERY_AUDIT_COLUMNS = [
   "host_incarnation",
   "host_revision",
   "host_inbox_frontier",
+  "host_inbox_coverage",
   "delegation_parent_task_id",
   "delegation_parent_session_id",
   "delegation_source_grant_id",
@@ -335,6 +362,7 @@ interface RecoveryChallengeRow {
   readonly host_incarnation: string | null
   readonly host_revision: number | null
   readonly host_inbox_frontier: number | null
+  readonly host_inbox_coverage: string | null
   readonly created_at: number
   readonly expires_at: number
   readonly consumed_at: number | null
@@ -368,7 +396,40 @@ interface RecoveryAuditRow {
   readonly host_incarnation: string | null
   readonly host_revision: number | null
   readonly host_inbox_frontier: number | null
+  readonly host_inbox_coverage: string | null
   readonly confirmed_at: number
+}
+
+export function recoveryFactsFor(host: RecoveryLedgerHost, taskID: string): RecoveryFacts {
+  const id = requiredIdentifier(taskID, "taskID")
+  const task = host.task(id)
+  const stop = stopRow(host.db, id, task.generation, task.ownerActivation)
+  const grant = grantRow(host.db, id)
+  const links = delegationLinks(host.db, id)
+  return {
+    task,
+    stop:
+      stop === null
+        ? { state: "missing", ownerActivation: null, generation: null, closedAt: null }
+        : {
+            state: parseStopState(stop.state),
+            ownerActivation: stop.owner_activation,
+            generation: stop.generation,
+            closedAt: stop.closed_at,
+          },
+    attemptOpen: openAttempt(host.db, id),
+    sessionUnresolved: sessionUnresolved(host.db, task.targetSessionID, id),
+    delegatedChild: links.delegatedChild,
+    parentDelegationLink: links.parentDelegationLink,
+    grant:
+      grant === null
+        ? null
+        : {
+            grantID: grant.grant_id,
+            version: grant.version,
+            state: parseGrantState(grant.state),
+          },
+  }
 }
 
 export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepareInput): RecoveryChallengeRecord {
@@ -414,6 +475,7 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
       incarnation: input.hostIncarnation,
       revision: input.hostRevision,
       inboxFrontier: input.hostInboxFrontier,
+      inboxCoverage: input.hostInboxCoverage,
     })
     if (!fence.ok) throw new LedgerRecoveryFailure("invalid_input", `limited recovery: ${fence.reason}`)
     hostFence = fence.value
@@ -500,6 +562,7 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
     hostIncarnation: hostFence?.incarnation ?? null,
     hostRevision: hostFence?.revision ?? null,
     hostInboxFrontier: hostFence?.inboxFrontier ?? null,
+    hostInboxCoverage: hostFence?.inboxCoverage ?? null,
   })
 
   host.db
@@ -516,8 +579,9 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
         scope_directory, scope_peer_scope, mode, intent, deployment_statement,
         terms_digest, grant_terms_digest, review_summary,
         host_contract_version, host_boot_id, host_incarnation, host_revision, host_inbox_frontier,
+        host_inbox_coverage,
         created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       challenge,
@@ -541,6 +605,7 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
       hostFence?.incarnation ?? null,
       hostFence?.revision ?? null,
       hostFence?.inboxFrontier ?? null,
+      hostFence?.inboxCoverage ?? null,
       input.at,
       expiresAt,
     )
@@ -607,6 +672,7 @@ export function confirmRecovery(
       incarnation: input.hostIncarnation,
       revision: input.hostRevision,
       inboxFrontier: input.hostInboxFrontier,
+      inboxCoverage: input.hostInboxCoverage,
     })
     if (!fence.ok) throw new LedgerRecoveryFailure("invalid_input", `limited recovery: ${fence.reason}`)
     hostFence = fence.value
@@ -703,6 +769,7 @@ export function confirmRecovery(
     hostIncarnation: hostFence?.incarnation ?? null,
     hostRevision: hostFence?.revision ?? null,
     hostInboxFrontier: hostFence?.inboxFrontier ?? null,
+    hostInboxCoverage: hostFence?.inboxCoverage ?? null,
   })
   if (termsDigest !== currentTerms || row.terms_digest !== currentTerms) {
     throw new LedgerRecoveryFailure("stale_version", "the recovery terms or task facts changed")
@@ -807,8 +874,9 @@ export function confirmRecovery(
         old_stop_closed_at, old_grant_id, old_grant_version, new_grant_id, new_grant_version,
         target_session_id, scope_directory, scope_peer_scope, challenge_ref,
         host_contract_version, host_boot_id, host_incarnation, host_revision, host_inbox_frontier,
+        host_inbox_coverage,
         confirmed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       auditID,
@@ -838,6 +906,7 @@ export function confirmRecovery(
       hostFence?.incarnation ?? null,
       hostFence?.revision ?? null,
       hostFence?.inboxFrontier ?? null,
+      hostFence?.inboxCoverage ?? null,
       at,
     )
   return {
@@ -983,19 +1052,49 @@ function parseIntent(value: string): RecoveryIntent {
   throw new LedgerRecoveryFailure("corrupt", `unknown recovery intent ${value}`)
 }
 
+function parseStopState(value: string): "stopping" | "quiesced" {
+  if (value === "stopping" || value === "quiesced") return value
+  throw new LedgerRecoveryFailure("corrupt", `unknown executor stop state ${value}`)
+}
+
+function parseGrantState(value: string): "granted" | "revoked" {
+  if (value === "granted" || value === "revoked") return value
+  throw new LedgerRecoveryFailure("corrupt", `unknown correction grant state ${value}`)
+}
+
+function delegationLinks(
+  db: Database,
+  taskID: string,
+): { readonly delegatedChild: boolean; readonly parentDelegationLink: boolean } {
+  const delegatedChild =
+    db.query("SELECT 1 AS yes FROM watch_delegated_tasks WHERE task_id = ? LIMIT 1").get(taskID) !== null
+  const parentDelegationLink =
+    db
+      .query(
+        `SELECT 1 AS yes FROM watch_delegation_grants WHERE parent_task_id = ? AND state = 'granted'
+         UNION ALL
+         SELECT 1 AS yes FROM watch_delegated_tasks WHERE parent_task_id = ?
+         LIMIT 1`,
+      )
+      .get(taskID, taskID) !== null
+  return { delegatedChild, parentDelegationLink }
+}
+
 function hostFenceFromRow(row: {
   readonly host_contract_version: number | null
   readonly host_boot_id: string | null
   readonly host_incarnation: string | null
   readonly host_revision: number | null
   readonly host_inbox_frontier: number | null
+  readonly host_inbox_coverage: string | null
 }): RecoveryHostFence | null {
   if (
     row.host_contract_version === null &&
     row.host_boot_id === null &&
     row.host_incarnation === null &&
     row.host_revision === null &&
-    row.host_inbox_frontier === null
+    row.host_inbox_frontier === null &&
+    row.host_inbox_coverage === null
   ) {
     return null
   }
@@ -1005,6 +1104,7 @@ function hostFenceFromRow(row: {
     incarnation: row.host_incarnation,
     revision: row.host_revision,
     inboxFrontier: row.host_inbox_frontier,
+    inboxCoverage: row.host_inbox_coverage,
   })
   if (!checked.ok) {
     throw new LedgerRecoveryFailure("corrupt", `the stored host fence is invalid: ${checked.reason}`)
@@ -1030,24 +1130,14 @@ function challengeReference(challenge: string): string {
 }
 
 function assertOrdinaryRecoveryAllowed(db: Database, taskID: string): void {
-  const delegatedChild = db
-    .query("SELECT 1 AS yes FROM watch_delegated_tasks WHERE task_id = ? LIMIT 1")
-    .get(taskID)
-  if (delegatedChild !== null) {
+  const links = delegationLinks(db, taskID)
+  if (links.delegatedChild) {
     throw new LedgerRecoveryFailure(
       "invalid_transition",
       "a delegated child must recover through the delegated same-task rebind branch",
     )
   }
-  const parentLink = db
-    .query(
-      `SELECT 1 AS yes FROM watch_delegation_grants WHERE parent_task_id = ? AND state = 'granted'
-       UNION ALL
-       SELECT 1 AS yes FROM watch_delegated_tasks WHERE parent_task_id = ?
-       LIMIT 1`,
-    )
-    .get(taskID, taskID)
-  if (parentLink !== null) {
+  if (links.parentDelegationLink) {
     throw new LedgerRecoveryFailure(
       "invalid_transition",
       "a task with an active delegation source or child link needs the delegated cascade branch",

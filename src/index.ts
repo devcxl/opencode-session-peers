@@ -32,6 +32,7 @@ import { sessionAtLocation } from "./watch/access.ts"
 import { createDelegationAuthority, createScopeFactReader } from "./watch/delegation-authority.ts"
 import { createCorrectionExecutor } from "./watch/executor.ts"
 import { createWatchObserver } from "./watch/observe.ts"
+import { watchRecoveryRpc } from "./watch/recovery-rpc.ts"
 import { createWatchApplication } from "./watch/service.ts"
 import { coordinateWatchShutdown } from "./watch/shutdown.ts"
 
@@ -65,6 +66,15 @@ export default {
       observationMs: config.watch.correctionObservationMs,
       windowMs: config.watch.correctionWindowMs,
     }
+    // The controlled recovery channel reuses this fresh, location-bound scope
+    // read. It is a port, not a cached fact.
+    const recoveryScopeFor = async (sessionID: string) => {
+      if (!(await sessionAtLocation(host.sessions, sessionID, host.location.directory))) return null
+      const scope = await scopeOf(sessionID)
+      return scope === null
+        ? null
+        : { directory: host.location.directory, peerScope: scope.scope }
+    }
     const watch = config.enabled
       ? createWatchApplication({
           ledgerPath: watchLedgerPath(),
@@ -85,6 +95,10 @@ export default {
               closing: () => watchRef?.isClosing() ?? true,
               now: () => host.scheduler.now(),
             }),
+          // Fresh scope for recovery. No observation adapter is wired: this
+          // build has no verified host runtime tuple, so limited/resume stay
+          // unavailable instead of trusting contractVersion 1 or caller facts.
+          recoveryPort: () => ({ scope: recoveryScopeFor }),
         })
       : undefined
     watchRef = watch
@@ -209,6 +223,17 @@ export default {
             watch,
             sessions: host.sessions,
             directory: host.location.directory,
+          },
+          input,
+        ),
+      watchRecovery: (input) =>
+        watchRecoveryRpc(
+          {
+            enabled: config.enabled,
+            watch,
+            sessions: host.sessions,
+            directory: host.location.directory,
+            scopeFor: recoveryScopeFor,
           },
           input,
         ),

@@ -1,11 +1,12 @@
 # #64 responsibility recovery: policy and ledger slice
 
-Status: domain/ledger slice only. Service, private `watchRecovery`
-RPC/view, delegated parent/child rebind, host observation adapter and UI are
-not implemented yet. The model-facing `resume`/`transfer` operations remain
+Status: the controlled ordinary-task service and private `watchRecovery`
+view/prepare/confirm are implemented. Delegated parent/child rebind, a
+production verified host observation adapter, UI and real-host acceptance are
+not implemented. The model-facing `resume`/`transfer` operations remain
 explicitly unavailable. `resume-monitoring` is accepted by the pure gate but
-the ledger refuses it until a verified new observation baseline exists, so a
-paused task is not silently resumed by a changed owner.
+the service and ledger refuse it until a verified new observation baseline
+exists, so a paused task is not silently resumed by a changed owner.
 
 ## Schema 12
 
@@ -15,14 +16,18 @@ Schema 12 is an additive migration after schema 11:
   caller session, old owner/generation/task version, explicit new owner,
   target session, directory/scope, mode, reviewed intent, deployment, recovery
   terms digest, new correction-grant terms digest (limited), canonical review
-  summary, host contract version/boot/incarnation/revision/inbox frontier
-  (limited) and expiry.
+  summary, host contract version/boot/incarnation/revision/inbox frontier and
+  inbox coverage (limited) and expiry.
 - `watch_recovery_audit`: one successful transfer row per task/new-generation,
   with old/new owner+generation, old/new task version, mode/intent, old stop
   closure, old/new grant ids+versions, target/scope/directory, a SHA-256
   `challenge_ref`, the verified host-fence fields (no trust flags) and
   confirmation time. Nullable delegation-parent/source columns are reserved for
   the later delegated branch, which is not implemented.
+- `host_inbox_frontier` is the **next aggregate durable inbox sequence**, not a
+  max-inclusive value; `host_inbox_coverage` must be `exact` for limited
+  recovery. A live-only cursor is refused, even with contractVersion 1 and a
+  non-empty incarnation.
 
 The audit and the new grant confirmation store only `challenge_ref`; the raw
 challenge nonce remains solely in the private challenge row and the controlled
@@ -50,25 +55,28 @@ budget recreation. Real multi-process migration is not verified yet.
 - `WATCH_RECOVERY_TERMS` and a SHA-256 digest binding task, old/new owners,
   old generation, expected task version, target, directory, scope, mode,
   reviewed intent, deployment, old stop closure and the limited host fence
-  (contract version, boot, incarnation, revision, inbox frontier);
+  (contract version, boot, incarnation, revision, inbox frontier, exact inbox
+  coverage);
 - `recoveryGate` with explicit gates/reasons for closing, task ended/completed,
   old owner/generation/version, stop missing/stopping/misbound/unclosed,
   open attempt/receipt, session-unresolved, new-owner invalid/same, target,
   mode/intent, deployment, limited host contract (contractVersion 1 +
-  non-empty boot/incarnation + non-negative revision/inbox frontier + trusted
-  + no gap), resume baseline readiness, location/scope unknown or mismatch and
-  terms mismatch;
+  non-empty boot/incarnation + non-negative revision/inbox frontier + exact
+  inbox coverage + trusted + no gap), resume baseline readiness, location/scope
+  unknown or mismatch and terms mismatch;
 - `resultingWatchState`: `transfer-only` keeps a paused task paused; only
   `resume-monitoring` returns a paused task to active, and only after the host
-  fence is present and trusted;
-- `readRecoveryHostFence` (strict non-empty/non-negative validation) and
-  `readRecoveryMode`/`readRecoveryIntent`; no force/consent/stopProof/consumed
-  input exists.
+  fence is present and trusted. Resume-monitoring requires the baseline even
+  when the task is still active;
+- `readRecoveryHostFence` (strict non-empty/non-negative/exact-coverage
+  validation) and `readRecoveryMode`/`readRecoveryIntent`; no
+  force/consent/stopProof/consumed input exists.
 
 The host observation source is an internal typed future seam, not a public
 model DTO. `contractVersion 1` is not by itself a supported/whitelisted runtime
-tuple. Without a verified host port, limited recovery and resume-monitoring
-must remain unavailable; the current implementation does not connect one.
+tuple, and an `inbox='live'` cursor is not a recovery baseline. Without a
+verified host port, limited recovery and resume-monitoring must remain
+unavailable; the current production wiring has no observation adapter.
 
 ## Ledger behavior
 
@@ -104,15 +112,58 @@ terms/digest and `challenge_ref`, not a copy. It writes one audit row. A second
 confirmation or another process using the same challenge gets `grant_expired`;
 the update/consume statements are conditional and checked.
 
+## Controlled service and `watchRecovery` RPC
+
+`WatchApplication` now exposes `viewRecovery`, `prepareRecovery` and
+`confirmRecovery`. The external RPC (`watchRecovery`) accepts only:
+
+- `view`: `operation, sessionID, taskID, mode, intent, deployment?`
+- `prepare`: the same plus `expectedVersion`
+- `confirm`: the prepare set plus `challenge, termsDigest`
+
+Unknown keys, including `newOwnerActivation`, `newOwner`, `location`,
+`peerScope`, `hostFence`, `trusted`, `gap`, `allowed`, `force`, `stopProof`,
+`confirm`, `userConsent`, `consumed` or `generation`, are refused before any
+ledger/challenge write. The new owner is always `options.activationID`;
+location/peerScope come from the service's fresh scope port; the host fence and
+coverage come from an optional internal observation adapter. The external
+`sessionID` is the controlled RPC envelope, as with `watchGrant`.
+
+`view` is read-only and returns no nonce or mutation; it reports the review
+items, the resulting watch state and `missingEvidence` even when recovery is
+not ready. `prepare` returns the raw challenge only through this controlled
+response (plus the private challenge row). `confirm` re-reads the durable task binding after each await, re-reads the
+location/scope around the observation await and compares scope versions (or
+directory/peerScope when unversioned), rechecks the reviewed terms and current
+task binding, then lets the synchronous ledger transaction repeat the durable
+checks. A versioned scope port is the stronger contract; without one only the
+directory/peerScope values are comparable. A successful confirm calls the existing `watchChanged` nudge, whose
+event payload is only `{ at }`.
+
+The production wiring supplies only the fresh scope port. It deliberately does
+not supply an observation adapter, so limited correction remains
+`E_WATCH_UNSUPPORTED`; `resume-monitoring` is refused even when a test adapter
+is present. A `host_inbox_coverage='live'` adapter is refused; only `exact` is
+usable, and `inboxFrontier` is the next aggregate durable sequence. Host
+enqueue/observer attachment is not part of this transaction: after confirm the
+new owner must attach real monitoring, and an old observer snapshot is not a
+new baseline. The observer is bound to task owner+generation: a transfer
+discards the old session facts (execution/forms/retry/lifecycle/idle/waits)
+before the next sample, `observationFor` immediately refuses an observation
+from the old binding, a late old sample cannot store over the new binding, and
+a paused task is not sampled. Alert transfer remains alert-only; it does not
+claim automatic correction readiness.
+
 ## Tests
 
 Bun 1.4.4, real SQLite:
 
-- `test/watch-recovery-policy.test.ts`: 12 pass — ordinary allowed; paused
+- `test/watch-recovery-policy.test.ts`: 13 pass — ordinary allowed; paused
   transfer-only stays paused; resume-monitoring needs the host baseline and
-  becomes active; ended/completed refused; old owner/gen/version;
-  missing/stopping/misbound/unclosed stop; open attempt/session unresolved;
-  new owner/target/location/scope; limited deployment/host continuity/trust/gap;
+  becomes active even from active; ended/completed refused; old
+  owner/gen/version; missing/stopping/misbound/unclosed stop; open
+  attempt/session unresolved; new owner/target/location/scope; limited
+  deployment/host continuity/trust/gap/strict-fence/exact-coverage;
   intent/host-fence/terms digest; no force mode.
 - `test/watch-recovery-ledger.test.ts`: 12 pass — limited forward keeps task/
   goal/target/session/budget, old grant revoked, new explicit grant, new owner
@@ -121,38 +172,46 @@ Bun 1.4.4, real SQLite:
   stopping proof and wrong binding/version refuse; changed terms and concurrent
   second confirmation cannot win twice; delegated child/source parent and
   links added after prepare refuse without changing the task; host fence is
-  strict and digest-bound; audit/grant keep only `challenge_ref`; limited full
-  review required; schema 11→12 additive migration keeps task/grant/stop
-  history.
+  strict/digest-bound and live coverage is refused; audit/grant keep only
+  `challenge_ref`; limited full review required; schema 11→12 additive
+  migration keeps task/grant/stop history.
+- `test/watch-recovery-service.test.ts`: 9 pass — view is read-only and shows
+  missing evidence; prepare/confirm keep identity/budget, hide the nonce from
+  view/audit and keep it only in the private challenge row; paused
+  transfer-only stays paused; resume-monitoring is refused; limited is
+  unavailable without an observation adapter, refuses live coverage, and with
+  an exact test adapter signs an explicit new grant; scope-version/scope-value
+  changes and task owner/version changes during an await are stale; closing
+  during an await is refused with real settled tracking; the same activation
+  cannot name itself.
+- `test/watch-recovery-rpc.test.ts`: 4 pass — the narrow external fields; all
+  forbidden authority fields refused before a challenge; disabled/unknown
+  session/resume refusal; a fresh scope recheck refuses a moved caller;
+  view/confirm never carry the nonce; payload reader round-trips.
+- `test/watch-recovery-observer.test.ts`: 2 pass — a real observer has trusted
+  old idle facts before transfer; after transfer they are gone, the late old
+  sample cannot seed the new owner, and the new binding starts unknown; a
+  paused transfer is not sampled and has no ready observation.
 - `test/watch-lifecycle.test.ts` includes the `10→11` migration accepting
   another opener already at 12 without downgrading metadata.
-- Targeted (recovery + lifecycle/shutdown/delegation entry/ledger/executor/
+- Targeted (recovery, RPC, lifecycle/shutdown/delegation entry/ledger/executor/
   observer/receipt/enrollment) passes; `tsc` and diff check clean.
 
 ## Next slice plan
 
-1. Service + private `watchRecovery`: the service injects the new owner from
-   `options.activationID`, location/scope from a fresh port, and the host fence
-   from the verified observation adapter; RPC input carries only the user
-   choices (sessionID/taskID/expectedVersion/mode/intent/deployment). The nonce
-   stays in the controlled closure; model DTOs never expose it.
-2. Same-activation recovery is tested first (owner != old still required), then
-   the normal task stop flow: durable `stopping` → executor drain → `quiesced`
-   with the old owner/generation, then a fresh prepare. A stop that never
-   reaches `quiesced` remains safe pause.
-3. `resume-monitoring` stays unavailable until the host lane provides a
-   verified runtime tuple plus snapshot/event cursor. Only then may a paused
-   task become active, and only after observing a new baseline; receipts alone
-   never lift the pause.
-4. Delegated branch: child recovery keeps the original child task/budget and
+1. Resume-monitoring stays unavailable until the host lane provides a verified
+   runtime tuple plus snapshot/event cursor with `coverage.inbox='exact'`.
+   Only then may a paused task become active, and only after observing a new
+   baseline; receipts alone never lift the pause.
+2. Delegated branch: child recovery keeps the original child task/budget and
    rebinds the source grant only after a fresh one-hop parent identity; parent
    transfer first atomically revokes the source and derived grants, pauses the
    unchanged children, then a new parent grant enables controlled child rebind.
    No new child task/quota reset and no silent inheritance.
-5. Audit/view/UI only after the service contract is stable; the raw nonce is
+3. UI/panel work only after the service contract is stable; the raw nonce is
    never a view field.
 
-Not implemented/verified: `watchRecovery` service/RPC/view, delegated child
-rebind, parent cascade transfer, host observation adapter, UI, real host
+Not implemented/verified: delegated child rebind, parent cascade transfer, a
+production verified host observation adapter/runtime tuple, UI, real host
 multiprocess/fault/real-host acceptance. No model force/clear-unknown path is
-exposed.
+exposed; `resume`/`transfer` remain unavailable.
