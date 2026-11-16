@@ -388,6 +388,7 @@ describeReceipt("correction receipt surface", () => {
   test("a grant lookup that finishes after unload begins cannot mutate", async () => {
     const state = stateDirectory()
     const { host, unload } = await loaded({ options: { watch: WATCH_OPTIONS } }, state)
+    let unloaded = false
     try {
       const enrolled = (await host.call("peers", {
         action: "watch",
@@ -462,6 +463,7 @@ describeReceipt("correction receipt surface", () => {
       release?.()
       const result = await pending.catch(() => undefined)
       await unloading
+      unloaded = true
       if (result !== undefined) {
         const payload = readWatchGrantPayload(result)
         expect(payload?.ok).toBe(false)
@@ -484,7 +486,7 @@ describeReceipt("correction receipt surface", () => {
         opened.ledger.close()
       }
     } finally {
-      await unload().catch(() => undefined)
+      if (!unloaded) await unload().catch(() => undefined)
     }
   })
 

@@ -105,7 +105,7 @@ export type {
   RevokeDelegationGrantInput,
 } from "./ledger-delegation.ts"
 
-export const WATCH_LEDGER_SCHEMA_VERSION = 10
+export const WATCH_LEDGER_SCHEMA_VERSION = 11
 export const WATCH_LEDGER_PROTOCOL_VERSION = 1
 
 export type WatchLedgerErrorCode =
@@ -178,6 +178,38 @@ export interface EnrollWatchTaskInput {
   readonly goal: string
   readonly mode: WatchMode
   readonly ownerActivation: string
+}
+
+export type ExecutorStopState = "stopping" | "quiesced"
+
+export interface ExecutorStopRecord {
+  readonly taskID: string
+  readonly generation: number
+  readonly ownerActivation: string
+  readonly state: ExecutorStopState
+  readonly startedAt: number
+  readonly closedAt?: number
+  readonly inFlightAtStop: number
+  readonly openAttemptIDs: readonly string[]
+  readonly evidenceVersion: number
+}
+
+export interface BeginExecutorStopInput {
+  readonly tasks: readonly {
+    readonly taskID: string
+    readonly generation: number
+    readonly ownerActivation: string
+  }[]
+  readonly at: number
+  readonly inFlightAtStop: number
+}
+
+export interface CompleteExecutorStopInput {
+  readonly taskID: string
+  readonly generation: number
+  readonly ownerActivation: string
+  readonly at: number
+  readonly inFlightAtStop: number
 }
 
 export interface ReportWatchTaskInput {
@@ -348,6 +380,23 @@ export interface WatchLedger {
   control(input: ControlWatchTaskInput): LedgerResult<{ readonly task: WatchTaskRecord; readonly changed: boolean }>
   /** Active tasks the observer may sample; paused tasks create no new alerts. */
   listActive(): LedgerResult<readonly WatchTaskRecord[]>
+  /** Every task owned by one activation, including paused/ended history. */
+  listOwned(ownerActivation: string): LedgerResult<readonly WatchTaskRecord[]>
+  /** Persist the old executor's stopping barrier before any bounded drain. */
+  beginExecutorStop(input: BeginExecutorStopInput): LedgerResult<{
+    readonly records: readonly ExecutorStopRecord[]
+    readonly changed: boolean
+  }>
+  /** Write a quiescence proof only when the ledger sees no unresolved attempt. */
+  completeExecutorStop(input: CompleteExecutorStopInput): LedgerResult<{
+    readonly record: ExecutorStopRecord
+    readonly changed: boolean
+  }>
+  executorStopState(input: {
+    readonly taskID: string
+    readonly generation: number
+    readonly ownerActivation: string
+  }): LedgerResult<ExecutorStopRecord | null>
   alerts(taskID: string): LedgerResult<WatchAlertsSnapshot>
   upsertAlert(input: UpsertWatchAlertInput): LedgerResult<{
     readonly alert: WatchAlertRecord
@@ -508,6 +557,18 @@ interface CorrectionGrantRow {
   readonly source_delegation_grant_version: number | null
   readonly granted_at: number
   readonly revoked_at: number | null
+}
+
+interface ExecutorStopRow {
+  readonly task_id: string
+  readonly generation: number
+  readonly owner_activation: string
+  readonly state: string
+  readonly started_at: number
+  readonly closed_at: number | null
+  readonly in_flight_at_stop: number
+  readonly open_attempt_ids: string
+  readonly evidence_version: number
 }
 
 interface CorrectionChallengeRow {
@@ -756,6 +817,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_pending_correction_attempt
 
 CREATE INDEX IF NOT EXISTS correction_attempts_by_task
   ON watch_correction_attempts(task_id, attempt_no);
+
+CREATE TABLE IF NOT EXISTS watch_executor_stops (
+  task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+  generation INTEGER NOT NULL CHECK (generation >= 1),
+  owner_activation TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('stopping','quiesced')),
+  started_at INTEGER NOT NULL,
+  closed_at INTEGER,
+  in_flight_at_stop INTEGER NOT NULL CHECK (in_flight_at_stop >= 0),
+  open_attempt_ids TEXT NOT NULL DEFAULT '[]',
+  evidence_version INTEGER NOT NULL CHECK (evidence_version >= 1),
+  PRIMARY KEY (task_id, generation, owner_activation),
+  CHECK ((state = 'stopping' AND closed_at IS NULL) OR (state = 'quiesced' AND closed_at IS NOT NULL))
+);
 ` + DELEGATION_DDL
 
 const REQUIRED_TABLES = [
@@ -768,8 +843,21 @@ const REQUIRED_TABLES = [
   "watch_correction_grants",
   "watch_correction_challenges",
   "watch_correction_attempts",
+  "watch_executor_stops",
   ...DELEGATION_REQUIRED_TABLES,
 ]
+const REQUIRED_EXECUTOR_STOP_COLUMNS = [
+  "task_id",
+  "generation",
+  "owner_activation",
+  "state",
+  "started_at",
+  "closed_at",
+  "in_flight_at_stop",
+  "open_attempt_ids",
+  "evidence_version",
+]
+const REQUIRED_SCHEMA10_TABLES = REQUIRED_TABLES.filter((table) => table !== "watch_executor_stops")
 const REQUIRED_TASK_COLUMNS = [
   "task_id",
   "ledger_id",
@@ -954,7 +1042,11 @@ function readAnchor(path: string): LedgerAnchor | undefined {
   ) {
     throw new LedgerFailure("corrupt", "the ledger identity anchor is incomplete")
   }
-  if (schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION || protocolVersion !== WATCH_LEDGER_PROTOCOL_VERSION) {
+  const migratable = schemaVersion === WATCH_LEDGER_SCHEMA_VERSION - 1
+  if (
+    (schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION && !migratable) ||
+    protocolVersion !== WATCH_LEDGER_PROTOCOL_VERSION
+  ) {
     throw new LedgerFailure(
       "unsupported_schema",
       `identity anchor schema=${schemaVersion} protocol=${protocolVersion}`,
@@ -1034,7 +1126,7 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
 
     const anchorPath = anchorPathFor(path)
     assertNoSymlinkComponents(anchorPath)
-    const anchor = readAnchor(anchorPath)
+    let anchor = readAnchor(anchorPath)
     if (anchor !== undefined) {
       if (anchor.canonicalPath !== path) {
         throw new LedgerFailure(
@@ -1105,7 +1197,28 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
       }
       initializeLedger(db, path, options.now?.() ?? Date.now())
     } else {
-      for (const table of REQUIRED_TABLES) {
+      const early = readMetadata(db)
+      if (early.canonicalPath === undefined) {
+        throw new LedgerFailure("corrupt", "the ledger has no canonical path")
+      }
+      if (early.canonicalPath !== path) {
+        throw new LedgerFailure("ledger_path_mismatch", `stored=${early.canonicalPath} opened=${path}`)
+      }
+      if (early.protocolVersion !== WATCH_LEDGER_PROTOCOL_VERSION) {
+        throw new LedgerFailure("unsupported_schema", `protocol_version=${String(early.protocolVersion)}`)
+      }
+      if (early.ledgerId === undefined) throw new LedgerFailure("corrupt", "the ledger has no ledger id")
+      if (anchor !== undefined && anchor.ledgerId !== early.ledgerId) {
+        throw new LedgerFailure(
+          "ledger_mismatch",
+          `identity anchor ledger=${anchor.ledgerId} database=${early.ledgerId}`,
+        )
+      }
+      const older = early.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION - 1
+      if (!older && early.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION) {
+        throw new LedgerFailure("unsupported_schema", `schema_version=${String(early.schemaVersion)}`)
+      }
+      for (const table of older ? REQUIRED_SCHEMA10_TABLES : REQUIRED_TABLES) {
         if (!tables.has(table)) throw new LedgerFailure("corrupt", `the ledger is missing the ${table} table`)
       }
       assertColumns(db, "watch_tasks", REQUIRED_TASK_COLUMNS)
@@ -1116,9 +1229,34 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
       assertColumns(db, "watch_correction_grants", REQUIRED_CORRECTION_GRANT_COLUMNS)
       assertColumns(db, "watch_correction_challenges", REQUIRED_CORRECTION_CHALLENGE_COLUMNS)
       assertColumns(db, "watch_correction_attempts", REQUIRED_CORRECTION_ATTEMPT_COLUMNS)
+      if (!older) assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
       assertColumns(db, "watch_delegation_grants", REQUIRED_DELEGATION_GRANT_COLUMNS)
       assertColumns(db, "watch_delegation_challenges", REQUIRED_DELEGATION_CHALLENGE_COLUMNS)
       assertColumns(db, "watch_delegated_tasks", REQUIRED_DELEGATED_TASK_COLUMNS)
+      const mismatch = db
+        .query("SELECT COUNT(*) AS n FROM watch_tasks WHERE ledger_id <> ?")
+        .get(early.ledgerId) as { n: number }
+      if (mismatch.n !== 0) {
+        throw new LedgerFailure("ledger_mismatch", "task rows carry a different ledger id")
+      }
+      assertAttemptsIntegrity(db)
+      assertDelegationIntegrity(db)
+      if (older) {
+        migrateSchema10To11(db, {
+          ledgerId: early.ledgerId,
+          canonicalPath: path,
+        })
+        tables.add("watch_executor_stops")
+        const after = readMetadata(db)
+        if (
+          after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION ||
+          after.ledgerId !== early.ledgerId ||
+          after.canonicalPath !== path
+        ) {
+          throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
+        }
+        assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
+      }
     }
 
     const metadata = readMetadata(db)
@@ -1143,6 +1281,10 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
     }
     assertAttemptsIntegrity(db)
     assertDelegationIntegrity(db)
+    if (anchor !== undefined && anchor.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION) {
+      anchor = { ...anchor, schemaVersion: WATCH_LEDGER_SCHEMA_VERSION }
+      writeAnchor(anchorPath, anchor)
+    }
     if (anchor !== undefined) {
       if (anchor.ledgerId !== metadata.ledgerId) {
         throw new LedgerFailure(
@@ -1218,6 +1360,63 @@ function initializeLedger(db: Database, canonical: string, now: number): void {
     db.run(insert, ["protocol_version", String(WATCH_LEDGER_PROTOCOL_VERSION)])
     db.run(insert, ["canonical_path", canonical])
     db.run(insert, ["created_at", String(now)])
+  }).immediate()
+}
+
+/**
+ * The only accepted upgrade: schema 10 → 11 adds the lifecycle stop table in
+ * one immediate transaction. Existing tasks, attempts, episodes and grants are
+ * never rewritten or recreated. Unknown/older schemas are refused before any
+ * mutation, and a failed migration rolls back completely.
+ */
+function migrateSchema10To11(
+  db: Database,
+  expected: { readonly ledgerId: string; readonly canonicalPath: string },
+): void {
+  db.transaction(() => {
+    const metadata = readMetadata(db)
+    if (metadata.protocolVersion !== WATCH_LEDGER_PROTOCOL_VERSION) {
+      throw new LedgerFailure(
+        "unsupported_schema",
+        `protocol_version=${String(metadata.protocolVersion)}`,
+      )
+    }
+    if (metadata.ledgerId !== expected.ledgerId) {
+      throw new LedgerFailure(
+        "ledger_mismatch",
+        `the schema migration ledger id changed: ${String(metadata.ledgerId)}`,
+      )
+    }
+    if (metadata.canonicalPath !== expected.canonicalPath) {
+      throw new LedgerFailure(
+        "ledger_path_mismatch",
+        `the schema migration canonical path changed: ${String(metadata.canonicalPath)}`,
+      )
+    }
+    if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
+      // Another opener completed the same additive migration first.
+      assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
+      return
+    }
+    if (metadata.schemaVersion !== 10) {
+      throw new LedgerFailure("unsupported_schema", `schema_version=${String(metadata.schemaVersion)}`)
+    }
+    db.run(`
+      CREATE TABLE IF NOT EXISTS watch_executor_stops (
+        task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        owner_activation TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('stopping','quiesced')),
+        started_at INTEGER NOT NULL,
+        closed_at INTEGER,
+        in_flight_at_stop INTEGER NOT NULL CHECK (in_flight_at_stop >= 0),
+        open_attempt_ids TEXT NOT NULL DEFAULT '[]',
+        evidence_version INTEGER NOT NULL CHECK (evidence_version >= 1),
+        PRIMARY KEY (task_id, generation, owner_activation),
+        CHECK ((state = 'stopping' AND closed_at IS NULL) OR (state = 'quiesced' AND closed_at IS NOT NULL))
+      )`)
+    assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
+    db.query("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(WATCH_LEDGER_SCHEMA_VERSION))
   }).immediate()
 }
 
@@ -1598,6 +1797,144 @@ class SqliteWatchLedger implements WatchLedger {
         .query("SELECT * FROM watch_tasks WHERE watch_state IN ('active','paused') ORDER BY created_at")
         .all() as TaskRow[]
       return rows.map((row) => taskFromRow(row, this.reportedWaits(row.task_id)))
+    })
+  }
+
+  listOwned(ownerActivation: string): LedgerResult<readonly WatchTaskRecord[]> {
+    const owner = requiredIdentifier(ownerActivation, "ownerActivation")
+    return this.read(() => {
+      const rows = this.db
+        .query("SELECT * FROM watch_tasks WHERE owner_activation = ? ORDER BY created_at, task_id")
+        .all(owner) as TaskRow[]
+      return rows.map((row) => taskFromRow(row, this.reportedWaits(row.task_id)))
+    })
+  }
+
+  beginExecutorStop(input: BeginExecutorStopInput): LedgerResult<{
+    readonly records: readonly ExecutorStopRecord[]
+    readonly changed: boolean
+  }> {
+    return this.immediate(() => {
+      if (!Number.isSafeInteger(input.at) || input.at < 0) {
+        throw new LedgerFailure("invalid_input", "at must be a non-negative integer")
+      }
+      if (!Number.isSafeInteger(input.inFlightAtStop) || input.inFlightAtStop < 0) {
+        throw new LedgerFailure("invalid_input", "inFlightAtStop must be a non-negative integer")
+      }
+      let changed = false
+      const records: ExecutorStopRecord[] = []
+      for (const entry of input.tasks) {
+        const taskID = requiredIdentifier(entry.taskID, "taskID")
+        const owner = requiredIdentifier(entry.ownerActivation, "ownerActivation")
+        if (!Number.isSafeInteger(entry.generation) || entry.generation < 1) {
+          throw new LedgerFailure("invalid_input", "generation must be a positive integer")
+        }
+        const task = this.taskRow(taskID)
+        if (task === null) throw new LedgerFailure("unknown_task", taskID)
+        this.checkLedger(task)
+        if (task.generation !== entry.generation) {
+          throw new LedgerFailure("stale_generation", "the stop binding does not match the task generation")
+        }
+        if (task.owner_activation !== owner) {
+          throw new LedgerFailure("stale_owner", "the stop binding does not match the current owner")
+        }
+        const existing = this.executorStopRow(taskID, entry.generation, owner)
+        if (existing?.state === "quiesced") {
+          records.push(executorStopFromRow(existing))
+          continue
+        }
+        if (existing === null) {
+          this.db
+            .query(
+              `INSERT INTO watch_executor_stops (
+                task_id, generation, owner_activation, state, started_at, closed_at,
+                in_flight_at_stop, open_attempt_ids, evidence_version
+              ) VALUES (?, ?, ?, 'stopping', ?, NULL, ?, '[]', 1)`,
+            )
+            .run(taskID, entry.generation, owner, input.at, input.inFlightAtStop)
+          changed = true
+        } else {
+          this.db
+            .query(
+              `UPDATE watch_executor_stops SET in_flight_at_stop = ?
+               WHERE task_id = ? AND generation = ? AND owner_activation = ? AND state = 'stopping'`,
+            )
+            .run(input.inFlightAtStop, taskID, entry.generation, owner)
+          changed = true
+        }
+        const row = this.executorStopRow(taskID, entry.generation, owner)
+        if (row === null) throw new LedgerFailure("corrupt", "the executor stop row disappeared")
+        records.push(executorStopFromRow(row))
+      }
+      return { records, changed }
+    })
+  }
+
+  completeExecutorStop(input: CompleteExecutorStopInput): LedgerResult<{
+    readonly record: ExecutorStopRecord
+    readonly changed: boolean
+  }> {
+    return this.immediate(() => {
+      const taskID = requiredIdentifier(input.taskID, "taskID")
+      const owner = requiredIdentifier(input.ownerActivation, "ownerActivation")
+      if (!Number.isSafeInteger(input.generation) || input.generation < 1) {
+        throw new LedgerFailure("invalid_input", "generation must be a positive integer")
+      }
+      if (!Number.isSafeInteger(input.at) || input.at < 0) {
+        throw new LedgerFailure("invalid_input", "at must be a non-negative integer")
+      }
+      const task = this.taskRow(taskID)
+      if (task === null) throw new LedgerFailure("unknown_task", taskID)
+      this.checkLedger(task)
+      if (task.generation !== input.generation) {
+        throw new LedgerFailure("stale_generation", "the quiescence binding does not match the task generation")
+      }
+      if (task.owner_activation !== owner) {
+        throw new LedgerFailure("stale_owner", "the quiescence binding does not match the current owner")
+      }
+      const row = this.executorStopRow(taskID, input.generation, owner)
+      if (row === null) throw new LedgerFailure("not_granted", "no stopping record matches this binding")
+      if (row.state === "quiesced") {
+        return { record: executorStopFromRow(row), changed: false }
+      }
+      const open = this.db
+        .query(
+          `SELECT reservation_id FROM watch_correction_attempts
+           WHERE task_id = ? AND (${openAttemptSql("")})`,
+        )
+        .all(taskID) as Array<{ reservation_id: string }>
+      if (open.length > 0) {
+        throw new LedgerFailure(
+          "pending_attempt",
+          `the task still has an unresolved instruction attempt: ${open[0]?.reservation_id ?? "unknown"}`,
+        )
+      }
+      this.db
+        .query(
+          `UPDATE watch_executor_stops SET
+            state = 'quiesced', closed_at = ?, in_flight_at_stop = ?, open_attempt_ids = '[]'
+           WHERE task_id = ? AND generation = ? AND owner_activation = ? AND state = 'stopping'`,
+        )
+        .run(input.at, input.inFlightAtStop, taskID, input.generation, owner)
+      const completed = this.executorStopRow(taskID, input.generation, owner)
+      if (completed === null) throw new LedgerFailure("corrupt", "the executor stop row disappeared")
+      return { record: executorStopFromRow(completed), changed: true }
+    })
+  }
+
+  executorStopState(input: {
+    readonly taskID: string
+    readonly generation: number
+    readonly ownerActivation: string
+  }): LedgerResult<ExecutorStopRecord | null> {
+    const taskID = requiredIdentifier(input.taskID, "taskID")
+    const owner = requiredIdentifier(input.ownerActivation, "ownerActivation")
+    if (!Number.isSafeInteger(input.generation) || input.generation < 1) {
+      return { ok: false, code: "invalid_input", detail: "generation must be a positive integer" }
+    }
+    return this.read(() => {
+      const row = this.executorStopRow(taskID, input.generation, owner)
+      return row === null ? null : executorStopFromRow(row)
     })
   }
 
@@ -2063,6 +2400,10 @@ class SqliteWatchLedger implements WatchLedger {
       if (!delegated.ok) {
         throw new LedgerFailure("not_granted", delegated.reason ?? "the delegated authority is no longer active")
       }
+      const stopping = this.executorStopRow(task.task_id, task.generation, owner)
+      if (stopping !== null) {
+        throw new LedgerFailure("not_granted", `the executor activation is ${stopping.state}`)
+      }
       const counts = this.db
         .query("SELECT COUNT(*) AS used, COALESCE(MAX(attempt_no), 0) AS highest FROM watch_correction_attempts WHERE task_id = ?")
         .get(task.task_id) as { used: number; highest: number }
@@ -2246,6 +2587,10 @@ class SqliteWatchLedger implements WatchLedger {
       })
       if (!delegated.ok) {
         throw new LedgerFailure("not_granted", delegated.reason ?? "the delegated authority is no longer active")
+      }
+      const stopping = this.executorStopRow(task.task_id, task.generation, owner)
+      if (stopping !== null) {
+        throw new LedgerFailure("not_granted", `the executor activation is ${stopping.state}`)
       }
       if (row.state !== "reserved" || row.claimed_at !== null) {
         throw new LedgerFailure("claim_taken", "the one send slot for this reservation is already claimed")
@@ -2432,18 +2777,21 @@ class SqliteWatchLedger implements WatchLedger {
               sourceGrantID: grant.source_delegation_grant_id,
               sourceGrantVersion: grant.source_delegation_grant_version,
             })
+      const stopping = this.executorStopRow(task.task_id, task.generation, currentActivation)
       const refusal =
         task.watch_state !== "active"
           ? `task-${task.watch_state}`
           : task.task_state === "completed"
             ? "task-completed"
-            : input.authorityRefusalReason !== undefined
-              ? input.authorityRefusalReason
-              : originalGrantOk
-                ? delegated.ok
-                  ? null
-                  : "delegation-changed"
-                : "grant-changed"
+            : stopping !== null
+              ? `executor-${stopping.state}`
+              : input.authorityRefusalReason !== undefined
+                ? input.authorityRefusalReason
+                : originalGrantOk
+                  ? delegated.ok
+                    ? null
+                    : "delegation-changed"
+                  : "grant-changed"
       const permitAt = refusal === null ? input.at : null
       try {
         this.db
@@ -2735,6 +3083,15 @@ class SqliteWatchLedger implements WatchLedger {
 
   private isDelegatedTask(taskID: string): boolean {
     return this.db.query("SELECT 1 AS yes FROM watch_delegated_tasks WHERE task_id = ?").get(taskID) !== null
+  }
+
+  private executorStopRow(taskID: string, generation: number, owner: string): ExecutorStopRow | null {
+    return this.db
+      .query(
+        `SELECT * FROM watch_executor_stops
+         WHERE task_id = ? AND generation = ? AND owner_activation = ?`,
+      )
+      .get(taskID, generation, owner) as ExecutorStopRow | null
   }
 
   private correctionGrantRow(taskID: string): CorrectionGrantRow | null {
@@ -3067,6 +3424,32 @@ function parseWaitKind(value: string): WatchReportedWait["waitKind"] {
     return value
   }
   throw new LedgerFailure("corrupt", `unknown wait kind ${value}`)
+}
+
+function executorStopFromRow(row: ExecutorStopRow): ExecutorStopRecord {
+  if (row.state !== "stopping" && row.state !== "quiesced") {
+    throw new LedgerFailure("corrupt", `unknown executor stop state ${row.state}`)
+  }
+  let open: unknown
+  try {
+    open = JSON.parse(row.open_attempt_ids)
+  } catch {
+    throw new LedgerFailure("corrupt", "stored open attempt ids are not JSON")
+  }
+  if (!Array.isArray(open) || open.some((id) => typeof id !== "string")) {
+    throw new LedgerFailure("corrupt", "stored open attempt ids are invalid")
+  }
+  return {
+    taskID: row.task_id,
+    generation: row.generation,
+    ownerActivation: row.owner_activation,
+    state: row.state,
+    startedAt: row.started_at,
+    ...(row.closed_at === null ? {} : { closedAt: row.closed_at }),
+    inFlightAtStop: row.in_flight_at_stop,
+    openAttemptIDs: open,
+    evidenceVersion: row.evidence_version,
+  }
 }
 
 function correctionGrantFromRow(row: CorrectionGrantRow | null): WatchCorrectionGrantRecord {

@@ -126,6 +126,18 @@ function authority(ledger: WatchLedger): CorrectionExecutorAuthority {
       const listed = ledger.listActive()
       return listed.ok ? listed.value : []
     },
+    stopInventory() {
+      const listed = ledger.listOwned("activation-a")
+      return listed.ok
+        ? { ok: true as const, tasks: listed.value }
+        : { ok: false as const, reason: listed.code }
+    },
+    beginExecutorStop(input) {
+      return ledger.beginExecutorStop(input)
+    },
+    completeExecutorStop(input) {
+      return ledger.completeExecutorStop(input)
+    },
     snapshot(taskID) {
       const snapshot = ledger.correction(taskID)
       return snapshot.ok ? snapshot.value : undefined
