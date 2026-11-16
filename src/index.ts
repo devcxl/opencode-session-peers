@@ -32,6 +32,7 @@ import { sessionAtLocation } from "./watch/access.ts"
 import { createDelegationAuthority, createScopeFactReader } from "./watch/delegation-authority.ts"
 import { createCorrectionExecutor } from "./watch/executor.ts"
 import { createWatchObserver } from "./watch/observe.ts"
+import { watchRecoveryRpc } from "./watch/recovery-rpc.ts"
 import { createWatchApplication } from "./watch/service.ts"
 import { coordinateWatchShutdown } from "./watch/shutdown.ts"
 
@@ -85,6 +86,20 @@ export default {
               closing: () => watchRef?.isClosing() ?? true,
               now: () => host.scheduler.now(),
             }),
+          // Fresh scope for recovery. No observation adapter is wired: this
+          // build has no verified host runtime tuple, so limited/resume stay
+          // unavailable instead of trusting contractVersion 1 or caller facts.
+          recoveryPort: () => ({
+            scope: async (sessionID) => {
+              if (!(await sessionAtLocation(host.sessions, sessionID, host.location.directory))) {
+                return null
+              }
+              const scope = await scopeOf(sessionID)
+              return scope === null
+                ? null
+                : { directory: host.location.directory, peerScope: scope.scope }
+            },
+          }),
         })
       : undefined
     watchRef = watch
@@ -204,6 +219,16 @@ export default {
         ),
       watchDelegationView: (input) =>
         watchDelegationViewRpc(
+          {
+            enabled: config.enabled,
+            watch,
+            sessions: host.sessions,
+            directory: host.location.directory,
+          },
+          input,
+        ),
+      watchRecovery: (input) =>
+        watchRecoveryRpc(
           {
             enabled: config.enabled,
             watch,

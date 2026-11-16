@@ -69,7 +69,13 @@ describe("the registered surface", () => {
     expect(host.rpcs).toHaveLength(1)
     expect(host.rpcs[0]?.id).toBe(SESSION_PEERS_RPC_ID)
     expect(host.rpcs[0]?.methods).toEqual([
-      "roster", "setScope", "watch", "watchGrant", "watchDelegation", "watchDelegationView",
+      "roster",
+      "setScope",
+      "watch",
+      "watchGrant",
+      "watchDelegation",
+      "watchDelegationView",
+      "watchRecovery",
     ])
     await unload()
   })
