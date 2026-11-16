@@ -113,6 +113,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
   const consumers = new Set<Promise<void>>()
   const ownVersionBumps = new Map<string, { readonly from: number; readonly to: number }>()
   const taskVersions = new Map<string, number>()
+  const taskBindings = new Map<string, { readonly ownerActivation: string; readonly generation: number }>()
   const sessionRevisions = new Map<string, number>()
   const everSeenSessions = new Set<string>()
   const startedAt = deps.scheduler.now()
@@ -161,31 +162,47 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     return created
   }
 
+  const clearSessionFacts = (value: SessionFacts, at: number) => {
+    value.execution = "unknown"
+    value.executionAt = null
+    value.startedAt = null
+    value.settledAt = null
+    value.terminalFailure = null
+    value.lastActivityAt = null
+    value.lastActivityKind = null
+    value.invalidatedAt = null
+    value.observedFrom = at
+    value.retry = null
+    value.forms.clear()
+    value.permissionFirstSeen.clear()
+    value.formFirstSeen.clear()
+    value.clearedWaits = []
+    value.clearedOverflow = false
+    value.lifecycleCovered = false
+    value.lastObservedAt = null
+    value.idleSeenAt = null
+    value.idleTicks = 0
+    value.ownReservationBaseline = null
+  }
+
   const resetFacts = (at: number) => {
     for (const [sessionID, value] of facts) {
-      value.execution = "unknown"
-      value.executionAt = null
-      value.startedAt = null
-      value.settledAt = null
-      value.terminalFailure = null
-      value.lastActivityAt = null
-      value.lastActivityKind = null
-      value.invalidatedAt = null
-      value.observedFrom = at
-      value.retry = null
-      value.forms.clear()
-      value.permissionFirstSeen.clear()
-      value.formFirstSeen.clear()
-      value.clearedWaits = []
-      value.clearedOverflow = false
-      value.lifecycleCovered = false
-      value.lastObservedAt = null
-      value.idleSeenAt = null
-      value.idleTicks = 0
-      value.ownReservationBaseline = null
+      clearSessionFacts(value, at)
       value.unknownSince = null
       facts.set(sessionID, value)
     }
+  }
+
+  /**
+   * A new owner/generation is a new supervision baseline. Every fact learned
+   * under the old binding is discarded, not just the idle tick counter.
+   */
+  const resetTargetFacts = (sessionID: SessionID, at: number) => {
+    const value = fact(sessionID)
+    clearSessionFacts(value, at)
+    value.unknownSince = at
+    facts.set(sessionID, value)
+    sessionRevisions.set(sessionID, (sessionRevisions.get(sessionID) ?? 0) + 1)
   }
 
   const invalidateTarget = (sessionID: string, at: number) => {
@@ -422,6 +439,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     const seen = new Set<string>()
     for (const task of tasks) {
       if (disposed) return
+      if (task.watchState !== "active") continue
       seen.add(task.taskID)
       try {
         await sample(task, now)
@@ -435,6 +453,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
       if (!seen.has(taskID)) {
         observations.delete(taskID)
         taskVersions.delete(taskID)
+        taskBindings.delete(taskID)
       }
     }
     if (gap !== null) {
@@ -478,6 +497,22 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     if (disposed) return
     let task = taskInput
     const sampleEpoch = epoch
+    const binding = taskBindings.get(task.taskID)
+    if (
+      binding !== undefined &&
+      (binding.ownerActivation !== task.ownerActivation || binding.generation !== task.generation)
+    ) {
+      // Transfer/regeneration: old ready facts and idle baselines belong to
+      // the previous owner and must not seed the new owner's gate.
+      resetTargetFacts(task.targetSessionID, now)
+      observations.delete(task.taskID)
+      taskVersions.delete(task.taskID)
+      ownVersionBumps.delete(task.taskID)
+    }
+    taskBindings.set(task.taskID, {
+      ownerActivation: task.ownerActivation,
+      generation: task.generation,
+    })
     const sampleRevision = sessionRevisions.get(task.targetSessionID) ?? 0
     const current = fact(task.targetSessionID)
     if (taskVersions.get(task.taskID) !== task.version) {
@@ -541,7 +576,23 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     if (disposed || sampleEpoch !== epoch) return
     if ((sessionRevisions.get(task.targetSessionID) ?? 0) !== sampleRevision) return
     const fresh = deps.store.liveTasks().find((candidate) => candidate.taskID === task.taskID)
-    if (fresh === undefined || fresh.watchState !== "active" || fresh.version !== task.version) return
+    if (
+      fresh === undefined ||
+      fresh.watchState !== "active" ||
+      fresh.version !== task.version ||
+      fresh.ownerActivation !== task.ownerActivation ||
+      fresh.generation !== task.generation
+    ) {
+      return
+    }
+    const stillBound = taskBindings.get(task.taskID)
+    if (
+      stillBound === undefined ||
+      stillBound.ownerActivation !== task.ownerActivation ||
+      stillBound.generation !== task.generation
+    ) {
+      return
+    }
     task = fresh
 
     waits.items.sort((left, right) => waitPriority(left) - waitPriority(right))
@@ -1255,6 +1306,14 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     if (record === undefined || record.epoch !== epoch) return null
     const task = deps.store.liveTasks().find((candidate) => candidate.taskID === taskID)
     if (task === undefined || task.version !== record.taskVersion) return null
+    const binding = taskBindings.get(taskID)
+    if (
+      binding === undefined ||
+      binding.ownerActivation !== task.ownerActivation ||
+      binding.generation !== task.generation
+    ) {
+      return null
+    }
     if ((sessionRevisions.get(task.targetSessionID) ?? 0) !== record.revision) return null
     return record
   }
@@ -1307,7 +1366,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     async refresh(taskID) {
       if (disposed) return null
       const task = deps.store.liveTasks().find((candidate) => candidate.taskID === taskID)
-      if (task === undefined) return null
+      if (task === undefined || task.watchState !== "active") return null
       await sample(task, deps.scheduler.now(), false, false)
       return freshObservation(taskID)?.observation ?? null
     },
