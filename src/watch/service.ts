@@ -44,10 +44,24 @@ import type { CorrectionExecutorAuthority } from "./executor.ts"
 import {
   openWatchLedger,
   type CorrectionGrantChallenge,
+  type RecoveryChallengeRecord,
+  type RecoveryFacts,
   type UpsertWatchAlertInput,
   type WatchLedger,
   type WatchLedgerErrorCode,
 } from "./ledger.ts"
+import {
+  recoveryGate,
+  recoveryTermsDigest,
+  WATCH_RECOVERY_TERMS,
+  type RecoveryGateResult,
+  type RecoveryHostFacts,
+  type RecoveryIntent,
+  type RecoveryObservation,
+  type RecoveryScopeFacts,
+  type RecoveryStopReason,
+} from "./recovery.ts"
+import type { RecoveryReviewView } from "./recovery-contract.ts"
 import { watchAlertView, watchCapability, watchControls, watchTaskView } from "./view.ts"
 
 export interface WatchOutcome {
@@ -92,6 +106,36 @@ export interface WatchGrantOutcome {
   readonly capability: ReturnType<typeof watchCapability>
   readonly controls: ReturnType<typeof watchControls>
   readonly failure: WatchFailure | null
+}
+
+/**
+ * A controlled responsibility-recovery result. Only prepare carries the raw
+ * challenge; view/confirm payloads keep it null. The review is what the caller
+ * shows a person; it is not an authority claim.
+ */
+export interface WatchRecoveryOutcome {
+  readonly ok: boolean
+  readonly challenge: RecoveryChallengeRecord | null
+  readonly task: WatchTaskView | null
+  readonly capability: ReturnType<typeof watchCapability>
+  readonly controls: ReturnType<typeof watchControls>
+  readonly review: RecoveryReviewView | null
+  readonly missingEvidence: string | null
+  readonly failure: WatchFailure | null
+}
+
+/** Fresh location/scope plus an optional verified observation adapter. */
+export interface WatchRecoveryPort {
+  readonly scope: (sessionID: string) => Promise<RecoveryScopeFacts | null>
+  /**
+   * Present only when this build has a verified observation runtime tuple.
+   * A production port is wired deliberately; no environment/model flag makes
+   * one appear. Tests inject a factory to exercise the seam.
+   */
+  readonly observe?: (input: {
+    readonly sessionID: string
+    readonly taskID: string
+  }) => Promise<RecoveryObservation | null>
 }
 
 /** The independent controlled delegation review; no model tool can reach it. */
@@ -250,6 +294,34 @@ export interface WatchApplication {
     readonly taskID: string
     readonly expectedVersion: number
   }): WatchGrantOutcome
+  /** Read-only controlled review; no nonce, no mutation, no model path. */
+  viewRecovery(input: {
+    readonly callerSessionID: string
+    readonly taskID: string
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<WatchRecoveryOutcome>
+  /** Prepare one private challenge for this instance as the explicit new owner. */
+  prepareRecovery(input: {
+    readonly callerSessionID: string
+    readonly taskID: string
+    readonly expectedVersion: number
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<WatchRecoveryOutcome>
+  /** Consume the reviewed challenge in one ledger transaction. */
+  confirmRecovery(input: {
+    readonly callerSessionID: string
+    readonly taskID: string
+    readonly expectedVersion: number
+    readonly challenge: string
+    readonly termsDigest: string
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<WatchRecoveryOutcome>
   /** Tasks the observer may sample; empty when the ledger is unavailable. */
   liveTasks(): readonly WatchTaskRecord[]
   upsertAlert(input: UpsertWatchAlertInput): { readonly alert: WatchAlertRecord; readonly created: boolean; readonly escalated: boolean } | undefined
@@ -299,6 +371,12 @@ export interface WatchApplicationOptions {
   readonly delegation?:
     | DelegationAuthority
     | ((ledger: Pick<WatchLedger, "delegatedAuthority">) => DelegationAuthority)
+  /**
+   * Fresh scope plus the optional verified observation source. Omitted in
+   * production until the host lane provides a verified runtime tuple; the
+   * controlled view then reports the missing fact instead of faking readiness.
+   */
+  readonly recoveryPort?: () => WatchRecoveryPort
 }
 
 interface LedgerState {
@@ -490,6 +568,175 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       return { required: true, allowed: false, reason: "delegation-guard-failed", check: null }
     }
   }
+
+  const recoveryPortFor = (): WatchRecoveryPort | undefined => {
+    try {
+      return options.recoveryPort?.()
+    } catch {
+      return undefined
+    }
+  }
+
+  const recoveryReviewFor = (
+    task: WatchTaskRecord,
+    mode: WatchMode,
+    intent: RecoveryIntent,
+    deployment: "single-host-same-location" | undefined,
+    resultingWatchState: "active" | "paused" | null,
+  ): RecoveryReviewView => ({
+    terms: WATCH_RECOVERY_TERMS,
+    newOwnerActivation: options.activationID,
+    newOwnerDescription: "this plugin instance at this location",
+    intent,
+    resultingWatchState,
+    targetSessionID: task.targetSessionID,
+    goal: task.goal,
+    mode,
+    deployment: deployment ?? null,
+    expectedTaskVersion: task.version,
+    oldOwnerActivation: task.ownerActivation,
+    oldGeneration: task.generation,
+  })
+
+  interface RecoveryRead {
+    readonly ledger: WatchLedger
+    readonly task: WatchTaskRecord
+    readonly facts: RecoveryFacts
+    readonly scope: RecoveryScopeFacts | null
+    readonly observation: RecoveryObservation | null
+    readonly host: RecoveryHostFacts
+    readonly gate: RecoveryGateResult
+  }
+
+  const readRecovery = async (input: {
+    readonly callerSessionID: string
+    readonly taskID: string
+    readonly expectedVersion?: number
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<
+    { readonly ok: true; readonly value: RecoveryRead } | { readonly ok: false; readonly failure: WatchFailure }
+  > => {
+    if (closing) return { ok: false, failure: closingFailure() }
+    const current = ensure()
+    if (current.ledger === undefined) {
+      return {
+        ok: false,
+        failure: mapLedgerFailure(current.failure?.code ?? "ledger_error", current.failure?.detail ?? "unknown"),
+      }
+    }
+    const shown = current.ledger.show({ taskID: input.taskID, sessionID: input.callerSessionID })
+    if (!shown.ok) return { ok: false, failure: mapLedgerFailure(shown.code, shown.detail) }
+    if (shown.value === null) {
+      return { ok: false, failure: { code: "E_WATCH_NOT_FOUND", reason: "No recoverable task matches this session." } }
+    }
+    if (shown.value.initiatorSessionID !== input.callerSessionID) {
+      return {
+        ok: false,
+        failure: {
+          code: "E_WATCH_CALLER_MISMATCH",
+          reason: "Only the task initiator can review or transfer this watch.",
+        },
+      }
+    }
+    const first = current.ledger.recoveryFacts(input.taskID)
+    if (!first.ok) return { ok: false, failure: mapLedgerFailure(first.code, first.detail) }
+
+    const port = recoveryPortFor()
+    let scope: RecoveryScopeFacts | null = null
+    if (port !== undefined) {
+      try {
+        scope = await port.scope(first.value.task.targetSessionID)
+      } catch {
+        scope = null
+      }
+    }
+    let observation: RecoveryObservation | null = null
+    if (port?.observe !== undefined) {
+      try {
+        observation = await port.observe({
+          sessionID: first.value.task.targetSessionID,
+          taskID: first.value.task.taskID,
+        })
+      } catch {
+        observation = null
+      }
+    }
+    if (closing) return { ok: false, failure: closingFailure() }
+
+    // The awaited ports may have taken time: re-read the durable binding rather
+    // than treating the first read as current.
+    const shownAfter = current.ledger.show({ taskID: input.taskID, sessionID: input.callerSessionID })
+    if (!shownAfter.ok) return { ok: false, failure: mapLedgerFailure(shownAfter.code, shownAfter.detail) }
+    if (shownAfter.value === null) {
+      return { ok: false, failure: { code: "E_WATCH_NOT_FOUND", reason: "No recoverable task matches this session." } }
+    }
+    const fresh = current.ledger.recoveryFacts(input.taskID)
+    if (!fresh.ok) return { ok: false, failure: mapLedgerFailure(fresh.code, fresh.detail) }
+    const task = fresh.value.task
+    const host: RecoveryHostFacts = {
+      contractVersion: observation?.contractVersion ?? null,
+      location: scope?.directory ?? null,
+      peerScope: scope?.peerScope ?? null,
+      bootID: observation?.bootID ?? null,
+      incarnation: observation?.incarnation ?? null,
+      revision: observation?.revision ?? null,
+      inboxFrontier: observation?.inboxFrontier ?? null,
+      inboxCoverage: observation?.inboxCoverage ?? null,
+      trusted: observation?.trusted ?? false,
+      gap: observation?.gap ?? false,
+      reason: observation?.reason ?? null,
+    }
+    const gate = recoveryGate({
+      task,
+      oldOwnerActivation: task.ownerActivation,
+      oldGeneration: task.generation,
+      expectedTaskVersion: input.expectedVersion ?? task.version,
+      newOwnerActivation: options.activationID,
+      targetSessionID: task.targetSessionID,
+      mode: input.mode,
+      intent: input.intent,
+      ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      stop: fresh.value.stop,
+      taskAttemptOpen: fresh.value.attemptOpen,
+      sessionUnresolved: fresh.value.sessionUnresolved,
+      host,
+      directory: scope?.directory ?? null,
+      peerScope: scope?.peerScope ?? null,
+      closing,
+      now: options.now?.() ?? Date.now(),
+    })
+    return {
+      ok: true,
+      value: { ledger: current.ledger, task, facts: fresh.value, scope, observation, host, gate },
+    }
+  }
+
+  const delegatedRecoveryRefusal = (facts: RecoveryFacts): string | null => {
+    if (facts.delegatedChild) {
+      return "a delegated child task must recover through the delegated same-task rebind branch"
+    }
+    if (facts.parentDelegationLink) {
+      return "a task with an active delegation source or child link needs the delegated cascade branch"
+    }
+    return null
+  }
+
+  const recoveryFailure = (
+    failure: WatchFailure,
+    review: RecoveryReviewView | null = null,
+    missingEvidence: string | null = null,
+  ): WatchRecoveryOutcome => ({
+    ok: false,
+    challenge: null,
+    task: null,
+    capability: watchCapability(),
+    controls: watchControls(null),
+    review,
+    missingEvidence,
+    failure,
+  })
 
   const application: Omit<WatchApplication, "settled" | "whenSettled"> = {
     status() {
@@ -1374,6 +1621,309 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       }
     },
 
+    async viewRecovery(input) {
+      if (closing) return recoveryFailure(closingFailure())
+      const caller = readIdentifier(input.callerSessionID, "callerSessionID")
+      if (!caller.ok) return recoveryFailure(invalid(caller.reason))
+      const taskID = readIdentifier(input.taskID, "taskID")
+      if (!taskID.ok) return recoveryFailure(invalid(taskID.reason))
+      if (input.deployment !== undefined && input.mode !== "limited-correction") {
+        return recoveryFailure(invalid("alert recovery has no deployment declaration"))
+      }
+      if (input.mode === "limited-correction" && input.deployment === undefined) {
+        return recoveryFailure(invalid("limited recovery needs the deployment declaration"))
+      }
+      const read = await readRecovery({
+        callerSessionID: caller.value,
+        taskID: taskID.value,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      })
+      if (!read.ok) return recoveryFailure(read.failure)
+      const { task, facts, gate } = read.value
+      const review = recoveryReviewFor(
+        task,
+        input.mode,
+        input.intent,
+        input.deployment,
+        gate.resultingWatchState,
+      )
+      const built = taskView(task, read.value.ledger)
+      const delegated = delegatedRecoveryRefusal(facts)
+      // A delegated child's content is not returned by the ordinary recovery
+      // view; its authority belongs to the delegated branch.
+      const taskResult = delegated !== null || "failure" in built ? null : built.view
+      const missingEvidence =
+        delegated ??
+        (input.intent === "resume-monitoring"
+          ? "a verified new observation baseline"
+          : gate.allowed
+            ? null
+            : gate.missingEvidence)
+      // A read that found the task is a successful view even when recovery is
+      // not ready: the caller needs the review and the missing fact, not an
+      // empty error state.
+      return {
+        ok: true,
+        challenge: null,
+        task: taskResult,
+        capability: watchCapability(),
+        controls: watchControls(null),
+        review,
+        missingEvidence,
+        failure: null,
+      }
+    },
+
+    async prepareRecovery(input) {
+      if (closing) return recoveryFailure(closingFailure())
+      const caller = readIdentifier(input.callerSessionID, "callerSessionID")
+      if (!caller.ok) return recoveryFailure(invalid(caller.reason))
+      const taskID = readIdentifier(input.taskID, "taskID")
+      if (!taskID.ok) return recoveryFailure(invalid(taskID.reason))
+      if (input.intent === "resume-monitoring") {
+        return recoveryFailure(
+          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
+          null,
+          "a verified new observation baseline",
+        )
+      }
+      if (input.deployment !== undefined && input.mode !== "limited-correction") {
+        return recoveryFailure(invalid("alert recovery has no deployment declaration"))
+      }
+      if (input.mode === "limited-correction" && input.deployment === undefined) {
+        return recoveryFailure(invalid("limited recovery needs the deployment declaration"))
+      }
+      const read = await readRecovery({
+        callerSessionID: caller.value,
+        taskID: taskID.value,
+        expectedVersion: input.expectedVersion,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      })
+      if (!read.ok) return recoveryFailure(read.failure)
+      const { task, facts, gate, observation, scope } = read.value
+      const review = recoveryReviewFor(
+        task,
+        input.mode,
+        input.intent,
+        input.deployment,
+        gate.resultingWatchState,
+      )
+      const delegated = delegatedRecoveryRefusal(facts)
+      if (delegated !== null) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_INVALID_TRANSITION",
+            reason: `Ordinary recovery cannot transfer this task: ${delegated}.`,
+          },
+          review,
+          delegated,
+        )
+      }
+      if (!gate.allowed) {
+        return recoveryFailure(recoveryGateFailure(gate.stopReason), review, gate.missingEvidence)
+      }
+      if (input.mode === "limited-correction" && observation === null) {
+        return recoveryFailure(
+          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
+          review,
+          "a verified host observation adapter",
+        )
+      }
+      if (scope === null) {
+        return recoveryFailure(
+          unsupported("The current location and plugin scope cannot be verified."),
+          review,
+          "the current same host location and known plugin scope",
+        )
+      }
+      const prepared = read.value.ledger.prepareRecovery({
+        taskId: task.taskID,
+        callerSessionId: caller.value,
+        oldOwnerActivation: task.ownerActivation,
+        oldGeneration: task.generation,
+        expectedVersion: input.expectedVersion,
+        newOwnerActivation: options.activationID,
+        targetSessionId: task.targetSessionID,
+        directory: scope.directory,
+        peerScope: scope.peerScope,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+        ...(observation === null || input.mode !== "limited-correction"
+          ? {}
+          : {
+              hostContractVersion: observation.contractVersion ?? undefined,
+              hostBootID: observation.bootID ?? undefined,
+              hostIncarnation: observation.incarnation ?? undefined,
+              hostRevision: observation.revision ?? undefined,
+              hostInboxFrontier: observation.inboxFrontier ?? undefined,
+              hostInboxCoverage: observation.inboxCoverage,
+            }),
+        at: options.now?.() ?? Date.now(),
+      })
+      if (!prepared.ok) return recoveryFailure(mapLedgerFailure(prepared.code, prepared.detail), review)
+      const built = taskView(task, read.value.ledger)
+      return {
+        ok: true,
+        challenge: prepared.value,
+        task: "failure" in built ? null : built.view,
+        capability: watchCapability(),
+        controls: watchControls(null),
+        review,
+        missingEvidence: null,
+        failure: null,
+      }
+    },
+
+    async confirmRecovery(input) {
+      if (closing) return recoveryFailure(closingFailure())
+      const caller = readIdentifier(input.callerSessionID, "callerSessionID")
+      if (!caller.ok) return recoveryFailure(invalid(caller.reason))
+      const taskID = readIdentifier(input.taskID, "taskID")
+      if (!taskID.ok) return recoveryFailure(invalid(taskID.reason))
+      const challenge = readIdentifier(input.challenge, "challenge")
+      if (!challenge.ok) return recoveryFailure(invalid(challenge.reason))
+      const termsDigest = readIdentifier(input.termsDigest, "termsDigest")
+      if (!termsDigest.ok) return recoveryFailure(invalid(termsDigest.reason))
+      if (input.intent === "resume-monitoring") {
+        return recoveryFailure(
+          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
+          null,
+          "a verified new observation baseline",
+        )
+      }
+      if (input.deployment !== undefined && input.mode !== "limited-correction") {
+        return recoveryFailure(invalid("alert recovery has no deployment declaration"))
+      }
+      if (input.mode === "limited-correction" && input.deployment === undefined) {
+        return recoveryFailure(invalid("limited recovery needs the deployment declaration"))
+      }
+      const read = await readRecovery({
+        callerSessionID: caller.value,
+        taskID: taskID.value,
+        expectedVersion: input.expectedVersion,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      })
+      if (!read.ok) return recoveryFailure(read.failure)
+      const { task, facts, gate, observation, scope } = read.value
+      const review = recoveryReviewFor(
+        task,
+        input.mode,
+        input.intent,
+        input.deployment,
+        gate.resultingWatchState,
+      )
+      const delegated = delegatedRecoveryRefusal(facts)
+      if (delegated !== null) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_INVALID_TRANSITION",
+            reason: `Ordinary recovery cannot transfer this task: ${delegated}.`,
+          },
+          review,
+          delegated,
+        )
+      }
+      if (!gate.allowed) {
+        return recoveryFailure(recoveryGateFailure(gate.stopReason), review, gate.missingEvidence)
+      }
+      if (input.mode === "limited-correction" && observation === null) {
+        return recoveryFailure(
+          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
+          review,
+          "a verified host observation adapter",
+        )
+      }
+      if (scope === null || facts.stop.closedAt === null) {
+        return recoveryFailure(
+          unsupported("The current location/scope or old quiescence proof cannot be verified."),
+          review,
+          "the current same host location, known plugin scope and closed quiescence proof",
+        )
+      }
+      const currentTerms = recoveryTermsDigest({
+        taskID: task.taskID,
+        oldOwnerActivation: task.ownerActivation,
+        oldGeneration: task.generation,
+        expectedTaskVersion: task.version,
+        newOwnerActivation: options.activationID,
+        targetSessionID: task.targetSessionID,
+        directory: scope.directory,
+        peerScope: scope.peerScope,
+        mode: input.mode,
+        intent: input.intent,
+        deployment: input.deployment ?? null,
+        stopClosedAt: facts.stop.closedAt,
+        hostContractVersion:
+          input.mode === "limited-correction" ? (observation?.contractVersion ?? null) : null,
+        hostBootID: input.mode === "limited-correction" ? (observation?.bootID ?? null) : null,
+        hostIncarnation:
+          input.mode === "limited-correction" ? (observation?.incarnation ?? null) : null,
+        hostRevision: input.mode === "limited-correction" ? (observation?.revision ?? null) : null,
+        hostInboxFrontier:
+          input.mode === "limited-correction" ? (observation?.inboxFrontier ?? null) : null,
+        hostInboxCoverage:
+          input.mode === "limited-correction" ? (observation?.inboxCoverage ?? null) : null,
+      })
+      if (termsDigest.value !== currentTerms) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_STALE",
+            reason: "The reviewed recovery terms changed; review the task again before confirming.",
+            detail: "terms-mismatch",
+          },
+          review,
+          "the reviewed recovery terms are no longer current",
+        )
+      }
+      const confirmed = read.value.ledger.confirmRecovery({
+        challenge: challenge.value,
+        taskId: task.taskID,
+        callerSessionId: caller.value,
+        oldOwnerActivation: task.ownerActivation,
+        oldGeneration: task.generation,
+        expectedVersion: input.expectedVersion,
+        newOwnerActivation: options.activationID,
+        targetSessionId: task.targetSessionID,
+        directory: scope.directory,
+        peerScope: scope.peerScope,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+        termsDigest: termsDigest.value,
+        ...(observation === null || input.mode !== "limited-correction"
+          ? {}
+          : {
+              hostContractVersion: observation.contractVersion ?? undefined,
+              hostBootID: observation.bootID ?? undefined,
+              hostIncarnation: observation.incarnation ?? undefined,
+              hostRevision: observation.revision ?? undefined,
+              hostInboxFrontier: observation.inboxFrontier ?? undefined,
+              hostInboxCoverage: observation.inboxCoverage,
+            }),
+        at: options.now?.() ?? Date.now(),
+      })
+      if (!confirmed.ok) return recoveryFailure(mapLedgerFailure(confirmed.code, confirmed.detail), review)
+      notify()
+      const built = taskView(confirmed.value.task, read.value.ledger)
+      return {
+        ok: true,
+        challenge: null,
+        task: "failure" in built ? null : built.view,
+        capability: watchCapability(),
+        controls: watchControls(null),
+        review,
+        missingEvidence: null,
+        failure: null,
+      }
+    },
+
     liveTasks() {
       const current = ensure()
       if (current.ledger === undefined) return []
@@ -1428,6 +1978,9 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     confirmDelegationGrant: (input) => track(application.confirmDelegationGrant(input)),
     revokeDelegationGrant: (input) => track(application.revokeDelegationGrant(input)),
     delegationView: (input) => track(application.delegationView(input)),
+    viewRecovery: (input) => track(application.viewRecovery(input)),
+    prepareRecovery: (input) => track(application.prepareRecovery(input)),
+    confirmRecovery: (input) => track(application.confirmRecovery(input)),
     receipt: (input) => track(application.receipt(input)),
     async settled(timeoutMs = 10_000) {
       const pending = [...inFlight]
@@ -1488,6 +2041,72 @@ function invalid(reason: string): WatchFailure {
 
 function unsupported(reason: string): WatchFailure {
   return { code: "E_WATCH_UNSUPPORTED", reason }
+}
+
+function recoveryGateFailure(reason: RecoveryStopReason | null): WatchFailure {
+  switch (reason) {
+    case null:
+      return invalid("Recovery is not allowed for this task.")
+    case "closing":
+      return closingFailure()
+    case "task-ended":
+      return { code: "E_WATCH_ENDED", reason: "The watch has ended; recovery cannot resurrect it." }
+    case "task-completed":
+      return {
+        code: "E_WATCH_INVALID_TRANSITION",
+        reason: "The task is completed; recovery cannot reopen finished work.",
+      }
+    case "old-owner-mismatch":
+    case "old-generation-mismatch":
+    case "task-version-stale":
+    case "terms-mismatch":
+      return {
+        code: "E_WATCH_STALE",
+        reason: "The task, old owner/generation or reviewed terms changed; review it again.",
+      }
+    case "stop-proof-missing":
+    case "stop-proof-pending":
+    case "stop-proof-binding":
+    case "stop-proof-unclosed":
+      return {
+        code: "E_WATCH_INVALID_TRANSITION",
+        reason: "The old executor has no matching closed quiescence proof; the task stays safely paused.",
+      }
+    case "pending-attempt":
+    case "session-unresolved":
+      return {
+        code: "E_WATCH_INVALID_TRANSITION",
+        reason: "An unresolved attempt or receipt still exists; resolve it before recovery.",
+      }
+    case "new-owner-invalid":
+    case "new-owner-same":
+      return {
+        code: "E_WATCH_INVALID",
+        reason: "The new owner must be this plugin instance and must differ from the old owner.",
+      }
+    case "target-mismatch":
+    case "location-mismatch":
+    case "scope-mismatch":
+    case "mode-invalid":
+    case "intent-invalid":
+    case "deployment-required":
+      return { code: "E_WATCH_INVALID", reason: `Recovery review is invalid: ${reason}.` }
+    case "location-unknown":
+    case "scope-unknown":
+      return {
+        code: "E_WATCH_UNSUPPORTED",
+        reason: "The current host location and plugin scope cannot be verified.",
+      }
+    case "host-contract-missing":
+    case "host-untrusted":
+    case "host-gap":
+    case "host-incarnation-mismatch":
+    case "resume-host-unready":
+      return {
+        code: "E_WATCH_UNSUPPORTED",
+        reason: "A verified host observation baseline is not available; no recovery was attempted.",
+      }
+  }
 }
 
 function receiptFailure(failure: WatchFailure): WatchReceiptOutcome {

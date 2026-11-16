@@ -1,0 +1,441 @@
+/**
+ * The controlled recovery service path, with a real ledger and a fake internal
+ * scope/observation port. The model tool never reaches these methods.
+ */
+
+import { afterEach, describe, expect, test } from "bun:test"
+import { Database } from "bun:sqlite"
+import { createHash } from "node:crypto"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import type { WatchTaskRecord } from "../src/domain/watch.ts"
+import { openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
+import {
+  createWatchApplication,
+  type WatchApplication,
+  type WatchRecoveryPort,
+} from "../src/watch/service.ts"
+import type { RecoveryObservation } from "../src/watch/recovery.ts"
+
+const runtimeVersion = (() => {
+  const db = new Database(":memory:")
+  const row = db.query("SELECT sqlite_version() AS version").get() as { version: string }
+  db.close()
+  return row.version
+})()
+const safeRuntime = (() => {
+  const left = runtimeVersion.split(".").map((part) => Number.parseInt(part, 10))
+  const right = [3, 51, 3]
+  for (let index = 0; index < 3; index += 1) {
+    const a = left[index] ?? 0
+    const b = right[index] ?? 0
+    if (a !== b) return a > b
+  }
+  return true
+})()
+const describeService = safeRuntime ? describe : describe.skip
+
+const scratch: string[] = []
+afterEach(() => {
+  for (const directory of scratch.splice(0)) rmSync(directory, { recursive: true, force: true })
+})
+
+const TARGET = "ses_target"
+const OLD_OWNER = "act-old"
+const NEW_OWNER = "act-new"
+const DIRECTORY = "/tmp/opencode/recovery-service"
+const SCOPE = "project-a"
+
+function observation(overrides: Partial<RecoveryObservation> = {}): RecoveryObservation {
+  return {
+    contractVersion: 1,
+    bootID: "boot-1",
+    incarnation: "inc-1",
+    revision: 1,
+    inboxFrontier: 1,
+    inboxCoverage: "exact",
+    trusted: true,
+    gap: false,
+    reason: null,
+    ...overrides,
+  }
+}
+
+interface Harness {
+  readonly ledger: WatchLedger
+  readonly app: WatchApplication
+  readonly clock: { value: number }
+  readonly changes: { value: number }
+  readonly observe?: RecoveryObservation
+  readonly close: () => void
+}
+
+function harness(options: { readonly observe?: RecoveryObservation } = {}): Harness {
+  const directory = mkdtempSync(join(tmpdir(), "session-peers-recovery-service-"))
+  scratch.push(directory)
+  const path = join(directory, "watch-ledger.sqlite3")
+  const clock = { value: 1_000 }
+  const opened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
+  if (!opened.ok) throw new Error(`${opened.code}: ${opened.detail}`)
+  const port: WatchRecoveryPort = {
+    async scope(sessionID) {
+      return sessionID === TARGET ? { directory: DIRECTORY, peerScope: SCOPE } : null
+    },
+    ...(options.observe === undefined
+      ? {}
+      : {
+          async observe(input) {
+            return input.sessionID === TARGET ? options.observe! : null
+          },
+        }),
+  }
+  const changes = { value: 0 }
+  const app = createWatchApplication({
+    ledgerPath: path,
+    activationID: NEW_OWNER,
+    now: () => clock.value,
+    onChanged: () => {
+      changes.value += 1
+    },
+    recoveryPort: () => port,
+  })
+  return {
+    ledger: opened.ledger,
+    app,
+    clock,
+    changes,
+    ...(options.observe === undefined ? {} : { observe: options.observe }),
+    close() {
+      app.dispose()
+      opened.ledger.close()
+    },
+  }
+}
+
+function seed(ledger: WatchLedger): WatchTaskRecord {
+  const enrolled = ledger.enroll({
+    requestId: "recovery-service-task",
+    initiatorSessionId: TARGET,
+    targetSessionId: TARGET,
+    goal: "ship the recovered task",
+    mode: "alert",
+    ownerActivation: OLD_OWNER,
+  })
+  if (!enrolled.ok) throw new Error(`${enrolled.code}: ${enrolled.detail}`)
+  const began = ledger.report({
+    taskId: enrolled.value.task.taskID,
+    callerSessionId: TARGET,
+    expectedVersion: enrolled.value.task.version,
+    reportId: "recovery-service-begin",
+    kind: "begin",
+    evidence: {},
+  })
+  if (!began.ok) throw new Error(`${began.code}: ${began.detail}`)
+  return began.value.task
+}
+
+function quiesce(ledger: WatchLedger, task: WatchTaskRecord, clock: { value: number }): void {
+  const began = ledger.beginExecutorStop({
+    tasks: [{ taskID: task.taskID, generation: task.generation, ownerActivation: OLD_OWNER }],
+    at: clock.value,
+    inFlightAtStop: 0,
+  })
+  if (!began.ok) throw new Error(`${began.code}: ${began.detail}`)
+  const completed = ledger.completeExecutorStop({
+    taskID: task.taskID,
+    generation: task.generation,
+    ownerActivation: OLD_OWNER,
+    at: clock.value,
+    inFlightAtStop: 0,
+  })
+  if (!completed.ok) throw new Error(`${completed.code}: ${completed.detail}`)
+}
+
+describeService("recovery service", () => {
+  test("view reports missing facts and never issues a nonce or mutation", async () => {
+    const h = harness()
+    try {
+      const task = seed(h.ledger)
+      const before = await h.app.viewRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(before.ok).toBe(true)
+      expect(before.challenge).toBeNull()
+      expect(before.missingEvidence).toBe("requires a persisted quiesced stop record")
+      expect(before.review).toMatchObject({ newOwnerActivation: NEW_OWNER, intent: "transfer-only" })
+      expect(h.ledger.show({ sessionID: TARGET, taskID: task.taskID })).toMatchObject({
+        ok: true,
+        value: { ownerActivation: OLD_OWNER, generation: task.generation, version: task.version },
+      })
+      expect(h.ledger.recoveryAudit(task.taskID)).toMatchObject({ ok: true, value: null })
+
+      quiesce(h.ledger, task, h.clock)
+      const ready = await h.app.viewRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(ready).toMatchObject({
+        ok: true,
+        challenge: null,
+        missingEvidence: null,
+        review: { resultingWatchState: "active" },
+      })
+      const raw = new Database(h.ledger.path)
+      const challenges = raw.query("SELECT COUNT(*) AS n FROM watch_recovery_challenges").get() as { n: number }
+      raw.close()
+      expect(challenges.n).toBe(0)
+    } finally {
+      h.close()
+    }
+  })
+
+  test("prepare/confirm keep identity and budget, revoke old grant and hide the nonce", async () => {
+    const h = harness()
+    try {
+      const task = seed(h.ledger)
+      quiesce(h.ledger, task, h.clock)
+      const prepared = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      const nonce = prepared.challenge.challenge
+      expect(nonce.length).toBeGreaterThan(0)
+      expect(prepared.review).toMatchObject({
+        newOwnerActivation: NEW_OWNER,
+        newOwnerDescription: "this plugin instance at this location",
+        resultingWatchState: "active",
+      })
+
+      const view = await h.app.viewRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(view.challenge).toBeNull()
+      expect(JSON.stringify(view)).not.toContain(nonce)
+
+      const wrong = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: nonce,
+        termsDigest: "changed",
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(wrong).toMatchObject({ ok: false, failure: { code: "E_WATCH_STALE" } })
+
+      await Promise.resolve()
+      const confirmed = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: nonce,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
+      expect(confirmed.task).toMatchObject({
+        taskID: task.taskID,
+        goal: task.goal,
+        targetSessionID: task.targetSessionID,
+        ownership: "this-instance",
+        generation: task.generation + 1,
+        attempts: { used: 0, limit: 3 },
+        watchState: "active",
+      })
+      expect(h.ledger.show({ sessionID: TARGET, taskID: task.taskID })).toMatchObject({
+        ok: true,
+        value: { ownerActivation: NEW_OWNER },
+      })
+      expect(h.changes.value).toBe(1)
+      const audit = h.ledger.recoveryAudit(task.taskID)
+      if (!audit.ok || audit.value === null) throw new Error("audit missing")
+      expect(audit.value.challengeRef).toBe(
+        createHash("sha256").update(nonce).digest("hex"),
+      )
+      expect(JSON.stringify(audit.value)).not.toContain(nonce)
+      const raw = new Database(h.ledger.path)
+      const auditRows = raw.query("SELECT * FROM watch_recovery_audit").all()
+      const challengeRows = raw.query("SELECT * FROM watch_recovery_challenges").all()
+      raw.close()
+      expect(JSON.stringify(auditRows)).not.toContain(nonce)
+      expect(JSON.stringify(challengeRows)).toContain(nonce)
+    } finally {
+      h.close()
+    }
+  })
+
+  test("transfer-only preserves paused and resume-monitoring stays unavailable", async () => {
+    const h = harness({ observe: observation() })
+    try {
+      let task = seed(h.ledger)
+      const paused = h.ledger.control({
+        taskId: task.taskID,
+        callerSessionId: TARGET,
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(paused.code)
+      task = paused.value.task
+      quiesce(h.ledger, task, h.clock)
+      const prepared = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      const confirmed = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
+      expect(confirmed.task).toMatchObject({ watchState: "paused", ownership: "this-instance" })
+      expect(h.ledger.show({ sessionID: TARGET, taskID: task.taskID })).toMatchObject({
+        ok: true,
+        value: { ownerActivation: NEW_OWNER, watchState: "paused" },
+      })
+
+      const view = await h.app.viewRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(view).toMatchObject({
+        ok: true,
+        challenge: null,
+        missingEvidence: "a verified new observation baseline",
+        failure: null,
+      })
+      const refused = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: confirmed.task.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(refused).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_UNSUPPORTED" },
+      })
+    } finally {
+      h.close()
+    }
+  })
+
+  test("limited needs a verified exact observation; live coverage is refused", async () => {
+    const noObservation = harness()
+    try {
+      const task = seed(noObservation.ledger)
+      quiesce(noObservation.ledger, task, noObservation.clock)
+      const unavailable = await noObservation.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+      })
+      expect(unavailable).toMatchObject({
+        ok: false,
+        failure: { code: "E_WATCH_UNSUPPORTED" },
+      })
+      expect(unavailable.missingEvidence).toContain("host observation")
+    } finally {
+      noObservation.close()
+    }
+
+    const live = harness({ observe: observation({ inboxCoverage: "live" }) })
+    try {
+      const task = seed(live.ledger)
+      quiesce(live.ledger, task, live.clock)
+      const refused = await live.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+      })
+      expect(refused).toMatchObject({ ok: false, failure: { code: "E_WATCH_UNSUPPORTED" } })
+      expect(refused.missingEvidence).toContain("host observation")
+    } finally {
+      live.close()
+    }
+
+    const exact = harness({ observe: observation() })
+    try {
+      const task = seed(exact.ledger)
+      quiesce(exact.ledger, task, exact.clock)
+      const prepared = await exact.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      const confirmed = await exact.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+      })
+      if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
+      expect(confirmed.task).toMatchObject({
+        mode: "limited-correction",
+        ownership: "this-instance",
+        generation: task.generation + 1,
+      })
+      expect(exact.ledger.show({ sessionID: TARGET, taskID: task.taskID })).toMatchObject({
+        ok: true,
+        value: { ownerActivation: NEW_OWNER },
+      })
+      const grant = exact.ledger.correction(task.taskID)
+      expect(grant).toMatchObject({
+        ok: true,
+        value: {
+          grant: {
+            state: "granted",
+            mode: "limited-correction",
+            generation: task.generation + 1,
+            scopeTargetSessionID: task.targetSessionID,
+          },
+        },
+      })
+      const audit = exact.ledger.recoveryAudit(task.taskID)
+      if (!audit.ok || audit.value === null) throw new Error("audit missing")
+      if (!grant.ok || grant.value.grant === null) throw new Error("grant missing")
+      expect(grant.value.grant.confirmationID).toBe(audit.value.challengeRef)
+    } finally {
+      exact.close()
+    }
+  })
+})
