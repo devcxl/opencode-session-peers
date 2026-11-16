@@ -136,7 +136,8 @@ response (plus the private challenge row). `confirm` re-reads the durable task b
 location/scope around the observation await and compares scope versions (or
 directory/peerScope when unversioned), rechecks the reviewed terms and current
 task binding, then lets the synchronous ledger transaction repeat the durable
-checks. A successful confirm calls the existing `watchChanged` nudge, whose
+checks. A versioned scope port is the stronger contract; without one only the
+directory/peerScope values are comparable. A successful confirm calls the existing `watchChanged` nudge, whose
 event payload is only `{ at }`.
 
 The production wiring supplies only the fresh scope port. It deliberately does
