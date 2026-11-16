@@ -28,6 +28,12 @@ The audit and the new grant confirmation store only `challenge_ref`; the raw
 challenge nonce remains solely in the private challenge row and the controlled
 closure. Audit JSON/rows never contain the nonce.
 
+Schema 12 is the unreleased #64 shape; the recovery columns were finalized
+before this branch merges, so there is no in-place `12→13` step. A schema-12
+store created by an earlier unmerged build is not a released format and is not
+silently altered; open validates the required recovery columns and fails
+closed instead.
+
 Migration is `10→11→12` or `11→12`, additive and transactional. Expected
 ledger id, canonical path and protocol are checked inside `BEGIN IMMEDIATE`
 before CREATE/UPDATE, including the already-migrated idempotent branch. If
