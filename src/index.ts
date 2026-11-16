@@ -301,10 +301,16 @@ export default {
       // Close the mutation entries synchronously before awaiting any in-flight
       // work. Receipts/grants/reports must not acquire new permits after this.
       watch?.beginClosing()
+      // The executor's synchronous stopping entry clears queued work before
+      // the observer is disposed and before any in-flight call is awaited.
+      executor?.beginStopping()
       // Stop the observer's scheduling synchronously before waiting for the
       // executor, so proactive alerts cannot keep writing while it drains.
       observer?.dispose()
-      await executor?.close()
+      const stop = await executor?.close()
+      if (stop !== undefined && !stop.quiesced) {
+        warn(`watch executor stopped without a quiescence record: ${stop.reason ?? "unknown reason"}`)
+      }
       await surface.dispose()
       await contextInjection?.dispose()
       watch?.dispose()
