@@ -105,10 +105,15 @@ PRIMARY KEY (task_id, generation, owner_activation)
 
 The migration is additive and transactional:
 
-1. Read metadata; only schema 10 with protocol 1 is accepted.
-2. In one `BEGIN IMMEDIATE` transaction, create
-   `watch_executor_stops` if missing, validate its columns, update the stored
-   schema version, and commit.
+1. Read metadata; only schema 10 with protocol 1 is accepted, after the
+   canonical path, ledger id, anchor ledger id, required tables/columns and
+   attempts/delegation integrity checks pass.
+2. In one `BEGIN IMMEDIATE` transaction, first re-read the metadata and require
+   the **expected ledger id, canonical path and protocol** captured by the
+   validated open; only then create `watch_executor_stops` if missing, validate
+   its columns, update the stored schema version, and commit. The idempotent
+   branch for another opener that already reached 11 performs the same identity
+   checks before returning.
 3. The identity anchor is updated from schema 10 to 11 with the same ledger id
    and canonical path. The database and anchor are separate files, so this is
    not an atomic cross-file operation: the DB transaction commits first; an

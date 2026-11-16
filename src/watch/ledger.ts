@@ -1242,7 +1242,10 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
       assertAttemptsIntegrity(db)
       assertDelegationIntegrity(db)
       if (older) {
-        migrateSchema10To11(db)
+        migrateSchema10To11(db, {
+          ledgerId: early.ledgerId,
+          canonicalPath: path,
+        })
         tables.add("watch_executor_stops")
         const after = readMetadata(db)
         if (
@@ -1366,13 +1369,28 @@ function initializeLedger(db: Database, canonical: string, now: number): void {
  * never rewritten or recreated. Unknown/older schemas are refused before any
  * mutation, and a failed migration rolls back completely.
  */
-function migrateSchema10To11(db: Database): void {
+function migrateSchema10To11(
+  db: Database,
+  expected: { readonly ledgerId: string; readonly canonicalPath: string },
+): void {
   db.transaction(() => {
     const metadata = readMetadata(db)
     if (metadata.protocolVersion !== WATCH_LEDGER_PROTOCOL_VERSION) {
       throw new LedgerFailure(
         "unsupported_schema",
         `protocol_version=${String(metadata.protocolVersion)}`,
+      )
+    }
+    if (metadata.ledgerId !== expected.ledgerId) {
+      throw new LedgerFailure(
+        "ledger_mismatch",
+        `the schema migration ledger id changed: ${String(metadata.ledgerId)}`,
+      )
+    }
+    if (metadata.canonicalPath !== expected.canonicalPath) {
+      throw new LedgerFailure(
+        "ledger_path_mismatch",
+        `the schema migration canonical path changed: ${String(metadata.canonicalPath)}`,
       )
     }
     if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
