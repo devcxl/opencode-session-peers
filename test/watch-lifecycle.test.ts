@@ -1050,6 +1050,54 @@ describeLifecycle("executor lifecycle", () => {
     expect(readFileSync(currentAnchorPath, "utf8")).toBe(currentAnchorBefore)
   })
 
+  test("the 10→11 migration accepts another opener that already reached 12", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    const path = ledger.path
+    let taskID = ""
+    try {
+      const task = seed(ledger, clock)
+      taskID = task.taskID
+    } finally {
+      ledger.close()
+    }
+    const raw = new Database(path)
+    const meta = Object.fromEntries(
+      (raw.query("SELECT key, value FROM meta").all() as Array<{ key: string; value: string }>).map((row) => [
+        row.key,
+        row.value,
+      ]),
+    ) as Record<string, string>
+    expect(meta["schema_version"]).toBe("12")
+    expect(() =>
+      migrateSchema10To11(raw, {
+        ledgerId: meta["ledger_id"]!,
+        canonicalPath: path,
+        protocolVersion: 1,
+      }),
+    ).not.toThrow()
+    const after = raw.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string }
+    const recovery = raw
+      .query(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'watch_recovery_audit'",
+      )
+      .get() as { name: string } | null
+    raw.close()
+    expect(after.value).toBe("12")
+    expect(recovery).not.toBeNull()
+
+    const reopened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
+    if (!reopened.ok) throw new Error(`${reopened.code}: ${reopened.detail}`)
+    try {
+      expect(reopened.ledger.show({ taskID, sessionID: "ses_a" })).toMatchObject({
+        ok: true,
+        value: { goal: "ship the lifecycle slice" },
+      })
+    } finally {
+      reopened.ledger.close()
+    }
+  })
+
   test("a schema-10 ledger migrates to 11 in one transaction and keeps history", () => {
     const clock = { value: 1_000 }
     const ledger = open(clock)

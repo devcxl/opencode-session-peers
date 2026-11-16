@@ -1291,15 +1291,18 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
         })
         tables.add("watch_executor_stops")
         const after = readMetadata(db)
+        // Another opener may have completed both additive steps while this one
+        // waited for the lock. Trust the version it actually reached; never
+        // rerun 10→11 or downgrade the meta row to satisfy an assumption.
         if (
-          after.schemaVersion !== 11 ||
+          (after.schemaVersion !== 11 && after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION) ||
           after.ledgerId !== early.ledgerId ||
           after.canonicalPath !== path
         ) {
           throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
         }
         assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
-        schema = 11
+        schema = after.schemaVersion
       }
       if (schema === 11) {
         migrateSchema11To12(db, {
@@ -1316,6 +1319,11 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
         ) {
           throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
         }
+        assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
+        assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
+        schema = after.schemaVersion
+      }
+      if (schema === WATCH_LEDGER_SCHEMA_VERSION) {
         assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
         assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
       }
