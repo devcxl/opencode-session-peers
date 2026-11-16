@@ -2,7 +2,9 @@
 
 Status: first pass only. This is not #64 completion and does not implement
 ownership transfer, delegated-parent rebinding, resume, private recovery RPC or
-UI. The parent owns full-suite, two-axis and real-host acceptance.
+UI. The parent owns full-suite, two-axis and real-host acceptance. Schema 11
+described below was later extended by the additive schema 12 recovery tables;
+see `watchdog-64-recovery.md` for the second-pass slice.
 
 ## What is implemented
 
