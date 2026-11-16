@@ -42,10 +42,28 @@ export interface RecoveryHostFacts {
   readonly bootID: string | null
   readonly incarnation: string | null
   readonly revision: number | null
+  /** Cursor is the next aggregate durable sequence, not a max-inclusive value. */
   readonly inboxFrontier: number | null
+  readonly inboxCoverage: "exact" | "live" | null
   readonly trusted: boolean
   readonly gap: boolean
   readonly reason: string | null
+}
+
+/**
+ * What a verified observation adapter returns. Scope/location are supplied by
+ * the separate fresh scope port; this type deliberately cannot override them.
+ */
+export interface RecoveryObservation
+  extends Omit<RecoveryHostFacts, "location" | "peerScope" | "inboxCoverage"> {
+  /** The adapter must state whether the inbox cursor is durable-exact. */
+  readonly inboxCoverage: "exact" | "live"
+}
+
+/** Fresh location/scope facts for the target session, from a trusted port. */
+export interface RecoveryScopeFacts {
+  readonly directory: string
+  readonly peerScope: string
 }
 
 /** The persisted fence subset; it carries no trust or permission flags. */
@@ -54,7 +72,9 @@ export interface RecoveryHostFence {
   readonly bootID: string
   readonly incarnation: string
   readonly revision: number
+  /** Next aggregate durable inbox sequence; a live-only cursor is not usable. */
   readonly inboxFrontier: number
+  readonly inboxCoverage: "exact"
 }
 
 export function readRecoveryHostFence(input: {
@@ -63,9 +83,13 @@ export function readRecoveryHostFence(input: {
   readonly incarnation: unknown
   readonly revision: unknown
   readonly inboxFrontier: unknown
+  readonly inboxCoverage: unknown
 }): Checked<RecoveryHostFence> {
   if (input.contractVersion !== 1) {
     return { ok: false, reason: "host contractVersion must be 1" }
+  }
+  if (input.inboxCoverage !== "exact") {
+    return { ok: false, reason: "host inbox coverage must be exact" }
   }
   const boot = readIdentifier(input.bootID, "host bootID")
   if (!boot.ok) return boot
@@ -85,6 +109,7 @@ export function readRecoveryHostFence(input: {
       incarnation: incarnation.value,
       revision: input.revision as number,
       inboxFrontier: input.inboxFrontier as number,
+      inboxCoverage: "exact",
     },
   }
 }
@@ -206,6 +231,7 @@ export function recoveryTermsDigest(input: {
   readonly hostIncarnation: string | null
   readonly hostRevision: number | null
   readonly hostInboxFrontier: number | null
+  readonly hostInboxCoverage: "exact" | "live" | null
 }): string {
   return createDigest([
     WATCH_RECOVERY_TERMS,
@@ -227,6 +253,7 @@ export function recoveryTermsDigest(input: {
     input.hostIncarnation,
     input.hostRevision,
     input.hostInboxFrontier,
+    input.hostInboxCoverage,
   ])
 }
 
@@ -324,16 +351,21 @@ export function recoveryGate(input: RecoveryGateInput): RecoveryGateResult {
   if (!intent.ok) return stop(gates, "intent-invalid")
 
   const host = input.host
-  const hostContract =
-    host !== null &&
-    host.contractVersion === 1 &&
-    host.bootID !== null &&
-    host.incarnation !== null &&
-    host.revision !== null &&
-    host.inboxFrontier !== null
-  const requireHost =
-    input.mode === "limited-correction" ||
-    (intent.value === "resume-monitoring" && input.task.watchState === "paused")
+  const hostFence =
+    host === null
+      ? null
+      : readRecoveryHostFence({
+          contractVersion: host.contractVersion,
+          bootID: host.bootID,
+          incarnation: host.incarnation,
+          revision: host.revision,
+          inboxFrontier: host.inboxFrontier,
+          inboxCoverage: host.inboxCoverage,
+        })
+  const hostContract = hostFence !== null && hostFence.ok
+  // Resume-monitoring always needs a fresh baseline, even when the task is
+  // still active; a live task is not evidence that the new owner can observe it.
+  const requireHost = input.mode === "limited-correction" || intent.value === "resume-monitoring"
   if (requireHost) {
     push(
       "host",
@@ -343,7 +375,7 @@ export function recoveryGate(input: RecoveryGateInput): RecoveryGateResult {
         : `v${host.contractVersion ?? "?"}/${host.bootID ?? "?"}/${host.incarnation ?? "?"}/${host.revision ?? "?"}/${host.inboxFrontier ?? "?"}`,
       "host observation contractVersion 1 with boot/incarnation/revision/inbox frontier",
     )
-    if (!hostContract) {
+    if (host === null || hostFence === null || !hostFence.ok) {
       return stop(
         gates,
         input.mode === "limited-correction" ? "host-contract-missing" : "resume-host-unready",

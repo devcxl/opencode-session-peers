@@ -45,6 +45,7 @@ function host(overrides: Partial<RecoveryHostFacts> = {}): RecoveryHostFacts {
     incarnation: "inc-1",
     revision: 5,
     inboxFrontier: 7,
+    inboxCoverage: "exact",
     trusted: true,
     gap: false,
     reason: null,
@@ -116,6 +117,29 @@ describe("recovery gate", () => {
     expect(
       recoveryGate(input({ task: task({ watchState: "paused" }), intent: "resume-monitoring" })),
     ).toMatchObject({ allowed: true, resultingWatchState: "active" })
+    // An active task is not evidence of a fresh baseline for the new owner.
+    expect(
+      recoveryGate(input({ task: task({ watchState: "active" }), intent: "resume-monitoring", host: null })),
+    ).toMatchObject({ allowed: false, stopReason: "resume-host-unready" })
+  })
+
+  test("the host contract is validated strictly, not by non-null fields", () => {
+    const limited = { mode: "limited-correction" as const, deployment: "single-host-same-location" as const }
+    expect(
+      recoveryGate(input({ ...limited, host: host({ bootID: "" }) })),
+    ).toMatchObject({ allowed: false, stopReason: "host-contract-missing" })
+    expect(
+      recoveryGate(input({ ...limited, host: host({ incarnation: " " }) })),
+    ).toMatchObject({ allowed: false, stopReason: "host-contract-missing" })
+    expect(
+      recoveryGate(input({ ...limited, host: host({ revision: -1 }) })),
+    ).toMatchObject({ allowed: false, stopReason: "host-contract-missing" })
+    expect(
+      recoveryGate(input({ ...limited, host: host({ inboxFrontier: Number.NaN }) })),
+    ).toMatchObject({ allowed: false, stopReason: "host-contract-missing" })
+    expect(
+      recoveryGate(input({ ...limited, host: host({ inboxCoverage: "live" }) })),
+    ).toMatchObject({ allowed: false, stopReason: "host-contract-missing" })
   })
 
   test("allows a paused task but never resurrects an ended or completed one", () => {
@@ -284,6 +308,7 @@ describe("recovery gate", () => {
       hostIncarnation: null,
       hostRevision: null,
       hostInboxFrontier: null,
+      hostInboxCoverage: null,
     }
     const digest = recoveryTermsDigest(base)
     expect(digest).toBe(recoveryTermsDigest({ ...base }))
@@ -297,6 +322,7 @@ describe("recovery gate", () => {
       recoveryTermsDigest({ ...base, hostContractVersion: 1, hostBootID: "boot-1" }),
     )
     expect(digest).not.toBe(recoveryTermsDigest({ ...base, hostInboxFrontier: 9 }))
+    expect(digest).not.toBe(recoveryTermsDigest({ ...base, hostInboxCoverage: "exact" }))
     expect(WATCH_RECOVERY_TERMS).toContain("same task")
     expect(WATCH_RECOVERY_TERMS).toContain("no force")
     expect(WATCH_RECOVERY_TERMS).toContain("transfer-only")

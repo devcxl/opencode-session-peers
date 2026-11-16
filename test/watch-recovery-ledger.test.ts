@@ -147,6 +147,7 @@ function prepare(
           hostIncarnation: "inc-1",
           hostRevision: 1,
           hostInboxFrontier: 1,
+          hostInboxCoverage: "exact" as const,
         }
       : {}),
     at: clock.value,
@@ -183,6 +184,7 @@ function confirm(
           hostIncarnation: "inc-1",
           hostRevision: 1,
           hostInboxFrontier: 1,
+          hostInboxCoverage: "exact" as const,
         }
       : {}),
     termsDigest: challenge.termsDigest,
@@ -598,6 +600,9 @@ describeRecovery("recovery ledger", () => {
         prepare(ledger, task, "limited-correction", clock, { hostInboxFrontier: undefined }),
       ).toMatchObject({ ok: false, code: "invalid_input" })
       expect(
+        prepare(ledger, task, "limited-correction", clock, { hostInboxCoverage: "live" }),
+      ).toMatchObject({ ok: false, code: "invalid_input" })
+      expect(
         prepare(ledger, task, "alert", clock, { hostBootID: "boot-1" }),
       ).toMatchObject({ ok: false, code: "invalid_input" })
 
@@ -609,6 +614,7 @@ describeRecovery("recovery ledger", () => {
         incarnation: "inc-1",
         revision: 1,
         inboxFrontier: 1,
+        inboxCoverage: "exact",
       })
       clock.value += 1
       const changedFence = confirm(ledger, task, "limited-correction", prepared.value, clock, {

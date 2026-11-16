@@ -38,11 +38,13 @@ import {
   RECOVERY_REQUIRED_TABLES,
   recoveryAuditFor,
   recoveryChallengeFor,
+  recoveryFactsFor,
   REQUIRED_RECOVERY_AUDIT_COLUMNS,
   REQUIRED_RECOVERY_CHALLENGE_COLUMNS,
   type RecoveryAuditRecord,
   type RecoveryChallengeRecord,
   type RecoveryConfirmInput,
+  type RecoveryFacts,
   type RecoveryLedgerHost,
   type RecoveryPrepareInput,
 } from "./ledger-recovery.ts"
@@ -126,6 +128,7 @@ export type {
   RecoveryAuditRecord,
   RecoveryChallengeRecord,
   RecoveryConfirmInput,
+  RecoveryFacts,
   RecoveryPrepareInput,
 } from "./ledger-recovery.ts"
 
@@ -429,6 +432,7 @@ export interface WatchLedger {
   }>
   recoveryAudit(taskID: string): LedgerResult<RecoveryAuditRecord | null>
   recoveryChallenge(taskID: string): LedgerResult<RecoveryChallengeRecord | null>
+  recoveryFacts(taskID: string): LedgerResult<RecoveryFacts>
   alerts(taskID: string): LedgerResult<WatchAlertsSnapshot>
   upsertAlert(input: UpsertWatchAlertInput): LedgerResult<{
     readonly alert: WatchAlertRecord
@@ -2065,6 +2069,10 @@ class SqliteWatchLedger implements WatchLedger {
 
   recoveryChallenge(taskID: string): LedgerResult<RecoveryChallengeRecord | null> {
     return this.read(() => recoveryChallengeFor(this.recoveryHost(), taskID))
+  }
+
+  recoveryFacts(taskID: string): LedgerResult<RecoveryFacts> {
+    return this.read(() => recoveryFactsFor(this.recoveryHost(), taskID))
   }
 
   alerts(taskID: string): LedgerResult<WatchAlertsSnapshot> {
