@@ -2099,6 +2099,8 @@ function unsupported(reason: string): WatchFailure {
 
 function sameRecoveryScope(left: RecoveryScopeFacts | null, right: RecoveryScopeFacts | null): boolean {
   if (left === null || right === null) return left === right
+  // A disappearing freshness token is not a downgrade to value comparison.
+  if ((left.version === undefined) !== (right.version === undefined)) return false
   if (left.version !== undefined && right.version !== undefined && left.version !== right.version) {
     return false
   }

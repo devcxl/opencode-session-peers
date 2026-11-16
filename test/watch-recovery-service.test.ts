@@ -643,4 +643,30 @@ describeService("recovery service", () => {
       h.close()
     }
   })
+
+  test("a disappearing scope version token is stale, not a value-only match", async () => {
+    const h = harness({
+      observe: observation(),
+      scopeVersion: "v1",
+      scopeAfterObserve: { directory: DIRECTORY, peerScope: SCOPE },
+    })
+    try {
+      const task = seed(h.ledger)
+      quiesce(h.ledger, task, h.clock)
+      const prepared = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_STALE", detail: "scope-changed" },
+      })
+    } finally {
+      h.close()
+    }
+  })
 })
