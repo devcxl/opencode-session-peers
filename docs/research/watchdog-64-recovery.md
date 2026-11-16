@@ -196,6 +196,33 @@ owner/generation and cannot be reused for the new generation.
 Ordinary recovery still refuses delegated children and parents with live
 delegation links; it never guesses child fields or cascades automatically.
 
+## Same-activation manual pause/resume (plan only)
+
+Manual pause is a different intent from responsibility transfer: the owner
+stays the same activation, so `newOwner != oldOwner` must not be the only route
+back. The planned controlled flow is:
+
+1. For one task only, enter a per-task stopping barrier (`stopping` for that
+   task/generation), drain that task's executor chain, and write `quiesced` only
+   if it really drained with no unresolved attempt. Other tasks keep running;
+   this must not call the global `beginClosing`/shutdown coordinator.
+2. A missing/timeout/unknown drain leaves the task paused with no proof and no
+   force path. A later attempt needs a fresh controlled review.
+3. Once `quiesced` exists for the old generation, the same activation may
+   prepare a `resume-monitoring` challenge bound to the task, old owner/
+   generation/version, stop closure, target, mode and an exact host baseline.
+4. Confirmation increments the same task's generation, keeps the attempt budget/
+   episode window, clears that target's observer facts/snapshots/idle baseline,
+   and starts a new monitoring baseline from unknown. It never reuses the old
+   generation's ready facts or treats a correction receipt as readiness.
+5. This stays fail-closed until the host lane provides a verified runtime tuple
+   and `coverage.inbox='exact'`; without it, resume-monitoring remains
+   unavailable. The ordinary transfer path is unchanged and still requires a
+   different activation.
+
+The per-task executor stop isolation and the host baseline adapter are the
+missing seams; the global shutdown path is not reused for this intent.
+
 ## Tests
 
 Bun 1.4.4, real SQLite:
