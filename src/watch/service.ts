@@ -227,6 +227,8 @@ export interface WatchApplication {
     readonly timedOut: boolean
     readonly pending: number
   }>
+  /** Resolve when every tracked async application call really ends. */
+  whenSettled(): Promise<void>
   /** Controlled TUI grant review/confirmation; never a model tool path. */
   prepareGrant(input: {
     readonly callerSessionID: string
@@ -489,7 +491,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     }
   }
 
-  const application: Omit<WatchApplication, "settled"> = {
+  const application: Omit<WatchApplication, "settled" | "whenSettled"> = {
     status() {
       const current = ensure()
       if (current.ledger === undefined) {
@@ -1440,6 +1442,9 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       ])
       if (timer !== undefined) clearTimeout(timer)
       return { drained, timedOut: !drained, pending: inFlight.size }
+    },
+    async whenSettled() {
+      await Promise.allSettled([...inFlight])
     },
   }
 }

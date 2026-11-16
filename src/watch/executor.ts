@@ -162,6 +162,8 @@ export interface CorrectionExecutor {
   finalizeQuiescence(input: { readonly allDrained: boolean }): Promise<ExecutorStopReport>
   /** Wait for current runs without closing (use in tests/verification). */
   settle(): Promise<void>
+  /** Resolve when every already-tracked run has really ended; timeout is not a substitute. */
+  whenSettled(): Promise<void>
   inFlight(): number
 }
 
@@ -678,6 +680,9 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       return { ...report, quiesced: true, proof: "stored" as const, reason: null }
     },
     async settle() {
+      await Promise.allSettled([...runs.values()])
+    },
+    async whenSettled() {
       await Promise.allSettled([...runs.values()])
     },
     inFlight() {

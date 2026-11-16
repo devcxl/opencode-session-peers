@@ -84,6 +84,8 @@ export interface WatchObserver extends WatchObservationSource {
     readonly timedOut: boolean
     readonly pending: number
   }>
+  /** Resolve only after samples and the subscription consumer really end. */
+  whenSettled(): Promise<void>
 }
 
 export interface WatchObserverDeps {
@@ -108,6 +110,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
   const observations = new Map<string, StoredObservation>()
   const sampleQueues = new Map<string, Promise<void>>()
   const sampleRuns = new Set<Promise<void>>()
+  const consumers = new Set<Promise<void>>()
   const ownVersionBumps = new Map<string, { readonly from: number; readonly to: number }>()
   const taskVersions = new Map<string, number>()
   const sessionRevisions = new Map<string, number>()
@@ -1259,7 +1262,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
   return {
     start() {
       if (disposed) return
-      void (async () => {
+      const consumer = (async () => {
         try {
           for await (const event of deps.events.subscribe({ signal: controller.signal })) {
             onEvent(event)
@@ -1282,6 +1285,10 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
           resetFacts(factBaseline)
         }
       })()
+      consumers.add(consumer)
+      void consumer.finally(() => {
+        consumers.delete(consumer)
+      })
       registration = deps.scheduler.every(deps.config.tickMs, requestTick)
     },
 
@@ -1306,7 +1313,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     },
 
     async settled(timeoutMs = 10_000) {
-      const pending = [...sampleRuns]
+      const pending = [...sampleRuns, ...consumers]
       if (pending.length === 0) return { drained: true, timedOut: false, pending: 0 }
       let timer: ReturnType<typeof setTimeout> | undefined
       const timeout = new Promise<boolean>((resolve) => {
@@ -1317,7 +1324,11 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
         timeout,
       ])
       if (timer !== undefined) clearTimeout(timer)
-      return { drained, timedOut: !drained, pending: sampleRuns.size }
+      return { drained, timedOut: !drained, pending: sampleRuns.size + consumers.size }
+    },
+
+    async whenSettled() {
+      await Promise.allSettled([...sampleRuns, ...consumers])
     },
 
     dispose() {

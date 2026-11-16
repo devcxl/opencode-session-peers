@@ -450,6 +450,34 @@ describeEntry("delegation plugin entry", () => {
     }
   })
 
+  test("a slow subscription close keeps the stop row stopping until it really ends", async () => {
+    const { host, state, unload } = await loaded()
+    try {
+      await enrollParent(host)
+      let release: (() => void) | undefined
+      const hold = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      host.setEventCloseGate(hold)
+      const unloading = unload()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      const path = join(state, "watch-ledger.sqlite3")
+      const before = new Database(path)
+      const stopping = before.query("SELECT state FROM watch_executor_stops").all() as Array<{ state: string }>
+      before.close()
+      expect(stopping.some((row) => row.state === "stopping")).toBe(true)
+      release?.()
+      await unloading
+      const after = new Database(path)
+      const rows = after.query("SELECT state FROM watch_executor_stops").all() as Array<{ state: string }>
+      after.close()
+      expect(rows.length).toBeGreaterThan(0)
+      expect(rows.every((row) => row.state === "quiesced")).toBe(true)
+    } finally {
+      // The test body awaited unload.
+    }
+  })
+
   test("a source revoke before receipt records seen without a permit", async () => {
     const { host, rpc, unload } = await loaded()
     try {

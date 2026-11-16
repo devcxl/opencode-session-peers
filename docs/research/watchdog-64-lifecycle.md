@@ -78,20 +78,28 @@ PRIMARY KEY (task_id, generation, owner_activation)
 
 ### Observer and service drain
 
-- `WatchObserver.settled(timeoutMs)` tracks already-started sample promises.
-  `dispose()` cancels the scheduler/subscription and invalidates the epoch but
-  no longer treats clearing `sampleQueues` as proof. Late samples check
-  `disposed`/epoch before writing observations or resolving alerts, including
-  the `sessions.get` catch branch.
+- `WatchObserver.settled(timeoutMs)` tracks both already-started sample
+  promises and the event-subscription consumer promise. `dispose()` cancels
+  the scheduler/subscription and invalidates the epoch but no longer treats a
+  local map clear as proof. Abort is only a request: the consumer is settled
+  only after the iterator/return/registration path really ends. A missing or
+  throwing subscription still creates a tracked consumer (resolved), never an
+  empty snapshot. Late samples check `disposed`/epoch before writing
+  observations or resolving alerts, including the `sessions.get` catch branch.
 - `WatchApplication.settled(timeoutMs)` tracks in-flight delegation prepare/
   confirm/revoke/view and receipt calls. Their entry and post-await checks
   still close mutations; a delayed call cannot create a grant, enrollment or
   continue permit after stopping.
-- `index` teardown: `watch.beginClosing` → `executor.beginStopping` →
-  `observer.dispose` → bounded concurrent `executor.close`, `observer.settled`,
-  `watch.settled` → surface/hooks. The ledger is disposed only when all three
-  drains report drained. On timeout the application/ledger handle is retained
-  for late monotonic facts, and no quiescence proof is written.
+- `src/watch/shutdown.ts` is the single internal coordinator. It waits for
+  executor close, observer settled and application settled; only a fully
+  drained result calls `finalizeQuiescence({ allDrained: true })`. On timeout
+  it returns a retained result immediately (host unload is not blocked), keeps
+  the ledger handle, and starts a background `whenSettled` cleanup for
+  executor/observer/application. Late accepted/unknown facts are recorded
+  monotonically; the cleanup then releases the ledger exactly once and writes
+  no proof. No public/model/RPC flag exposes `allDrained`.
+- The coordinator's `cleanup` promise is the internal test seam; it is not part
+  of the plugin RPC or model DTO.
 
 ## Schema 10 → 11 migration
 
@@ -114,15 +122,26 @@ The migration is additive and transactional:
 5. Schema 9, unknown schema, corrupt/read-only/locked stores and unsafe SQLite
    still fail closed. There is no fallback storage and no force option.
 
-The test explicitly builds a schema-10 ledger with a task, correction grant and
-reserved attempt, removes only the new table, writes schema/anchor 10, reopens,
-and verifies the task/grant/attempt history plus the new stop table.
+Before migrating, open validates the old canonical path, protocol, ledger id,
+anchor ledger id, every required old table/column and attempts/delegation
+integrity. Wrong anchor/copy/missing table/invalid column/corrupt delegation
+source fails without changing the database, meta or anchor. The migration
+transaction rereads the old metadata and is idempotent if another opener
+already reached 11. This concurrent-open reasoning is **not** a real
+multi-process migration test; the first pass only runs a single-process
+fixture. A real concurrent process test remains unverified.
+
+The test builds a schema-10 ledger with task/waiting report, episode/deadline
+attempt, correction grant, delegation grant/link and removes only the new
+table, writes schema/anchor 10, reopens, and verifies the history plus the new
+stop table. It also verifies a DB-11/anchor-10 crash leaves only the anchor to
+repair.
 
 ## Tests
 
 Bun 1.4.4 (`/tmp/opencode/bun-1.4.4/bun-linux-x64/bun`, SQLite 3.53.4):
 
-- `test/watch-lifecycle.test.ts`: 13 pass.
+- `test/watch-lifecycle.test.ts`: 15 pass.
   - sync stop inside gate → 0 reserve/0 send;
   - rejected drain → provisional clear, then finalizer writes the stored proof;
   - accepted-without-receipt → provisional/pending, finalizer refuses;
@@ -138,17 +157,23 @@ Bun 1.4.4 (`/tmp/opencode/bun-1.4.4/bun-linux-x64/bun`, SQLite 3.53.4):
     old column and corrupt delegation source all fail before any migration
     mutation, leaving schema 10 and no stop table;
   - observer delayed error after dispose does not resolve an alert;
+  - observer `settled` tracks the subscription consumer; abort is only a
+    request, a throwing subscribe still resolves as tracked, and double
+    dispose is harmless;
   - service delayed delegation lookup is awaited by `settled` and refuses after
     `beginClosing`;
   - persisted stopping barrier blocks reserve/claim/continuation, while receipt
     records seen without a permit.
-- `test/watch-delegation-entry.test.ts`: 8 pass, including a real plugin-setup
-  unload with a held queue (no second prompt) and an observer-delayed unload
-  that reads `stopping` before the last promise settles and `quiesced` only
-  after the internal finalizer runs.
-- Broader targeted (lifecycle + ledger/correction ledger/executor/observer/
-  delegation entry/executor/receipt/enrollment/policy/gate): **146 pass, 0
-  fail**, 972 expectations; `tsc` and diff check clean.
+- `test/watch-delegation-entry.test.ts`: 9 pass, including a real plugin-setup
+  unload with a held queue (no second prompt), an observer-sample-delayed
+  unload, and a slow subscription-close unload that reads `stopping` before
+  the last promise settles and `quiesced` only after the internal finalizer.
+- `test/watch-shutdown.test.ts`: 2 pass: a pending service/observer keeps the
+  outcome retained and writes no proof; its cleanup releases the ledger once
+  after the late promise settles.
+- Broader targeted (lifecycle + shutdown + ledger/correction ledger/executor/
+  observer/delegation entry/executor/receipt/enrollment/policy/gate): **151
+  pass, 0 fail**, 994 expectations; `tsc` and diff check clean.
 - `bun run typecheck` passed; `git diff --check` clean.
 
 Not run: full suite, serve/live host, real-host no-extra-wakeup script,

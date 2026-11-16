@@ -33,6 +33,7 @@ import { createDelegationAuthority, createScopeFactReader } from "./watch/delega
 import { createCorrectionExecutor } from "./watch/executor.ts"
 import { createWatchObserver } from "./watch/observe.ts"
 import { createWatchApplication } from "./watch/service.ts"
+import { coordinateWatchShutdown } from "./watch/shutdown.ts"
 
 export const PLUGIN_ID = "session-peers"
 
@@ -307,32 +308,28 @@ export default {
       // Stop the observer's scheduling synchronously before waiting for the
       // executor, so proactive alerts cannot keep writing while it drains.
       observer?.dispose()
-      const [stop, observerSettled, serviceSettled] = await Promise.all([
-        executor?.close(),
-        observer?.settled(),
-        watch?.settled(),
-      ])
-      const drained =
-        (stop === undefined || stop.drained) &&
-        (observerSettled === undefined || observerSettled.drained) &&
-        (serviceSettled === undefined || serviceSettled.drained)
       // The executor's close is provisional. Only this internal coordinator,
       // after every tracked chain is drained, may let the ledger write proof.
-      const final =
-        drained && executor !== undefined
-          ? await executor.finalizeQuiescence({ allDrained: true })
-          : stop
-      if (final !== undefined && !final.quiesced) {
-        warn(`watch executor stopped without a quiescence record: ${final.reason ?? "unknown reason"}`)
+      const shutdown = await coordinateWatchShutdown({
+        executor,
+        observer,
+        watch,
+        disposeLedger: () => watch?.dispose(),
+        warn,
+      })
+      if (shutdown.report !== undefined && !shutdown.report.quiesced) {
+        warn(`watch executor stopped without a quiescence record: ${shutdown.report.reason ?? "unknown reason"}`)
       }
-      if (!drained) {
+      if (shutdown.outcome === "retained") {
         // Keep the application/ledger handle alive so a late accepted/unknown
         // outcome can still be recorded monotonically. No proof is produced.
         warn("watch shutdown retained the ledger for late facts; no quiescence proof was written")
       }
+      void shutdown.cleanup.catch(() => {
+        warn("watch late-fact cleanup failed after the bounded shutdown")
+      })
       await surface.dispose()
       await contextInjection?.dispose()
-      if (drained) watch?.dispose()
       await roster.dispose()
     }
   },

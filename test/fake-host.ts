@@ -140,6 +140,8 @@ export interface FakeHostOptions {
   readonly sessionGetGate?: Promise<void>
   /** Initial prompt gate; can be changed with setPromptGate. */
   readonly promptGate?: Promise<void>
+  /** Hold the event subscription's close path, as a slow iterator return would. */
+  readonly eventCloseGate?: Promise<void>
   /** App version the fake context reports. */
   readonly appVersion?: string
   /** Initial controlled clock. */
@@ -196,6 +198,8 @@ export interface FakeHost {
   setPromptGate(gate?: Promise<void>): void
   /** Called when a prompt reaches the admission boundary, before any gate. */
   setPromptStarted(callback?: () => void): void
+  /** Hold the subscription close path after abort, before the iterator finishes. */
+  setEventCloseGate(gate?: Promise<void>): void
   /** Live event subscriptions; zero once the plugin has unsubscribed. */
   subscribers(): number
   /**
@@ -249,6 +253,7 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
   let sessionGetGate = options.sessionGetGate
   let promptGate = options.promptGate
   let promptStarted: (() => void) | undefined
+  let eventCloseGate = options.eventCloseGate
   const scheduler = new FakeScheduler(options.now ?? 1_000_000)
   let eventCounter = 0
 
@@ -402,8 +407,11 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
         const subscription = new FakeSubscription()
         subscriptions.add(subscription)
         const onAbort = () => {
-          subscriptions.delete(subscription)
-          subscription.close()
+          void (async () => {
+            if (eventCloseGate !== undefined) await eventCloseGate
+            subscriptions.delete(subscription)
+            subscription.close()
+          })()
         }
         if (subscribeOptions.signal?.aborted === true) onAbort()
         else subscribeOptions.signal?.addEventListener("abort", onAbort, { once: true })
@@ -486,6 +494,9 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
     },
     setPromptStarted(callback) {
       promptStarted = callback
+    },
+    setEventCloseGate(gate) {
+      eventCloseGate = gate
     },
     subscribers: () => subscriptions.size,
     async modelContext(sessionID = caller) {

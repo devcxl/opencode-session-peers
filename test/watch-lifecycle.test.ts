@@ -396,6 +396,132 @@ describeLifecycle("executor lifecycle", () => {
     }
   })
 
+  test("observer settled tracks the subscription consumer, not only samples", async () => {
+    const clock = { value: 1_000 }
+    const directory = mkdtempSync(join(tmpdir(), "session-peers-consumer-stop-"))
+    scratch.push(directory)
+    const app = createWatchApplication({
+      ledgerPath: join(directory, "watch-ledger.sqlite3"),
+      activationID: "activation-a",
+      runtime: { appName: "opencode", appVersion: "2.3.0", platform: "linux", arch: "x64" },
+      now: () => clock.value,
+    })
+    try {
+      let started: (() => void) | undefined
+      const startedGate = new Promise<void>((resolve) => {
+        started = resolve
+      })
+      let release: (() => void) | undefined
+      const releaseGate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const storage = fakePluginStorage(fakeStorage())
+      const observer = createWatchObserver({
+        config: {
+          idleMs: 1_000,
+          runningSilentMs: 5_000,
+          waitOverdueMs: 60_000,
+          tickMs: 1_000,
+          correctionObservationMs: 300_000,
+          correctionWindowMs: 1_200_000,
+        },
+        directory,
+        sessions: {
+          async get() {
+            throw new Error("no session")
+          },
+          async prompt() {},
+          async toolCalls() {
+            return []
+          },
+        },
+        permissions: { list: async () => [] },
+        events: {
+          subscribe() {
+            return {
+              async *[Symbol.asyncIterator]() {
+                started?.()
+                await releaseGate
+              },
+            }
+          },
+        },
+        scheduler: {
+          now: () => clock.value,
+          every: () => ({ dispose() {} }),
+        },
+        store: app,
+        asks: storage.asks,
+        replies: storage.replies,
+        warn: () => {},
+      })
+      observer.start()
+      await startedGate
+      expect(await observer.settled(10)).toMatchObject({ drained: false, timedOut: true })
+      release?.()
+      expect(await observer.settled(1_000)).toMatchObject({ drained: true, pending: 0 })
+      observer.dispose()
+      observer.dispose()
+      expect(await observer.settled(100)).toMatchObject({ drained: true })
+    } finally {
+      app.dispose()
+    }
+  })
+
+  test("a subscription that throws is tracked as settled, not as a missing consumer", async () => {
+    const clock = { value: 1_000 }
+    const directory = mkdtempSync(join(tmpdir(), "session-peers-consumer-throw-"))
+    scratch.push(directory)
+    const app = createWatchApplication({
+      ledgerPath: join(directory, "watch-ledger.sqlite3"),
+      activationID: "activation-a",
+      runtime: { appName: "opencode", appVersion: "2.3.0", platform: "linux", arch: "x64" },
+      now: () => clock.value,
+    })
+    try {
+      const storage = fakePluginStorage(fakeStorage())
+      const observer = createWatchObserver({
+        config: {
+          idleMs: 1_000,
+          runningSilentMs: 5_000,
+          waitOverdueMs: 60_000,
+          tickMs: 1_000,
+          correctionObservationMs: 300_000,
+          correctionWindowMs: 1_200_000,
+        },
+        directory,
+        sessions: {
+          async get() {
+            throw new Error("no session")
+          },
+          async prompt() {},
+          async toolCalls() {
+            return []
+          },
+        },
+        permissions: { list: async () => [] },
+        events: {
+          subscribe() {
+            throw new Error("subscribe failed")
+          },
+        },
+        scheduler: {
+          now: () => clock.value,
+          every: () => ({ dispose() {} }),
+        },
+        store: app,
+        asks: storage.asks,
+        replies: storage.replies,
+        warn: () => {},
+      })
+      observer.start()
+      expect(await observer.settled(1_000)).toMatchObject({ drained: true, pending: 0 })
+      observer.dispose()
+    } finally {
+      app.dispose()
+    }
+  })
+
   test("a late observer error after dispose does not resolve an alert", async () => {
     const clock = { value: 1_000 }
     const directory = mkdtempSync(join(tmpdir(), "session-peers-observer-stop-"))
@@ -846,6 +972,8 @@ describeLifecycle("executor lifecycle", () => {
       const path = ledger.path
       downgradeToSchema10(path)
       entry.mutate(path)
+      const anchorPath = join(dirname(path), "watch-ledger.identity.json")
+      const anchorBefore = readFileSync(anchorPath, "utf8")
       const opened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 1 })
       expect(opened.ok).toBe(false)
       if (!opened.ok) expect(String(opened.code)).toBe(entry.expected)
@@ -857,6 +985,7 @@ describeLifecycle("executor lifecycle", () => {
       raw.close()
       expect(version.value, entry.name).toBe("10")
       expect(stopTable, entry.name).toBeNull()
+      expect(readFileSync(anchorPath, "utf8"), entry.name).toBe(anchorBefore)
     }
   })
 
