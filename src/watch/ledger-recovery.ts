@@ -10,7 +10,7 @@
  */
 
 import type { Database } from "bun:sqlite"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 
 import {
   WATCH_CORRECTION_TERMS,
@@ -21,10 +21,13 @@ import {
 import { correctionTermsDigestFor } from "./correction-terms.ts"
 import type { WatchLedgerErrorCode } from "./ledger.ts"
 import {
+  readRecoveryHostFence,
+  readRecoveryIntent,
   readRecoveryMode,
   recoveryTermsDigest,
   WATCH_RECOVERY_TERMS,
-  type RecoveryHostFacts,
+  type RecoveryHostFence,
+  type RecoveryIntent,
 } from "./recovery.ts"
 
 export class LedgerRecoveryFailure extends Error {
@@ -75,11 +78,13 @@ export interface RecoveryPrepareInput {
   readonly directory: string
   readonly peerScope: string
   readonly mode: WatchMode
+  readonly intent: RecoveryIntent
   readonly deployment?: "single-host-same-location"
   readonly hostContractVersion?: number
   readonly hostBootID?: string
   readonly hostIncarnation?: string
   readonly hostRevision?: number
+  readonly hostInboxFrontier?: number
   readonly at: number
   readonly ttlMs?: number
 }
@@ -96,12 +101,14 @@ export interface RecoveryConfirmInput {
   readonly directory: string
   readonly peerScope: string
   readonly mode: WatchMode
+  readonly intent: RecoveryIntent
   readonly deployment?: "single-host-same-location"
   readonly termsDigest: string
   readonly hostContractVersion?: number
   readonly hostBootID?: string
   readonly hostIncarnation?: string
   readonly hostRevision?: number
+  readonly hostInboxFrontier?: number
   readonly at: number
 }
 
@@ -117,11 +124,12 @@ export interface RecoveryChallengeRecord {
   readonly directory: string
   readonly peerScope: string
   readonly mode: WatchMode
+  readonly intent: RecoveryIntent
   readonly deployment?: "single-host-same-location"
   readonly termsDigest: string
   readonly grantTermsDigest: string | null
   readonly reviewSummary: string
-  readonly host: RecoveryHostFacts | null
+  readonly hostFence: RecoveryHostFence | null
   readonly createdAt: number
   readonly expiresAt: number
 }
@@ -136,6 +144,7 @@ export interface RecoveryAuditRecord {
   readonly oldTaskVersion: number
   readonly newTaskVersion: number
   readonly mode: WatchMode
+  readonly intent: RecoveryIntent
   readonly deployment: "single-host-same-location" | null
   readonly termsDigest: string
   readonly grantTermsDigest: string | null
@@ -147,7 +156,8 @@ export interface RecoveryAuditRecord {
   readonly targetSessionID: string
   readonly directory: string
   readonly peerScope: string
-  readonly challenge: string
+  readonly challengeRef: string
+  readonly hostFence: RecoveryHostFence | null
   readonly confirmedAt: number
 }
 
@@ -164,6 +174,7 @@ CREATE TABLE IF NOT EXISTS watch_recovery_challenges (
   scope_directory TEXT NOT NULL,
   scope_peer_scope TEXT NOT NULL,
   mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent IN ('transfer-only','resume-monitoring')),
   deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
   terms_digest TEXT NOT NULL,
   grant_terms_digest TEXT,
@@ -172,12 +183,14 @@ CREATE TABLE IF NOT EXISTS watch_recovery_challenges (
   host_boot_id TEXT,
   host_incarnation TEXT,
   host_revision INTEGER,
+  host_inbox_frontier INTEGER,
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   consumed_at INTEGER,
   CHECK ((mode = 'limited-correction' AND deployment_statement IS NOT NULL
           AND grant_terms_digest IS NOT NULL AND host_contract_version IS NOT NULL
-          AND host_boot_id IS NOT NULL AND host_incarnation IS NOT NULL AND host_revision IS NOT NULL)
+          AND host_boot_id IS NOT NULL AND host_incarnation IS NOT NULL
+          AND host_revision IS NOT NULL AND host_inbox_frontier IS NOT NULL)
       OR (mode = 'alert' AND deployment_statement IS NULL AND grant_terms_digest IS NULL))
 );
 
@@ -194,6 +207,7 @@ CREATE TABLE IF NOT EXISTS watch_recovery_audit (
   old_task_version INTEGER NOT NULL,
   new_task_version INTEGER NOT NULL,
   mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent IN ('transfer-only','resume-monitoring')),
   deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
   terms_digest TEXT NOT NULL,
   grant_terms_digest TEXT,
@@ -205,7 +219,12 @@ CREATE TABLE IF NOT EXISTS watch_recovery_audit (
   target_session_id TEXT NOT NULL,
   scope_directory TEXT NOT NULL,
   scope_peer_scope TEXT NOT NULL,
-  challenge TEXT NOT NULL UNIQUE,
+  challenge_ref TEXT NOT NULL UNIQUE,
+  host_contract_version INTEGER,
+  host_boot_id TEXT,
+  host_incarnation TEXT,
+  host_revision INTEGER,
+  host_inbox_frontier INTEGER,
   delegation_parent_task_id TEXT,
   delegation_parent_session_id TEXT,
   delegation_source_grant_id TEXT,
@@ -229,6 +248,7 @@ export const REQUIRED_RECOVERY_CHALLENGE_COLUMNS = [
   "scope_directory",
   "scope_peer_scope",
   "mode",
+  "intent",
   "deployment_statement",
   "terms_digest",
   "grant_terms_digest",
@@ -237,6 +257,7 @@ export const REQUIRED_RECOVERY_CHALLENGE_COLUMNS = [
   "host_boot_id",
   "host_incarnation",
   "host_revision",
+  "host_inbox_frontier",
   "created_at",
   "expires_at",
   "consumed_at",
@@ -252,6 +273,7 @@ export const REQUIRED_RECOVERY_AUDIT_COLUMNS = [
   "old_task_version",
   "new_task_version",
   "mode",
+  "intent",
   "deployment_statement",
   "terms_digest",
   "grant_terms_digest",
@@ -263,7 +285,12 @@ export const REQUIRED_RECOVERY_AUDIT_COLUMNS = [
   "target_session_id",
   "scope_directory",
   "scope_peer_scope",
-  "challenge",
+  "challenge_ref",
+  "host_contract_version",
+  "host_boot_id",
+  "host_incarnation",
+  "host_revision",
+  "host_inbox_frontier",
   "delegation_parent_task_id",
   "delegation_parent_session_id",
   "delegation_source_grant_id",
@@ -298,6 +325,7 @@ interface RecoveryChallengeRow {
   readonly scope_directory: string
   readonly scope_peer_scope: string
   readonly mode: string
+  readonly intent: string
   readonly deployment_statement: string | null
   readonly terms_digest: string
   readonly grant_terms_digest: string | null
@@ -306,6 +334,7 @@ interface RecoveryChallengeRow {
   readonly host_boot_id: string | null
   readonly host_incarnation: string | null
   readonly host_revision: number | null
+  readonly host_inbox_frontier: number | null
   readonly created_at: number
   readonly expires_at: number
   readonly consumed_at: number | null
@@ -321,6 +350,7 @@ interface RecoveryAuditRow {
   readonly old_task_version: number
   readonly new_task_version: number
   readonly mode: string
+  readonly intent: string
   readonly deployment_statement: string | null
   readonly terms_digest: string
   readonly grant_terms_digest: string | null
@@ -332,7 +362,12 @@ interface RecoveryAuditRow {
   readonly target_session_id: string
   readonly scope_directory: string
   readonly scope_peer_scope: string
-  readonly challenge: string
+  readonly challenge_ref: string
+  readonly host_contract_version: number | null
+  readonly host_boot_id: string | null
+  readonly host_incarnation: string | null
+  readonly host_revision: number | null
+  readonly host_inbox_frontier: number | null
   readonly confirmed_at: number
 }
 
@@ -346,6 +381,16 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
   const peerScope = requiredScope(input.peerScope, "peerScope")
   const mode = readRecoveryMode(input.mode)
   if (!mode.ok) throw new LedgerRecoveryFailure("invalid_input", mode.reason)
+  const intent = readRecoveryIntent(input.intent)
+  if (!intent.ok) throw new LedgerRecoveryFailure("invalid_input", intent.reason)
+  if (intent.value === "resume-monitoring") {
+    // This slice has no verified new observation baseline. Claiming resume
+    // readiness from a caller-supplied flag would be a fake recovery.
+    throw new LedgerRecoveryFailure(
+      "recovery_evidence_missing",
+      "resume-monitoring needs the verified new observation baseline and is not available",
+    )
+  }
   if (!Number.isSafeInteger(input.oldGeneration) || input.oldGeneration < 1) {
     throw new LedgerRecoveryFailure("invalid_input", "oldGeneration must be a positive integer")
   }
@@ -361,16 +406,25 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
   if (mode.value === "limited-correction" && input.deployment !== "single-host-same-location") {
     throw new LedgerRecoveryFailure("invalid_input", "limited recovery needs the deployment declaration")
   }
+  let hostFence: RecoveryHostFence | null = null
   if (mode.value === "limited-correction") {
-    if (
-      !Number.isSafeInteger(input.hostContractVersion) ||
-      input.hostContractVersion !== 1 ||
-      input.hostBootID === undefined ||
-      input.hostIncarnation === undefined ||
-      !Number.isSafeInteger(input.hostRevision)
-    ) {
-      throw new LedgerRecoveryFailure("invalid_input", "limited recovery needs the verified host observation fence")
-    }
+    const fence = readRecoveryHostFence({
+      contractVersion: input.hostContractVersion,
+      bootID: input.hostBootID,
+      incarnation: input.hostIncarnation,
+      revision: input.hostRevision,
+      inboxFrontier: input.hostInboxFrontier,
+    })
+    if (!fence.ok) throw new LedgerRecoveryFailure("invalid_input", `limited recovery: ${fence.reason}`)
+    hostFence = fence.value
+  } else if (
+    input.hostContractVersion !== undefined ||
+    input.hostBootID !== undefined ||
+    input.hostIncarnation !== undefined ||
+    input.hostRevision !== undefined ||
+    input.hostInboxFrontier !== undefined
+  ) {
+    throw new LedgerRecoveryFailure("invalid_input", "alert recovery has no host fence")
   }
   if (mode.value === "alert" && input.deployment !== undefined) {
     throw new LedgerRecoveryFailure("invalid_input", "alert recovery has no deployment declaration")
@@ -404,6 +458,8 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
     throw new LedgerRecoveryFailure("invalid_input", "the target session must not change")
   }
 
+  assertOrdinaryRecoveryAllowed(host.db, taskID)
+
   const stop = stopRow(host.db, taskID, input.oldGeneration, oldOwner)
   if (stop === null) throw new LedgerRecoveryFailure("not_claimable", "no quiescence record matches the old executor")
   if (stop.state !== "quiesced" || stop.closed_at === null) {
@@ -436,8 +492,14 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
     directory,
     peerScope,
     mode: mode.value,
+    intent: intent.value,
     deployment: input.deployment ?? null,
     stopClosedAt: stop.closed_at,
+    hostContractVersion: hostFence?.contractVersion ?? null,
+    hostBootID: hostFence?.bootID ?? null,
+    hostIncarnation: hostFence?.incarnation ?? null,
+    hostRevision: hostFence?.revision ?? null,
+    hostInboxFrontier: hostFence?.inboxFrontier ?? null,
   })
 
   host.db
@@ -446,25 +508,16 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
   const challenge = randomUUID()
   const ttl = Math.min(Math.max(Math.trunc(input.ttlMs ?? 120_000), 30_000), 300_000)
   const expiresAt = input.at + ttl
-  const hostRow =
-    mode.value === "limited-correction"
-      ? {
-          contractVersion: input.hostContractVersion!,
-          bootID: input.hostBootID!,
-          incarnation: input.hostIncarnation!,
-          revision: input.hostRevision!,
-        }
-      : null
   host.db
     .query(
       `INSERT INTO watch_recovery_challenges (
         challenge, task_id, caller_session_id, old_owner_activation, old_generation,
         expected_task_version, new_owner_activation, target_session_id,
-        scope_directory, scope_peer_scope, mode, deployment_statement,
+        scope_directory, scope_peer_scope, mode, intent, deployment_statement,
         terms_digest, grant_terms_digest, review_summary,
-        host_contract_version, host_boot_id, host_incarnation, host_revision,
+        host_contract_version, host_boot_id, host_incarnation, host_revision, host_inbox_frontier,
         created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       challenge,
@@ -478,14 +531,16 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
       directory,
       peerScope,
       mode.value,
+      intent.value,
       input.deployment ?? null,
       termsDigest,
       grantTermsDigest,
       WATCH_RECOVERY_TERMS,
-      hostRow?.contractVersion ?? null,
-      hostRow?.bootID ?? null,
-      hostRow?.incarnation ?? null,
-      hostRow?.revision ?? null,
+      hostFence?.contractVersion ?? null,
+      hostFence?.bootID ?? null,
+      hostFence?.incarnation ?? null,
+      hostFence?.revision ?? null,
+      hostFence?.inboxFrontier ?? null,
       input.at,
       expiresAt,
     )
@@ -501,24 +556,12 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
     directory,
     peerScope,
     mode: mode.value,
+    intent: intent.value,
     ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
     termsDigest,
     grantTermsDigest,
     reviewSummary: WATCH_RECOVERY_TERMS,
-    host:
-      mode.value === "limited-correction"
-        ? {
-            contractVersion: input.hostContractVersion!,
-            location: directory,
-            peerScope,
-            bootID: input.hostBootID!,
-            incarnation: input.hostIncarnation!,
-            revision: input.hostRevision!,
-            trusted: true,
-            gap: false,
-            reason: null,
-          }
-        : null,
+    hostFence,
     createdAt: input.at,
     expiresAt,
   }
@@ -539,6 +582,14 @@ export function confirmRecovery(
   const termsDigest = requiredIdentifier(input.termsDigest, "termsDigest")
   const mode = readRecoveryMode(input.mode)
   if (!mode.ok) throw new LedgerRecoveryFailure("invalid_input", mode.reason)
+  const intent = readRecoveryIntent(input.intent)
+  if (!intent.ok) throw new LedgerRecoveryFailure("invalid_input", intent.reason)
+  if (intent.value === "resume-monitoring") {
+    throw new LedgerRecoveryFailure(
+      "recovery_evidence_missing",
+      "resume-monitoring needs the verified new observation baseline and is not available",
+    )
+  }
   if (!Number.isSafeInteger(input.at) || input.at < 0) {
     throw new LedgerRecoveryFailure("invalid_input", "at must be a non-negative integer")
   }
@@ -547,6 +598,26 @@ export function confirmRecovery(
   }
   if (mode.value === "limited-correction" && input.deployment !== "single-host-same-location") {
     throw new LedgerRecoveryFailure("invalid_input", "limited recovery needs the deployment declaration")
+  }
+  let hostFence: RecoveryHostFence | null = null
+  if (mode.value === "limited-correction") {
+    const fence = readRecoveryHostFence({
+      contractVersion: input.hostContractVersion,
+      bootID: input.hostBootID,
+      incarnation: input.hostIncarnation,
+      revision: input.hostRevision,
+      inboxFrontier: input.hostInboxFrontier,
+    })
+    if (!fence.ok) throw new LedgerRecoveryFailure("invalid_input", `limited recovery: ${fence.reason}`)
+    hostFence = fence.value
+  } else if (
+    input.hostContractVersion !== undefined ||
+    input.hostBootID !== undefined ||
+    input.hostIncarnation !== undefined ||
+    input.hostRevision !== undefined ||
+    input.hostInboxFrontier !== undefined
+  ) {
+    throw new LedgerRecoveryFailure("invalid_input", "alert recovery has no host fence")
   }
   if (mode.value === "alert" && input.deployment !== undefined) {
     throw new LedgerRecoveryFailure("invalid_input", "alert recovery has no deployment declaration")
@@ -573,6 +644,7 @@ export function confirmRecovery(
     row.scope_directory !== directory ||
     row.scope_peer_scope !== peerScope ||
     row.mode !== mode.value ||
+    row.intent !== intent.value ||
     (row.deployment_statement ?? undefined) !== input.deployment ||
     row.review_summary !== WATCH_RECOVERY_TERMS
   ) {
@@ -597,6 +669,9 @@ export function confirmRecovery(
     throw new LedgerRecoveryFailure("invalid_transition", "only an active or paused task can be transferred")
   }
   if (newOwner === oldOwner) throw new LedgerRecoveryFailure("invalid_input", "the new owner must differ")
+
+  assertOrdinaryRecoveryAllowed(host.db, taskID)
+
   const stop = stopRow(host.db, taskID, input.oldGeneration, oldOwner)
   if (stop === null || stop.state !== "quiesced" || stop.closed_at === null) {
     throw new LedgerRecoveryFailure("not_claimable", "the old executor has no closed quiescence record")
@@ -606,6 +681,9 @@ export function confirmRecovery(
   }
   if (sessionUnresolved(host.db, task.target_session_id, taskID)) {
     throw new LedgerRecoveryFailure("session_unresolved", "another task for this session still has an unresolved attempt")
+  }
+  if (!sameFence(hostFenceFromRow(row), hostFence)) {
+    throw new LedgerRecoveryFailure("not_granted", "the host observation fence changed")
   }
   const currentTerms = recoveryTermsDigest({
     taskID: task.task_id,
@@ -617,8 +695,14 @@ export function confirmRecovery(
     directory,
     peerScope,
     mode: mode.value,
+    intent: intent.value,
     deployment: input.deployment ?? null,
     stopClosedAt: stop.closed_at,
+    hostContractVersion: hostFence?.contractVersion ?? null,
+    hostBootID: hostFence?.bootID ?? null,
+    hostIncarnation: hostFence?.incarnation ?? null,
+    hostRevision: hostFence?.revision ?? null,
+    hostInboxFrontier: hostFence?.inboxFrontier ?? null,
   })
   if (termsDigest !== currentTerms || row.terms_digest !== currentTerms) {
     throw new LedgerRecoveryFailure("stale_version", "the recovery terms or task facts changed")
@@ -636,16 +720,8 @@ export function confirmRecovery(
   if (mode.value === "limited-correction" && row.grant_terms_digest !== grantTermsDigest) {
     throw new LedgerRecoveryFailure("not_granted", "the new correction review does not match")
   }
-  if (
-    mode.value === "limited-correction" &&
-    (row.host_contract_version !== input.hostContractVersion ||
-      row.host_boot_id !== input.hostBootID ||
-      row.host_incarnation !== input.hostIncarnation ||
-      row.host_revision !== input.hostRevision)
-  ) {
-    throw new LedgerRecoveryFailure("not_granted", "the host observation fence changed")
-  }
 
+  const challengeRef = challengeReference(challengeID)
   const oldGrant = grantRow(host.db, taskID)
   const newGeneration = task.generation + 1
   const newVersion = task.version + 1
@@ -689,7 +765,7 @@ export function confirmRecovery(
           review,
           deployment,
           grantTermsDigest,
-          challengeID,
+          challengeRef,
           at,
         )
     } else {
@@ -710,7 +786,7 @@ export function confirmRecovery(
           review,
           deployment,
           grantTermsDigest,
-          challengeID,
+          challengeRef,
           at,
           taskID,
         )
@@ -727,10 +803,12 @@ export function confirmRecovery(
     .query(
       `INSERT INTO watch_recovery_audit (
         recovery_id, task_id, old_owner_activation, old_generation, new_owner_activation, new_generation,
-        old_task_version, new_task_version, mode, deployment_statement, terms_digest, grant_terms_digest,
+        old_task_version, new_task_version, mode, intent, deployment_statement, terms_digest, grant_terms_digest,
         old_stop_closed_at, old_grant_id, old_grant_version, new_grant_id, new_grant_version,
-        target_session_id, scope_directory, scope_peer_scope, challenge, confirmed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        target_session_id, scope_directory, scope_peer_scope, challenge_ref,
+        host_contract_version, host_boot_id, host_incarnation, host_revision, host_inbox_frontier,
+        confirmed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       auditID,
@@ -742,6 +820,7 @@ export function confirmRecovery(
       task.version,
       newVersion,
       mode.value,
+      intent.value,
       input.deployment ?? null,
       currentTerms,
       grantTermsDigest,
@@ -753,7 +832,12 @@ export function confirmRecovery(
       task.target_session_id,
       directory,
       peerScope,
-      challengeID,
+      challengeRef,
+      hostFence?.contractVersion ?? null,
+      hostFence?.bootID ?? null,
+      hostFence?.incarnation ?? null,
+      hostFence?.revision ?? null,
+      hostFence?.inboxFrontier ?? null,
       at,
     )
   return {
@@ -833,26 +917,14 @@ function challengeFromRow(row: RecoveryChallengeRow): RecoveryChallengeRecord {
     directory: row.scope_directory,
     peerScope: row.scope_peer_scope,
     mode: parseMode(row.mode),
+    intent: parseIntent(row.intent),
     ...(row.deployment_statement === null
       ? {}
       : { deployment: row.deployment_statement as "single-host-same-location" }),
     termsDigest: row.terms_digest,
     grantTermsDigest: row.grant_terms_digest,
     reviewSummary: row.review_summary,
-    host:
-      row.host_contract_version === null
-        ? null
-        : {
-            contractVersion: row.host_contract_version,
-            location: row.scope_directory,
-            peerScope: row.scope_peer_scope,
-            bootID: row.host_boot_id,
-            incarnation: row.host_incarnation,
-            revision: row.host_revision,
-            trusted: true,
-            gap: false,
-            reason: null,
-          },
+    hostFence: hostFenceFromRow(row),
     createdAt: row.created_at,
     expiresAt: row.expires_at,
   }
@@ -877,6 +949,7 @@ function auditFromRow(row: RecoveryAuditRow): RecoveryAuditRecord {
     oldTaskVersion: row.old_task_version,
     newTaskVersion: row.new_task_version,
     mode: parseMode(row.mode),
+    intent: parseIntent(row.intent),
     deployment: (row.deployment_statement as "single-host-same-location" | null) ?? null,
     termsDigest: row.terms_digest,
     grantTermsDigest: row.grant_terms_digest,
@@ -888,7 +961,8 @@ function auditFromRow(row: RecoveryAuditRow): RecoveryAuditRecord {
     targetSessionID: row.target_session_id,
     directory: row.scope_directory,
     peerScope: row.scope_peer_scope,
-    challenge: row.challenge,
+    challengeRef: row.challenge_ref,
+    hostFence: hostFenceFromRow(row),
     confirmedAt: row.confirmed_at,
   }
 }
@@ -902,6 +976,83 @@ function checkLedger(host: RecoveryLedgerHost, row: RecoveryTaskRow): void {
 function parseMode(value: string): WatchMode {
   if (value === "alert" || value === "limited-correction") return value
   throw new LedgerRecoveryFailure("corrupt", `unknown recovery mode ${value}`)
+}
+
+function parseIntent(value: string): RecoveryIntent {
+  if (value === "transfer-only" || value === "resume-monitoring") return value
+  throw new LedgerRecoveryFailure("corrupt", `unknown recovery intent ${value}`)
+}
+
+function hostFenceFromRow(row: {
+  readonly host_contract_version: number | null
+  readonly host_boot_id: string | null
+  readonly host_incarnation: string | null
+  readonly host_revision: number | null
+  readonly host_inbox_frontier: number | null
+}): RecoveryHostFence | null {
+  if (
+    row.host_contract_version === null &&
+    row.host_boot_id === null &&
+    row.host_incarnation === null &&
+    row.host_revision === null &&
+    row.host_inbox_frontier === null
+  ) {
+    return null
+  }
+  const checked = readRecoveryHostFence({
+    contractVersion: row.host_contract_version,
+    bootID: row.host_boot_id,
+    incarnation: row.host_incarnation,
+    revision: row.host_revision,
+    inboxFrontier: row.host_inbox_frontier,
+  })
+  if (!checked.ok) {
+    throw new LedgerRecoveryFailure("corrupt", `the stored host fence is invalid: ${checked.reason}`)
+  }
+  return checked.value
+}
+
+function sameFence(left: RecoveryHostFence | null, right: RecoveryHostFence | null): boolean {
+  if (left === null || right === null) return left === right
+  return (
+    left.contractVersion === right.contractVersion &&
+    left.bootID === right.bootID &&
+    left.incarnation === right.incarnation &&
+    left.revision === right.revision &&
+    left.inboxFrontier === right.inboxFrontier
+  )
+}
+
+function challengeReference(challenge: string): string {
+  // Audit and the grant confirmation keep only a non-secret reference. The raw
+  // nonce lives solely in the private challenge row and the controlled closure.
+  return createHash("sha256").update(challenge).digest("hex")
+}
+
+function assertOrdinaryRecoveryAllowed(db: Database, taskID: string): void {
+  const delegatedChild = db
+    .query("SELECT 1 AS yes FROM watch_delegated_tasks WHERE task_id = ? LIMIT 1")
+    .get(taskID)
+  if (delegatedChild !== null) {
+    throw new LedgerRecoveryFailure(
+      "invalid_transition",
+      "a delegated child must recover through the delegated same-task rebind branch",
+    )
+  }
+  const parentLink = db
+    .query(
+      `SELECT 1 AS yes FROM watch_delegation_grants WHERE parent_task_id = ? AND state = 'granted'
+       UNION ALL
+       SELECT 1 AS yes FROM watch_delegated_tasks WHERE parent_task_id = ?
+       LIMIT 1`,
+    )
+    .get(taskID, taskID)
+  if (parentLink !== null) {
+    throw new LedgerRecoveryFailure(
+      "invalid_transition",
+      "a task with an active delegation source or child link needs the delegated cascade branch",
+    )
+  }
 }
 
 function requiredIdentifier(value: string, field: string): string {

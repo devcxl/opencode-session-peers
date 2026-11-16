@@ -5,6 +5,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
+import { createHash } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -137,6 +138,7 @@ function prepare(
     directory: DIRECTORY,
     peerScope: SCOPE,
     mode,
+    intent: "transfer-only" as const,
     ...(mode === "limited-correction"
       ? {
           deployment: "single-host-same-location" as const,
@@ -144,6 +146,7 @@ function prepare(
           hostBootID: "boot-1",
           hostIncarnation: "inc-1",
           hostRevision: 1,
+          hostInboxFrontier: 1,
         }
       : {}),
     at: clock.value,
@@ -171,6 +174,7 @@ function confirm(
     directory: DIRECTORY,
     peerScope: SCOPE,
     mode,
+    intent: "transfer-only" as const,
     ...(mode === "limited-correction"
       ? {
           deployment: "single-host-same-location" as const,
@@ -178,12 +182,76 @@ function confirm(
           hostBootID: "boot-1",
           hostIncarnation: "inc-1",
           hostRevision: 1,
+          hostInboxFrontier: 1,
         }
       : {}),
     termsDigest: challenge.termsDigest,
     at: clock.value,
     ...overrides,
   })
+}
+
+function delegationGrant(
+  ledger: WatchLedger,
+  parent: WatchTaskRecord,
+  target: string,
+  clock: { value: number },
+): { readonly grantID: string; readonly version: number } {
+  const prepared = ledger.prepareDelegationGrant({
+    taskId: parent.taskID,
+    callerSessionId: "ses_a",
+    ownerActivation: OWNER,
+    expectedVersion: parent.version,
+    targetSessionId: target,
+    mode: "alert",
+    scopeDirectory: DIRECTORY,
+    scopePeerScope: SCOPE,
+    at: clock.value,
+  })
+  if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+  const confirmed = ledger.confirmDelegationGrant({
+    challenge: prepared.value.challenge,
+    taskId: parent.taskID,
+    callerSessionId: "ses_a",
+    ownerActivation: OWNER,
+    expectedVersion: prepared.value.expectedVersion,
+    generation: prepared.value.generation,
+    targetSessionId: prepared.value.targetSessionID,
+    mode: prepared.value.mode,
+    scopeDirectory: prepared.value.scopeDirectory,
+    scopePeerScope: prepared.value.scopePeerScope,
+    termsDigest: prepared.value.termsDigest,
+    at: clock.value + 1,
+  })
+  if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+  return confirmed.value.grant
+}
+
+function delegatedChild(
+  ledger: WatchLedger,
+  parent: WatchTaskRecord,
+  grant: { readonly grantID: string; readonly version: number },
+  target: string,
+  clock: { value: number },
+): WatchTaskRecord {
+  const enrolled = ledger.delegatedEnroll({
+    requestId: `delegated-${target}`,
+    initiatorSessionId: "ses_a",
+    targetSessionId: target,
+    parentTaskId: parent.taskID,
+    goal: "delegated child work",
+    mode: "alert",
+    ownerActivation: OWNER,
+    expectedVersion: parent.version,
+    grantId: grant.grantID,
+    grantVersion: grant.version,
+    verifiedParentId: "ses_a",
+    verifiedDirectory: DIRECTORY,
+    verifiedScope: SCOPE,
+    verifiedScopeSource: "recorded",
+  })
+  if (!enrolled.ok) throw new Error(`${enrolled.code}: ${enrolled.detail}`)
+  return enrolled.value.task
 }
 
 describeRecovery("recovery ledger", () => {
@@ -235,6 +303,14 @@ describeRecovery("recovery ledger", () => {
       if (!grant.ok || grant.value.grant === null) return
       expect(grant.value.grant.grantID).not.toBe(oldGrantID)
       expect(confirmed.value.audit.newGrantID).toBe(grant.value.grant.grantID)
+      expect(grant.value.grant.confirmationID).toBe(confirmed.value.audit.challengeRef)
+      expect(confirmed.value.audit.hostFence).toMatchObject({
+        contractVersion: 1,
+        bootID: "boot-1",
+        incarnation: "inc-1",
+        revision: 1,
+        inboxFrontier: 1,
+      })
 
       const renewed = ledger.reserveCorrection({
         taskId: task.taskID,
@@ -378,6 +454,173 @@ describeRecovery("recovery ledger", () => {
       expect(tables.map((row) => row.name)).toEqual(["watch_recovery_audit", "watch_recovery_challenges"])
     } finally {
       reopened.ledger.close()
+    }
+  })
+
+  test("transfer-only preserves a paused task and changes only owner/generation", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      let task = seed(ledger, clock)
+      const paused = ledger.control({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      task = paused.value.task
+      quiesce(ledger, task, clock)
+      const prepared = prepare(ledger, task, "alert", clock)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      expect(prepared.value.intent).toBe("transfer-only")
+      clock.value += 1
+      const confirmed = confirm(ledger, task, "alert", prepared.value, clock)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task).toMatchObject({
+        taskID: task.taskID,
+        watchState: "paused",
+        ownerActivation: NEW_OWNER,
+        generation: task.generation + 1,
+        attemptsUsed: 0,
+      })
+      expect(confirmed.value.audit.intent).toBe("transfer-only")
+      expect(confirmed.value.audit.hostFence).toBeNull()
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("resume-monitoring is refused until the verified baseline exists", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      quiesce(ledger, task, clock)
+      expect(
+        prepare(ledger, task, "alert", clock, { intent: "resume-monitoring" }),
+      ).toMatchObject({ ok: false, code: "recovery_evidence_missing" })
+      expect(prepare(ledger, task, "alert", clock, { intent: "force" })).toMatchObject({
+        ok: false,
+        code: "invalid_input",
+      })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("a delegated child and a parent with live delegation links cannot use ordinary recovery", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = seed(ledger, clock)
+      quiesce(ledger, parent, clock)
+      const grant = delegationGrant(ledger, parent, "ses_child", clock)
+      const child = delegatedChild(ledger, parent, grant, "ses_child", clock)
+
+      expect(prepare(ledger, child, "alert", clock)).toMatchObject({
+        ok: false,
+        code: "invalid_transition",
+      })
+      expect(prepare(ledger, parent, "alert", clock)).toMatchObject({
+        ok: false,
+        code: "invalid_transition",
+      })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("a child/source link added after prepare blocks confirm without changing the task", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = seed(ledger, clock)
+      quiesce(ledger, parent, clock)
+      const prepared = prepare(ledger, parent, "alert", clock)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      const grant = delegationGrant(ledger, parent, "ses_child_late", clock)
+      delegatedChild(ledger, parent, grant, "ses_child_late", clock)
+      clock.value += 1
+      const refused = confirm(ledger, parent, "alert", prepared.value, clock)
+      expect(refused).toMatchObject({ ok: false, code: "invalid_transition" })
+      expect(ledger.show({ taskID: parent.taskID, sessionID: "ses_a" })).toMatchObject({
+        ok: true,
+        value: { ownerActivation: OWNER, generation: parent.generation, version: parent.version, attemptsUsed: 0 },
+      })
+      expect(ledger.recoveryAudit(parent.taskID)).toMatchObject({ ok: true, value: null })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("the audit keeps only a challenge reference, never the raw nonce", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      quiesce(ledger, task, clock)
+      const prepared = prepare(ledger, task, "alert", clock)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const confirmed = confirm(ledger, task, "alert", prepared.value, clock)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      const expectedRef = createHash("sha256").update(prepared.value.challenge).digest("hex")
+      expect(confirmed.value.audit.challengeRef).toBe(expectedRef)
+      expect(JSON.stringify(confirmed.value.audit)).not.toContain(prepared.value.challenge)
+      const raw = new Database(ledger.path)
+      const rows = raw.query("SELECT * FROM watch_recovery_audit").all()
+      const stored = raw.query("SELECT * FROM watch_recovery_challenges").all()
+      raw.close()
+      expect(JSON.stringify(rows)).not.toContain(prepared.value.challenge)
+      expect(JSON.stringify(stored)).toContain(prepared.value.challenge)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("the host fence is strictly non-empty/non-negative and bound to the terms", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      quiesce(ledger, task, clock)
+      expect(
+        prepare(ledger, task, "limited-correction", clock, { hostBootID: "" }),
+      ).toMatchObject({ ok: false, code: "invalid_input" })
+      expect(
+        prepare(ledger, task, "limited-correction", clock, { hostRevision: -1 }),
+      ).toMatchObject({ ok: false, code: "invalid_input" })
+      expect(
+        prepare(ledger, task, "limited-correction", clock, { hostInboxFrontier: Number.NaN }),
+      ).toMatchObject({ ok: false, code: "invalid_input" })
+      expect(
+        prepare(ledger, task, "limited-correction", clock, { hostInboxFrontier: undefined }),
+      ).toMatchObject({ ok: false, code: "invalid_input" })
+      expect(
+        prepare(ledger, task, "alert", clock, { hostBootID: "boot-1" }),
+      ).toMatchObject({ ok: false, code: "invalid_input" })
+
+      const prepared = prepare(ledger, task, "limited-correction", clock)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      expect(prepared.value.hostFence).toMatchObject({
+        contractVersion: 1,
+        bootID: "boot-1",
+        incarnation: "inc-1",
+        revision: 1,
+        inboxFrontier: 1,
+      })
+      clock.value += 1
+      const changedFence = confirm(ledger, task, "limited-correction", prepared.value, clock, {
+        hostInboxFrontier: 2,
+      })
+      expect(changedFence).toMatchObject({ ok: false, code: "not_granted" })
+      const changedIntent = confirm(ledger, task, "limited-correction", prepared.value, clock, {
+        intent: "resume-monitoring",
+      })
+      expect(changedIntent).toMatchObject({ ok: false, code: "recovery_evidence_missing" })
+    } finally {
+      ledger.close()
     }
   })
 
