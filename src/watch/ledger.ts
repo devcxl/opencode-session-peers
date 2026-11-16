@@ -1245,6 +1245,7 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
         migrateSchema10To11(db, {
           ledgerId: early.ledgerId,
           canonicalPath: path,
+          protocolVersion: early.protocolVersion,
         })
         tables.add("watch_executor_stops")
         const after = readMetadata(db)
@@ -1369,16 +1370,20 @@ function initializeLedger(db: Database, canonical: string, now: number): void {
  * never rewritten or recreated. Unknown/older schemas are refused before any
  * mutation, and a failed migration rolls back completely.
  */
-function migrateSchema10To11(
+export function migrateSchema10To11(
   db: Database,
-  expected: { readonly ledgerId: string; readonly canonicalPath: string },
+  expected: {
+    readonly ledgerId: string
+    readonly canonicalPath: string
+    readonly protocolVersion: number
+  },
 ): void {
   db.transaction(() => {
     const metadata = readMetadata(db)
-    if (metadata.protocolVersion !== WATCH_LEDGER_PROTOCOL_VERSION) {
+    if (metadata.protocolVersion !== expected.protocolVersion) {
       throw new LedgerFailure(
         "unsupported_schema",
-        `protocol_version=${String(metadata.protocolVersion)}`,
+        `protocol_version changed: ${String(metadata.protocolVersion)}`,
       )
     }
     if (metadata.ledgerId !== expected.ledgerId) {

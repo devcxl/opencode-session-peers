@@ -146,7 +146,7 @@ repair.
 
 Bun 1.4.4 (`/tmp/opencode/bun-1.4.4/bun-linux-x64/bun`, SQLite 3.53.4):
 
-- `test/watch-lifecycle.test.ts`: 15 pass.
+- `test/watch-lifecycle.test.ts`: 16 pass.
   - sync stop inside gate → 0 reserve/0 send;
   - rejected drain → provisional clear, then finalizer writes the stored proof;
   - accepted-without-receipt → provisional/pending, finalizer refuses;
@@ -161,6 +161,9 @@ Bun 1.4.4 (`/tmp/opencode/bun-1.4.4/bun-linux-x64/bun`, SQLite 3.53.4):
   - wrong anchor ledger id, copied canonical path, missing old table, invalid
     old column and corrupt delegation source all fail before any migration
     mutation, leaving schema 10 and no stop table;
+  - the migration function itself is called with a changed expected ledger id
+    in both schema-10 and already-11 states; it throws inside the transaction
+    before any mutation and leaves meta/anchor bytes unchanged;
   - observer delayed error after dispose does not resolve an alert;
   - observer `settled` tracks the subscription consumer; abort is only a
     request, a throwing subscribe still resolves as tracked, and double
@@ -177,8 +180,8 @@ Bun 1.4.4 (`/tmp/opencode/bun-1.4.4/bun-linux-x64/bun`, SQLite 3.53.4):
   outcome retained and writes no proof; its cleanup releases the ledger once
   after the late promise settles.
 - Broader targeted (lifecycle + shutdown + ledger/correction ledger/executor/
-  observer/delegation entry/executor/receipt/enrollment/policy/gate): **151
-  pass, 0 fail**, 994 expectations; `tsc` and diff check clean.
+  observer/delegation entry/executor/receipt/enrollment/policy/gate): **152
+  pass, 0 fail**, 1001 expectations; `tsc` and diff check clean.
 - `bun run typecheck` passed; `git diff --check` clean.
 
 Not run: full suite, serve/live host, real-host no-extra-wakeup script,

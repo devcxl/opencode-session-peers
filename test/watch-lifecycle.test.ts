@@ -15,6 +15,7 @@ import { dirname, join } from "node:path"
 
 import { WATCH_CORRECTION_TERMS, type WatchObservationView } from "../src/domain/watch.ts"
 import {
+  migrateSchema10To11,
   openWatchLedger,
   type ClaimCorrectionInput,
   type RecordCorrectionOutcomeInput,
@@ -987,6 +988,64 @@ describeLifecycle("executor lifecycle", () => {
       expect(stopTable, entry.name).toBeNull()
       expect(readFileSync(anchorPath, "utf8"), entry.name).toBe(anchorBefore)
     }
+  })
+
+  test("the migration transaction rejects a changed identity before mutation", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    const path = ledger.path
+    try {
+      seed(ledger, clock)
+    } finally {
+      ledger.close()
+    }
+    downgradeToSchema10(path)
+    const anchorPath = join(dirname(path), "watch-ledger.identity.json")
+    const anchorBefore = readFileSync(anchorPath, "utf8")
+    const changed = new Database(path)
+    expect(() =>
+      migrateSchema10To11(changed, {
+        ledgerId: "foreign-ledger",
+        canonicalPath: path,
+        protocolVersion: 1,
+      }),
+    ).toThrow()
+    changed.close()
+    const raw = new Database(path)
+    const version = raw.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string }
+    const stop = raw
+      .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'watch_executor_stops'")
+      .get() as { name: string } | null
+    raw.close()
+    expect(version.value).toBe("10")
+    expect(stop).toBeNull()
+    expect(readFileSync(anchorPath, "utf8")).toBe(anchorBefore)
+
+    const current = open(clock)
+    const currentPath = current.path
+    try {
+      seed(current, clock)
+    } finally {
+      current.close()
+    }
+    const currentAnchorPath = join(dirname(currentPath), "watch-ledger.identity.json")
+    const currentAnchorBefore = readFileSync(currentAnchorPath, "utf8")
+    const db = new Database(currentPath)
+    expect(() =>
+      migrateSchema10To11(db, {
+        ledgerId: "foreign-ledger",
+        canonicalPath: currentPath,
+        protocolVersion: 1,
+      }),
+    ).toThrow()
+    db.close()
+    const currentRaw = new Database(currentPath)
+    const currentVersion = currentRaw
+      .query("SELECT value FROM meta WHERE key = 'schema_version'")
+      .get() as { value: string }
+    currentRaw.close()
+    expect(currentVersion.value).toBe("11")
+    expect(readFileSync(currentAnchorPath, "utf8")).toBe(currentAnchorBefore)
   })
 
   test("a schema-10 ledger migrates to 11 in one transaction and keeps history", () => {
