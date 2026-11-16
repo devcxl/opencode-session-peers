@@ -362,6 +362,59 @@ describeEntry("delegation plugin entry", () => {
     }
   })
 
+  test("plugin unload waits for an admitted queue and starts no second prompt", async () => {
+    const { host, rpc, unload } = await loaded()
+    try {
+      const parent = await enrollParent(host)
+      const { childTaskID, childVersion } = await grantAndDelegate(host, rpc, parent.taskID, parent.version)
+      const at = host.now()
+      host.emit("session.created", { sessionID: CHILD }, at)
+      host.emit("session.execution.started", { sessionID: CHILD }, at)
+      host.emit("session.execution.succeeded", { sessionID: CHILD }, at)
+      host.setBusy(CHILD, at)
+      host.setIdle(CHILD, at)
+      const began = await toolWatch(
+        host,
+        {
+          operation: "report",
+          taskID: childTaskID,
+          expectedVersion: childVersion,
+          reportId: "unload-begin",
+          kind: "begin",
+          evidence: {},
+        },
+        CHILD,
+      )
+      expect(watchDetails(began).ok).toBe(true)
+
+      let started = false
+      let release: (() => void) | undefined
+      const hold = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      host.setPromptStarted(() => {
+        started = true
+      })
+      host.setPromptGate(hold)
+      for (let tick = 0; tick < 8 && !started; tick += 1) {
+        await host.advance(1_000)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      expect(started).toBe(true)
+      const unloading = unload()
+      release?.()
+      await unloading
+      expect(host.prompts).toHaveLength(1)
+      expect(host.prompts[0]?.delivery).toBe("queue")
+      await host.advance(2_000)
+      expect(host.prompts).toHaveLength(1)
+      expect(host.generations).toEqual([])
+      expect(host.interrupts).toEqual([])
+    } finally {
+      // `unload` already ran in the test body.
+    }
+  })
+
   test("a source revoke before receipt records seen without a permit", async () => {
     const { host, rpc, unload } = await loaded()
     try {

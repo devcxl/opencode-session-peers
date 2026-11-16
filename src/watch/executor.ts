@@ -27,7 +27,10 @@ import {
 } from "./correction.ts"
 import type {
   AbortCorrectionInput,
+  BeginExecutorStopInput,
   ClaimCorrectionInput,
+  CompleteExecutorStopInput,
+  ExecutorStopRecord,
   LedgerResult,
   RecordCorrectionOutcomeInput,
   ReserveCorrectionInput,
@@ -40,8 +43,24 @@ export type {
 } from "../host/correction-delivery.ts"
 import type { CorrectionDeliveryOutcome as DeliveryOutcome, CorrectionDeliveryPort } from "../host/correction-delivery.ts"
 
+export type ExecutorStopInventory =
+  | { readonly ok: true; readonly tasks: readonly WatchTaskRecord[] }
+  | { readonly ok: false; readonly reason: string }
+
 export interface CorrectionExecutorAuthority {
   liveTasks(): readonly WatchTaskRecord[]
+  /** All tasks owned by this activation, including ended history. Failure is not empty. */
+  stopInventory(): ExecutorStopInventory
+  /** Persist the old owner/generation stopping barrier before the bounded drain. */
+  beginExecutorStop(input: BeginExecutorStopInput): LedgerResult<{
+    readonly records: readonly ExecutorStopRecord[]
+    readonly changed: boolean
+  }>
+  /** Write a proof only when the ledger itself sees no unresolved attempt. */
+  completeExecutorStop(input: CompleteExecutorStopInput): LedgerResult<{
+    readonly record: ExecutorStopRecord
+    readonly changed: boolean
+  }>
   snapshot(taskID: string): WatchCorrectionSnapshot | undefined
   /** A missing/ambiguous link is treated as delegated, never as a self task. */
   isDelegatedTask(taskID: string): boolean
@@ -116,6 +135,9 @@ export interface ExecutorStopReport {
   readonly timedOut: boolean
   readonly quiesced: boolean
   readonly inFlightAtStop: number
+  readonly inventory: "available" | "unavailable"
+  readonly barrier: "stored" | "unavailable"
+  readonly proof: "stored" | "empty" | "none"
   readonly tasks: readonly ExecutorStopTask[]
   readonly reason: string | null
 }
@@ -141,17 +163,42 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
   const gate = options.gate ?? correctionGate
   const queued = new Set<string>()
   const runs = new Map<string, Promise<void>>()
-  const touched = new Set<string>()
+  const touched = new Map<string, { readonly generation: number; readonly ownerActivation: string }>()
   let closing = false
+  let barrierError: string | null = null
 
   const beginStopping = (): void => {
+    const wasClosing = closing
     closing = true
     queued.clear()
+    if (wasClosing && barrierError !== null) {
+      // A retry is allowed on close; an earlier failure is not a success.
+      barrierError = null
+    }
+    if (barrierError !== null) return
+    try {
+      const inventory = options.authority.stopInventory()
+      if (!inventory.ok) {
+        barrierError = `stop inventory unavailable: ${inventory.reason}`
+        return
+      }
+      const persisted = options.authority.beginExecutorStop({
+        tasks: inventory.tasks.map((task) => ({
+          taskID: task.taskID,
+          generation: task.generation,
+          ownerActivation: task.ownerActivation,
+        })),
+        at: options.now(),
+        inFlightAtStop: runs.size,
+      })
+      if (!persisted.ok) barrierError = `${persisted.code}: ${persisted.detail}`
+    } catch {
+      barrierError = "the executor stopping barrier threw"
+    }
   }
 
   const kick = (taskID: string): void => {
     if (closing) return
-    touched.add(taskID)
     queued.add(taskID)
     if (runs.has(taskID)) return
     const run = runTask(taskID)
@@ -183,6 +230,10 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
     ) {
       return
     }
+    touched.set(taskID, {
+      generation: initialTask.generation,
+      ownerActivation: initialTask.ownerActivation,
+    })
     const sameLocation = await options.sameLocation(initialTask.targetSessionID)
     if (closing) return
     const refreshed = await freshObservation(taskID)
@@ -426,20 +477,50 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
     timedOut: boolean,
     inFlightAtStop: number,
   ): ExecutorStopReport => {
-    const live = (() => {
-      try {
-        return options.authority.liveTasks()
-      } catch {
-        return []
-      }
-    })()
-    const ids = new Set<string>(touched)
-    for (const task of live) {
-      if (task.ownerActivation === options.activationID) ids.add(task.taskID)
+    let inventory: ExecutorStopInventory
+    try {
+      inventory = options.authority.stopInventory()
+    } catch {
+      inventory = { ok: false, reason: "the stop inventory threw" }
     }
     const tasks: ExecutorStopTask[] = []
+    if (!inventory.ok) {
+      for (const [taskID, binding] of touched) {
+        tasks.push({
+          taskID,
+          generation: binding.generation,
+          ownerActivation: binding.ownerActivation,
+          status: "unknown",
+          openAttempts: [],
+        })
+      }
+      return {
+        stopped: true,
+        drained,
+        timedOut,
+        quiesced: false,
+        inFlightAtStop,
+        inventory: "unavailable",
+        barrier: barrierError === null ? "stored" : "unavailable",
+        proof: "none",
+        tasks,
+        reason: `the stop inventory is unavailable: ${inventory.reason}`,
+      }
+    }
+    const owned = new Map(inventory.tasks.map((task) => [task.taskID, task]))
+    const ids = new Set<string>([...owned.keys(), ...touched.keys()])
     for (const taskID of ids) {
-      const task = live.find((candidate) => candidate.taskID === taskID)
+      const task = owned.get(taskID)
+      if (task === undefined) {
+        tasks.push({
+          taskID,
+          generation: null,
+          ownerActivation: null,
+          status: "unknown",
+          openAttempts: [],
+        })
+        continue
+      }
       let snapshot: WatchCorrectionSnapshot | undefined
       try {
         snapshot = options.authority.snapshot(taskID)
@@ -449,8 +530,8 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       if (snapshot === undefined) {
         tasks.push({
           taskID,
-          generation: task?.generation ?? null,
-          ownerActivation: task?.ownerActivation ?? null,
+          generation: task.generation,
+          ownerActivation: task.ownerActivation,
           status: "unknown",
           openAttempts: [],
         })
@@ -465,8 +546,8 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
         }))
       tasks.push({
         taskID,
-        generation: task?.generation ?? null,
-        ownerActivation: task?.ownerActivation ?? null,
+        generation: task.generation,
+        ownerActivation: task.ownerActivation,
         status: openAttempts.length === 0 ? "clear" : "pending",
         openAttempts,
       })
@@ -477,10 +558,13 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       stopped: true,
       drained,
       timedOut,
-      quiesced: drained && !timedOut && !unknown && !pending,
+      quiesced: drained && !timedOut && !unknown && !pending && barrierError === null,
       inFlightAtStop,
+      inventory: "available",
+      barrier: barrierError === null ? "stored" : "unavailable",
+      proof: "none",
       tasks,
-      reason: timedOut
+      reason: barrierError ?? (timedOut
         ? `bounded close timed out with ${inFlightAtStop} in-flight call(s)`
         : !drained
           ? "in-flight calls have not settled"
@@ -488,7 +572,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
             ? "the ledger facts for a tracked task are unavailable"
             : pending
               ? "a tracked task still has an unresolved instruction attempt or receipt"
-              : null,
+              : null),
     }
   }
 
@@ -513,7 +597,27 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       beginStopping()
       const timeoutMs = Math.max(1, Math.trunc(closeOptions?.timeoutMs ?? 10_000))
       const drained = await settleWithin(pending, timeoutMs)
-      return stopReport(drained, !drained, inFlightAtStop)
+      const report = stopReport(drained, !drained, inFlightAtStop)
+      if (!report.quiesced) return report
+      if (report.tasks.length === 0) return { ...report, proof: "empty" as const }
+      for (const task of report.tasks) {
+        const completed = options.authority.completeExecutorStop({
+          taskID: task.taskID,
+          generation: task.generation ?? 0,
+          ownerActivation: task.ownerActivation ?? "",
+          at: options.now(),
+          inFlightAtStop,
+        })
+        if (!completed.ok) {
+          return {
+            ...report,
+            quiesced: false,
+            proof: "none" as const,
+            reason: `the ledger refused the quiescence proof: ${completed.code}: ${completed.detail}`,
+          }
+        }
+      }
+      return { ...report, proof: "stored" as const }
     },
     async settle() {
       await Promise.allSettled([...runs.values()])

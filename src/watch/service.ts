@@ -221,6 +221,12 @@ export interface WatchApplication {
   beginClosing(): void
   /** Synchronous closing state for post-await fences. */
   isClosing(): boolean
+  /** Wait bounded for tracked delegation/receipt operations. */
+  settled(timeoutMs?: number): Promise<{
+    readonly drained: boolean
+    readonly timedOut: boolean
+    readonly pending: number
+  }>
   /** Controlled TUI grant review/confirmation; never a model tool path. */
   prepareGrant(input: {
     readonly callerSessionID: string
@@ -302,6 +308,19 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
   let state: LedgerState | undefined
   let closing = false
   let closed = false
+  const inFlight = new Set<Promise<unknown>>()
+  const track = <T>(promise: Promise<T>): Promise<T> => {
+    const tracked = promise.then(
+      (value) => value,
+      (error) => {
+        throw error
+      },
+    ).finally(() => {
+      inFlight.delete(tracked)
+    })
+    inFlight.add(tracked)
+    return tracked
+  }
 
   const ensure = (): LedgerState => {
     if (state !== undefined) return state
@@ -470,7 +489,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     }
   }
 
-  return {
+  const application: Omit<WatchApplication, "settled"> = {
     status() {
       const current = ensure()
       if (current.ledger === undefined) {
@@ -1128,6 +1147,18 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           const listed = ledger.listActive()
           return listed.ok ? listed.value : []
         },
+        stopInventory() {
+          const listed = ledger.listOwned(options.activationID)
+          return listed.ok
+            ? { ok: true as const, tasks: listed.value }
+            : { ok: false as const, reason: `${listed.code}: ${listed.detail}` }
+        },
+        beginExecutorStop(input) {
+          return ledger.beginExecutorStop(input)
+        },
+        completeExecutorStop(input) {
+          return ledger.completeExecutorStop(input)
+        },
         snapshot(taskID) {
           const snapshot = ledger.correction(taskID)
           return snapshot.ok ? snapshot.value : undefined
@@ -1385,6 +1416,30 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       closed = true
       state?.ledger?.close()
       state = undefined
+    },
+  }
+
+  return {
+    ...application,
+    delegate: (input) => track(application.delegate(input)),
+    prepareDelegationGrant: (input) => track(application.prepareDelegationGrant(input)),
+    confirmDelegationGrant: (input) => track(application.confirmDelegationGrant(input)),
+    revokeDelegationGrant: (input) => track(application.revokeDelegationGrant(input)),
+    delegationView: (input) => track(application.delegationView(input)),
+    receipt: (input) => track(application.receipt(input)),
+    async settled(timeoutMs = 10_000) {
+      const pending = [...inFlight]
+      if (pending.length === 0) return { drained: true, timedOut: false, pending: 0 }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs)
+      })
+      const drained = await Promise.race([
+        Promise.allSettled(pending).then(() => true),
+        timeout,
+      ])
+      if (timer !== undefined) clearTimeout(timer)
+      return { drained, timedOut: !drained, pending: inFlight.size }
     },
   }
 }

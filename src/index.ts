@@ -307,13 +307,26 @@ export default {
       // Stop the observer's scheduling synchronously before waiting for the
       // executor, so proactive alerts cannot keep writing while it drains.
       observer?.dispose()
-      const stop = await executor?.close()
+      const [stop, observerSettled, serviceSettled] = await Promise.all([
+        executor?.close(),
+        observer?.settled(),
+        watch?.settled(),
+      ])
       if (stop !== undefined && !stop.quiesced) {
         warn(`watch executor stopped without a quiescence record: ${stop.reason ?? "unknown reason"}`)
       }
+      const drained =
+        (stop === undefined || stop.drained) &&
+        (observerSettled === undefined || observerSettled.drained) &&
+        (serviceSettled === undefined || serviceSettled.drained)
+      if (!drained) {
+        // Keep the application/ledger handle alive so a late accepted/unknown
+        // outcome can still be recorded monotonically. No proof is produced.
+        warn("watch shutdown retained the ledger for late facts; no quiescence proof was written")
+      }
       await surface.dispose()
       await contextInjection?.dispose()
-      watch?.dispose()
+      if (drained) watch?.dispose()
       await roster.dispose()
     }
   },

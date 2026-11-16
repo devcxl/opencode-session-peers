@@ -138,6 +138,8 @@ export interface FakeHostOptions {
   readonly storageReadFailure?: (key: string) => boolean
   /** Initial session-lookup gate; can be changed with setSessionGetGate. */
   readonly sessionGetGate?: Promise<void>
+  /** Initial prompt gate; can be changed with setPromptGate. */
+  readonly promptGate?: Promise<void>
   /** App version the fake context reports. */
   readonly appVersion?: string
   /** Initial controlled clock. */
@@ -190,6 +192,10 @@ export interface FakeHost {
   setStorageReadFailure(failure?: (key: string) => boolean): void
   /** Hold session lookups until released, for post-await closing fences. */
   setSessionGetGate(gate?: Promise<void>): void
+  /** Hold the next prompts at the host admission boundary. */
+  setPromptGate(gate?: Promise<void>): void
+  /** Called when a prompt reaches the admission boundary, before any gate. */
+  setPromptStarted(callback?: () => void): void
   /** Live event subscriptions; zero once the plugin has unsubscribed. */
   subscribers(): number
   /**
@@ -241,6 +247,8 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
   const permissionOverrides = new Map<string, readonly { readonly id: string; readonly action: string; readonly resources: readonly string[]; readonly message?: string }[]>()
   let storageReadFailure = options.storageReadFailure
   let sessionGetGate = options.sessionGetGate
+  let promptGate = options.promptGate
+  let promptStarted: (() => void) | undefined
   const scheduler = new FakeScheduler(options.now ?? 1_000_000)
   let eventCounter = 0
 
@@ -304,6 +312,8 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
         // The host refuses a session it no longer has, and refuses it loudly:
         // the plugin must report that, not treat it as delivered.
         if (refused.has(input.sessionID)) throw new Error("Session.NotFoundError")
+        promptStarted?.()
+        if (promptGate !== undefined) await promptGate
         const delivery = input.delivery ?? "steer"
         prompts.push({ sessionID: input.sessionID, text: input.text, delivery })
         return {
@@ -470,6 +480,12 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
     },
     setSessionGetGate(gate) {
       sessionGetGate = gate
+    },
+    setPromptGate(gate) {
+      promptGate = gate
+    },
+    setPromptStarted(callback) {
+      promptStarted = callback
     },
     subscribers: () => subscriptions.size,
     async modelContext(sessionID = caller) {

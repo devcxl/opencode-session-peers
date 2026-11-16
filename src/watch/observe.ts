@@ -78,6 +78,12 @@ export interface WatchObserver extends WatchObservationSource {
   /** The executor's own committed reservation may bump the task version once. */
   markOwnReservation(taskID: string, fromVersion: number, toVersion: number): void
   dispose(): void
+  /** Wait bounded for already-started samples; a timeout is not a quiescence proof. */
+  settled(timeoutMs?: number): Promise<{
+    readonly drained: boolean
+    readonly timedOut: boolean
+    readonly pending: number
+  }>
 }
 
 export interface WatchObserverDeps {
@@ -101,6 +107,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
   const facts = new Map<SessionID, SessionFacts>()
   const observations = new Map<string, StoredObservation>()
   const sampleQueues = new Map<string, Promise<void>>()
+  const sampleRuns = new Set<Promise<void>>()
   const ownVersionBumps = new Map<string, { readonly from: number; readonly to: number }>()
   const taskVersions = new Map<string, number>()
   const sessionRevisions = new Map<string, number>()
@@ -411,13 +418,16 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     const tasks = deps.store.liveTasks()
     const seen = new Set<string>()
     for (const task of tasks) {
+      if (disposed) return
       seen.add(task.taskID)
       try {
         await sample(task, now)
       } catch {
+        if (disposed) return
         deps.warn("watch sample failed; observation remains conservative")
       }
     }
+    if (disposed) return
     for (const taskID of [...observations.keys()]) {
       if (!seen.has(taskID)) {
         observations.delete(taskID)
@@ -445,6 +455,13 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
   ): Promise<void> => {
     const previous = sampleQueues.get(task.taskID) ?? Promise.resolve()
     const run = previous.then(() => sampleOnce(task, now, notify, sideEffects))
+    const tracked = run.then(
+      () => undefined,
+      () => undefined,
+    ).finally(() => {
+      sampleRuns.delete(tracked)
+    })
+    sampleRuns.add(tracked)
     sampleQueues.set(task.taskID, run.catch(() => undefined))
     return run
   }
@@ -455,6 +472,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     notify = true,
     sideEffects = notify,
   ) => {
+    if (disposed) return
     let task = taskInput
     const sampleEpoch = epoch
     const sampleRevision = sessionRevisions.get(task.targetSessionID) ?? 0
@@ -477,6 +495,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     }
     current.lastObservedAt = now
     const local = await sessionAtLocation(deps.sessions, task.targetSessionID, deps.directory)
+    if (disposed || sampleEpoch !== epoch) return
     if (!local) {
       // Never sample, resolve or retain another location's task snapshot.
       observations.delete(task.taskID)
@@ -488,6 +507,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     try {
       session = await deps.sessions.get(task.targetSessionID)
     } catch (error) {
+      if (disposed || sampleEpoch !== epoch) return
       const observation = unknownObservation(now, `the session is not readable: ${describeError(error)}`, waits.items, waits.partial, thresholdsOf())
       observations.set(task.taskID, {
         observation,
@@ -1283,6 +1303,21 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
       if (task === undefined) return null
       await sample(task, deps.scheduler.now(), false, false)
       return freshObservation(taskID)?.observation ?? null
+    },
+
+    async settled(timeoutMs = 10_000) {
+      const pending = [...sampleRuns]
+      if (pending.length === 0) return { drained: true, timedOut: false, pending: 0 }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs)
+      })
+      const drained = await Promise.race([
+        Promise.allSettled(pending).then(() => true),
+        timeout,
+      ])
+      if (timer !== undefined) clearTimeout(timer)
+      return { drained, timedOut: !drained, pending: sampleRuns.size }
     },
 
     dispose() {
