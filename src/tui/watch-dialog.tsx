@@ -53,6 +53,8 @@ export interface WatchDialogProps {
   readonly onDowngrade: () => Promise<void>
   /** Open the direct-child delegation review panel. */
   readonly onDelegation?: (taskID: string, version: number) => void
+  /** Open the controlled responsibility recovery panel. */
+  readonly onRecovery?: (taskID: string, version: number) => void
 }
 
 type GrantStage = "review" | "confirm" | "downgrade"
@@ -190,10 +192,17 @@ export function WatchDialog(props: WatchDialogProps) {
       gatePageSize: gatePageSize(),
       compact: dimensions().height < 52,
     })
+    const extraNotes: string[] = []
     if (props.onDelegation !== undefined && pane() === "task" && payload()?.task != null) {
+      extraNotes.push("k: delegated children")
+    }
+    if (props.onRecovery !== undefined && pane() === "task" && payload()?.task != null) {
+      extraNotes.push("r: responsibility recovery")
+    }
+    if (extraNotes.length > 0) {
       return {
         ...base,
-        notes: [...base.notes, "k: delegated children"],
+        notes: [...base.notes, ...extraNotes],
       }
     }
     return base
@@ -305,6 +314,13 @@ export function WatchDialog(props: WatchDialogProps) {
         const task = payload()?.task
         if (task != null) {
           props.onDelegation(task.taskID, task.version)
+          return
+        }
+      }
+      if (key.name === "r" && props.onRecovery !== undefined) {
+        const task = payload()?.task
+        if (task != null) {
+          props.onRecovery(task.taskID, task.version)
           return
         }
       }
