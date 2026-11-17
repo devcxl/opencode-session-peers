@@ -94,7 +94,7 @@ describe("watch command recovery integration", () => {
 
     const frame = text()
     expect(frame).toContain("Session watch — responsibility recovery")
-    expect(frame).toContain("移交监护责任但保持暂停")
+    expect(frame).toContain("transfer-only (watch remains paused")
 
     stop()
   })
@@ -202,6 +202,96 @@ describe("watch command recovery integration", () => {
 
     // Main watch dialog restored
     expect(fake.dialogShows()).toBe(2)
+
+    stop()
+  })
+
+  test("/peers-watch recovery cascade routes parentTaskID and rejects taskID", async () => {
+    const recoveryCalls: WatchRecoveryCallRequest[] = []
+    const recoverySource: WatchRecoverySource = {
+      call: async (req) => {
+        recoveryCalls.push(req)
+        return mockRecoveryPayload({
+          review: mockReview({
+            branch: "parent-cascade",
+            parentTaskID: "task_parent_99",
+          }),
+        })
+      },
+    }
+
+    const fake = fakePort({
+      read: async () => payload({ task: { ...payload().task!, taskID: "task_parent_99", targetSessionID: SELF } }),
+    })
+
+    const stop = installWatch(fake.port, { recovery: recoverySource })
+    const command = fake.commands.find((c) => c.slash === "peers-watch")
+
+    command?.run("recovery cascade task_parent_99")
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(fake.dialogShows()).toBe(1)
+    expect(recoveryCalls.length).toBeGreaterThanOrEqual(1)
+    const initialCall = recoveryCalls[0]!
+    expect(initialCall.branch).toBe("parent-cascade")
+    expect(initialCall.parentTaskID).toBe("task_parent_99")
+    expect((initialCall as unknown as Record<string, unknown>)["taskID"]).toBeUndefined()
+    expect((initialCall as unknown as Record<string, unknown>)["childTaskID"]).toBeUndefined()
+
+    stop()
+  })
+
+  test("/peers-watch recovery child-rebind routes parentTaskID and childTaskID and rejects taskID", async () => {
+    const recoveryCalls: WatchRecoveryCallRequest[] = []
+    const recoverySource: WatchRecoverySource = {
+      call: async (req) => {
+        recoveryCalls.push(req)
+        return mockRecoveryPayload({
+          review: mockReview({
+            branch: "child-rebind",
+            parentTaskID: "task_parent_99",
+            childTaskID: "task_child_88",
+          }),
+        })
+      },
+    }
+
+    const fake = fakePort({
+      read: async () => payload({ task: { ...payload().task!, taskID: "task_parent_99", targetSessionID: SELF } }),
+    })
+
+    const stop = installWatch(fake.port, { recovery: recoverySource })
+    const command = fake.commands.find((c) => c.slash === "peers-watch")
+
+    command?.run("recovery child-rebind task_parent_99 task_child_88")
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(fake.dialogShows()).toBe(1)
+    expect(recoveryCalls.length).toBeGreaterThanOrEqual(1)
+    const initialCall = recoveryCalls[0]!
+    expect(initialCall.branch).toBe("child-rebind")
+    expect(initialCall.parentTaskID).toBe("task_parent_99")
+    expect(initialCall.childTaskID).toBe("task_child_88")
+    expect((initialCall as unknown as Record<string, unknown>)["taskID"]).toBeUndefined()
+
+    stop()
+  })
+
+  test("/peers-watch recovery with invalid branch is rejected with warning and does not open dialog", async () => {
+    const fake = fakePort({
+      read: async () => payload({ task: { ...payload().task!, taskID: "task_0001", targetSessionID: SELF } }),
+    })
+
+    const stop = installWatch(fake.port)
+    const command = fake.commands.find((c) => c.slash === "peers-watch")
+
+    command?.run("recovery nonexistent_branch_foo")
+    await Promise.resolve()
+
+    expect(fake.dialogShows()).toBe(0)
+    expect(fake.toasts.some((t) => t.message.includes("Unknown recovery branch"))).toBe(true)
 
     stop()
   })
