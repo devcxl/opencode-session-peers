@@ -54,10 +54,17 @@ sequence, journal head, and journal maximum ordinal in one DB transaction.
 - `inbox.ordinal` is the next per-Session journal ordinal expected by a reader.
 - The first journal page includes `seq >= cursor`; later pages use `seq >
   lastDelivered`.
+- The reader reads its page rows and head in one read-only DB transaction, so an
+  empty page cannot race a normal commit between two separate reads.
 - The head/ordinal pair provides continuity evidence without treating sparse
   non-inbox sequence gaps as loss. A missing middle/tail row, head/ordinal
-  mismatch, unknown op, reader failure, or buffer overflow fails closed with an
-  observation error; it is not reported as exact.
+  mismatch, unknown op, malformed metadata, reader failure, or buffer overflow
+  fails closed with an observation error; it is not reported as exact.
+- `SessionProjector` registers the writer capability only after all projectors
+  are installed. A corrupt/unknown-version head or an unexpected journal insert
+  conflict is a defect that rolls back the real inbox projection in the same
+  durable transaction; only an exact retry of the same event metadata is
+  idempotent.
 - A new baseline is exact only after its snapshot frontier. History before the
   additive migration is not backfilled and is not claimed as exact.
 
