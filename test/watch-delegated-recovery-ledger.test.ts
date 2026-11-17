@@ -9,7 +9,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
-import type { WatchTaskRecord } from "../src/domain/watch.ts"
+import { WATCH_CORRECTION_TERMS, type WatchTaskRecord } from "../src/domain/watch.ts"
+import { correctionTermsDigestFor } from "../src/watch/correction-terms.ts"
 import { openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
 
 const runtimeVersion = (() => {
@@ -56,9 +57,13 @@ function open(clock: { value: number }): WatchLedger {
   return opened.ledger
 }
 
-function enrollParent(ledger: WatchLedger, clock: { value: number }): WatchTaskRecord {
+function enrollParent(
+  ledger: WatchLedger,
+  clock: { value: number },
+  requestId = "delegated-recovery-parent",
+): WatchTaskRecord {
   const enrolled = ledger.enroll({
-    requestId: "delegated-recovery-parent",
+    requestId,
     initiatorSessionId: PARENT,
     targetSessionId: PARENT,
     goal: "ship the parent task",
@@ -729,6 +734,10 @@ describeLedger("delegated recovery ledger", () => {
       raw.close()
       expect(row.source_delegation_grant_id).toBe(setup.source.grantID)
       expect(row.source_delegation_grant_version).toBe(setup.source.version)
+      const reviewRow = new Database(ledger.path)
+        .query("SELECT review_summary FROM watch_correction_grants WHERE task_id = ?")
+        .get(child.taskID) as { review_summary: string }
+      expect(reviewRow.review_summary).toBe(WATCH_CORRECTION_TERMS)
     } finally {
       ledger.close()
     }
@@ -826,6 +835,300 @@ describeLedger("delegated recovery ledger", () => {
             generation: parent.generation + 1,
           },
         },
+      })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("alert cascade revokes an old parent correction grant; limited signs a canonical new one", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = enrollParent(ledger, clock)
+      const oldGrantPrepared = ledger.prepareCorrectionGrant({
+        taskId: parent.taskID,
+        callerSessionId: PARENT,
+        ownerActivation: OLD_OWNER,
+        expectedVersion: parent.version,
+        reviewSummary: WATCH_CORRECTION_TERMS,
+        deployment: "single-host-same-location",
+        at: clock.value,
+      })
+      if (!oldGrantPrepared.ok) throw new Error(`${oldGrantPrepared.code}: ${oldGrantPrepared.detail}`)
+      const oldGrant = ledger.confirmCorrectionGrant({
+        challenge: oldGrantPrepared.value.challenge,
+        taskId: parent.taskID,
+        callerSessionId: PARENT,
+        ownerActivation: OLD_OWNER,
+        expectedVersion: oldGrantPrepared.value.expectedVersion,
+        generation: oldGrantPrepared.value.generation,
+        termsDigest: oldGrantPrepared.value.termsDigest,
+        deployment: "single-host-same-location",
+        at: clock.value + 1,
+      })
+      if (!oldGrant.ok) throw new Error(`${oldGrant.code}: ${oldGrant.detail}`)
+      const grantID = oldGrant.value.grant.grantID
+      const afterGrant = current(ledger, parent)
+      const source = grant(ledger, afterGrant, CHILD_A, clock)
+      const child = enrollChild(ledger, afterGrant, source, CHILD_A, clock)
+      quiesce(ledger, parent, clock)
+      quiesce(ledger, child, clock)
+      const prepared = prepareCascade(ledger, current(ledger, parent), clock)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const confirmed = confirmCascade(ledger, current(ledger, parent), prepared.value, clock)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(ledger.correction(parent.taskID)).toMatchObject({
+        ok: true,
+        value: { grant: { state: "revoked" } },
+      })
+      expect(confirmed.value.audit).toMatchObject({
+        oldParentGrantID: grantID,
+        oldParentGrantVersion: 1,
+        newParentGrantID: null,
+        newParentGrantVersion: null,
+      })
+    } finally {
+      ledger.close()
+    }
+
+    const limitedClock = { value: 1_000 }
+    const limitedLedger = open(limitedClock)
+    try {
+      const parent = enrollParent(limitedLedger, limitedClock)
+      const source = grant(limitedLedger, parent, CHILD_A, limitedClock)
+      const child = enrollChild(limitedLedger, parent, source, CHILD_A, limitedClock)
+      quiesce(limitedLedger, parent, limitedClock)
+      quiesce(limitedLedger, child, limitedClock)
+      const fence = {
+        mode: "limited-correction" as const,
+        deployment: "single-host-same-location" as const,
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxCoverage: "exact" as const,
+      }
+      const prepared = prepareCascade(limitedLedger, current(limitedLedger, parent), limitedClock, fence)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      limitedClock.value += 1
+      const confirmed = confirmCascade(
+        limitedLedger,
+        current(limitedLedger, parent),
+        prepared.value,
+        limitedClock,
+        fence,
+      )
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      const grantSnapshot = limitedLedger.correction(parent.taskID)
+      if (!grantSnapshot.ok || grantSnapshot.value.grant === null) throw new Error("grant missing")
+      expect(grantSnapshot.value.grant.reviewSummary).toBe(WATCH_CORRECTION_TERMS)
+      expect(confirmed.value.audit).toMatchObject({
+        oldParentGrantID: null,
+        newParentGrantID: grantSnapshot.value.grant.grantID,
+      })
+      const raw = new Database(limitedLedger.path)
+      const row = raw
+        .query("SELECT review_summary, terms_digest FROM watch_correction_grants WHERE task_id = ?")
+        .get(parent.taskID) as { review_summary: string; terms_digest: string }
+      raw.close()
+      expect(row.review_summary).toBe(WATCH_CORRECTION_TERMS)
+      expect(row.terms_digest).toBe(
+        correctionTermsDigestFor({
+          initiatorSessionID: parent.initiatorSessionID,
+          targetSessionID: parent.targetSessionID,
+          goal: parent.goal,
+          generation: parent.generation + 1,
+          deployment: "single-host-same-location",
+        }),
+      )
+    } finally {
+      limitedLedger.close()
+    }
+  })
+
+  test("a source-only parent cascade is valid; a child added after prepare is stale", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = enrollParent(ledger, clock)
+      const source = grant(ledger, parent, CHILD_A, clock)
+      quiesce(ledger, parent, clock)
+      const prepared = prepareCascade(ledger, current(ledger, parent), clock)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      expect(prepared.value.children).toEqual([])
+      expect(prepared.value.sourceGrants).toEqual([
+        { grantID: source.grantID, version: source.version, targetSessionID: CHILD_A, mode: "limited-correction" },
+      ])
+
+      const child = enrollChild(ledger, parent, source, CHILD_A, clock)
+      quiesce(ledger, child, clock)
+      clock.value += 1
+      expect(confirmCascade(ledger, current(ledger, parent), prepared.value, clock)).toMatchObject({
+        ok: false,
+        code: "stale_version",
+      })
+      expect(current(ledger, parent).ownerActivation).toBe(OLD_OWNER)
+      expect(ledger.delegationGrantFor({ parentTaskID: parent.taskID, targetSessionID: CHILD_A })).toMatchObject({
+        ok: true,
+        value: { state: "granted", version: source.version },
+      })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("terminal completed and ended children do not block a safe parent cascade", () => {
+    for (const terminal of ["completed", "ended"] as const) {
+      const clock = { value: 1_000 }
+      const ledger = open(clock)
+      try {
+        const parent = enrollParent(ledger, clock, `terminal-parent-${terminal}`)
+        const source = grant(ledger, parent, CHILD_A, clock)
+        const child = enrollChild(ledger, parent, source, CHILD_A, clock, "alert")
+        quiesce(ledger, parent, clock)
+        quiesce(ledger, child, clock)
+        if (terminal === "completed") {
+          const reported = ledger.report({
+            taskId: child.taskID,
+            callerSessionId: CHILD_A,
+            expectedVersion: current(ledger, child).version,
+            reportId: `terminal-completed-${parent.taskID}`,
+            kind: "completed",
+            evidence: { summary: "finished", reference: "terminal-child" },
+          })
+          if (!reported.ok) throw new Error(`${reported.code}: ${reported.detail}`)
+        } else {
+          const ended = ledger.control({
+            taskId: child.taskID,
+            callerSessionId: PARENT,
+            expectedVersion: current(ledger, child).version,
+            operation: "end",
+          })
+          if (!ended.ok) throw new Error(`${ended.code}: ${ended.detail}`)
+        }
+        const terminalChild = current(ledger, child)
+        const prepared = prepareCascade(ledger, current(ledger, parent), clock)
+        if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+        clock.value += 1
+        const confirmed = confirmCascade(ledger, current(ledger, parent), prepared.value, clock)
+        if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+        const after = current(ledger, child)
+        expect(after).toMatchObject({
+          taskID: child.taskID,
+          goal: child.goal,
+          watchState: terminalChild.watchState,
+          taskState: terminalChild.taskState,
+          ownerActivation: OLD_OWNER,
+          generation: child.generation,
+          attemptsUsed: 0,
+          version: terminalChild.version,
+        })
+        expect(after.watchState).not.toBe("paused")
+      } finally {
+        ledger.close()
+      }
+    }
+  })
+
+  test("a terminal state change after prepare is stale", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = enrollParent(ledger, clock)
+      const source = grant(ledger, parent, CHILD_A, clock)
+      const child = enrollChild(ledger, parent, source, CHILD_A, clock, "alert")
+      quiesce(ledger, parent, clock)
+      quiesce(ledger, child, clock)
+      const prepared = prepareCascade(ledger, current(ledger, parent), clock)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      const ended = ledger.control({
+        taskId: child.taskID,
+        callerSessionId: PARENT,
+        expectedVersion: current(ledger, child).version,
+        operation: "end",
+      })
+      expect(ended.ok).toBe(true)
+      clock.value += 1
+      expect(confirmCascade(ledger, current(ledger, parent), prepared.value, clock)).toMatchObject({
+        ok: false,
+        code: "stale_version",
+      })
+      expect(current(ledger, parent).ownerActivation).toBe(OLD_OWNER)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("a terminal child with a pending attempt still refuses the cascade", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = enrollParent(ledger, clock, "terminal-pending-parent")
+      const source = grant(ledger, parent, CHILD_A, clock)
+      const child = enrollChild(ledger, parent, source, CHILD_A, clock)
+      const began = ledger.report({
+        taskId: child.taskID,
+        callerSessionId: CHILD_A,
+        expectedVersion: child.version,
+        reportId: "terminal-pending-begin",
+        kind: "begin",
+        evidence: {},
+      })
+      if (!began.ok) throw new Error(`${began.code}: ${began.detail}`)
+      const reserved = ledger.reserveCorrection({
+        taskId: child.taskID,
+        callerSessionId: PARENT,
+        ownerActivation: OLD_OWNER,
+        expectedVersion: current(ledger, child).version,
+        generation: child.generation,
+        reservationId: "terminal-pending-reservation",
+        at: clock.value,
+      })
+      if (!reserved.ok) throw new Error(`${reserved.code}: ${reserved.detail}`)
+      const ended = ledger.control({
+        taskId: child.taskID,
+        callerSessionId: PARENT,
+        expectedVersion: current(ledger, child).version,
+        operation: "end",
+      })
+      expect(ended.ok).toBe(true)
+      quiesce(ledger, parent, clock)
+      const prepared = prepareCascade(ledger, current(ledger, parent), clock)
+      expect(prepared.ok).toBe(false)
+      expect(current(ledger, parent).ownerActivation).toBe(OLD_OWNER)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("a source-only parent with no enrolled child can cascade and revoke the source", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = enrollParent(ledger, clock, "source-only-parent")
+      const source = grant(ledger, parent, CHILD_A, clock)
+      quiesce(ledger, parent, clock)
+      const prepared = prepareCascade(ledger, current(ledger, parent), clock)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      expect(prepared.value.children).toEqual([])
+      clock.value += 1
+      const confirmed = confirmCascade(ledger, current(ledger, parent), prepared.value, clock)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.parent).toMatchObject({
+        ownerActivation: NEW_OWNER,
+        generation: parent.generation + 1,
+      })
+      expect(confirmed.value.audit.children).toEqual([])
+      expect(ledger.delegationGrantFor({ parentTaskID: parent.taskID, targetSessionID: CHILD_A })).toMatchObject({
+        ok: true,
+        value: { state: "revoked", version: source.version + 1 },
+      })
+      expect(ledger.delegationGrantsFor(parent.taskID)).toMatchObject({
+        ok: true,
+        value: [{ state: "revoked" }],
       })
     } finally {
       ledger.close()

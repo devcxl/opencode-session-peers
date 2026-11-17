@@ -22,7 +22,8 @@ export interface DelegatedRecoveryChildSnapshot {
   readonly ownerActivation: string
   readonly generation: number
   readonly version: number
-  readonly watchState: "active" | "paused"
+  readonly watchState: "active" | "paused" | "ended"
+  readonly taskState: "not-started" | "in-progress" | "waiting" | "blocked" | "completed"
   readonly stopClosedAt: number
   readonly sourceGrantID: string
   readonly sourceGrantVersion: number

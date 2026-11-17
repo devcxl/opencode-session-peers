@@ -18,6 +18,7 @@ import { createHash, randomUUID } from "node:crypto"
 
 import {
   readIdentifier,
+  WATCH_CORRECTION_TERMS,
   type WatchMode,
   type WatchTaskRecord,
 } from "../domain/watch.ts"
@@ -204,6 +205,10 @@ export interface ParentCascadeAuditRecord {
   readonly deployment: "single-host-same-location" | null
   readonly termsDigest: string
   readonly oldStopClosedAt: number
+  readonly oldParentGrantID: string | null
+  readonly oldParentGrantVersion: number | null
+  readonly newParentGrantID: string | null
+  readonly newParentGrantVersion: number | null
   readonly challengeRef: string
   readonly confirmedAt: number
   readonly children: readonly {
@@ -217,6 +222,7 @@ export interface ParentCascadeAuditRecord {
     readonly sourceGrantVersion: number | null
     readonly derivedGrantID: string | null
     readonly derivedGrantVersion: number | null
+    readonly taskStateBefore: string
     readonly stopClosedAt: number
   }[]
 }
@@ -343,7 +349,8 @@ CREATE TABLE IF NOT EXISTS watch_parent_cascade_children (
   owner_activation TEXT NOT NULL,
   generation INTEGER NOT NULL CHECK (generation >= 1),
   task_version INTEGER NOT NULL CHECK (task_version >= 1),
-  watch_state TEXT NOT NULL CHECK (watch_state IN ('active','paused')),
+  watch_state TEXT NOT NULL CHECK (watch_state IN ('active','paused','ended')),
+  task_state TEXT NOT NULL CHECK (task_state IN ('not-started','in-progress','waiting','blocked','completed')),
   stop_closed_at INTEGER NOT NULL,
   source_grant_id TEXT NOT NULL,
   source_grant_version INTEGER NOT NULL CHECK (source_grant_version >= 1),
@@ -383,6 +390,10 @@ CREATE TABLE IF NOT EXISTS watch_parent_cascade_audit (
   deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
   terms_digest TEXT NOT NULL,
   old_stop_closed_at INTEGER NOT NULL,
+  old_parent_grant_id TEXT,
+  old_parent_grant_version INTEGER,
+  new_parent_grant_id TEXT,
+  new_parent_grant_version INTEGER,
   challenge_ref TEXT NOT NULL UNIQUE,
   confirmed_at INTEGER NOT NULL,
   UNIQUE (parent_task_id, new_generation)
@@ -400,6 +411,7 @@ CREATE TABLE IF NOT EXISTS watch_parent_cascade_audit_children (
   source_grant_version INTEGER,
   derived_grant_id TEXT,
   derived_grant_version INTEGER,
+  task_state_before TEXT NOT NULL,
   stop_closed_at INTEGER NOT NULL,
   PRIMARY KEY (cascade_id, task_id)
 );
@@ -445,7 +457,7 @@ export const REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS = [
 
 export const REQUIRED_PARENT_CASCADE_CHILD_COLUMNS = [
   "challenge", "task_id", "owner_activation", "generation", "task_version", "watch_state",
-  "stop_closed_at", "source_grant_id", "source_grant_version", "source_grant_state",
+  "task_state", "stop_closed_at", "source_grant_id", "source_grant_version", "source_grant_state",
   "derived_grant_id", "derived_grant_version", "derived_grant_state",
 ] as const
 
@@ -456,14 +468,16 @@ export const REQUIRED_PARENT_CASCADE_GRANT_COLUMNS = [
 export const REQUIRED_PARENT_CASCADE_AUDIT_CHILD_COLUMNS = [
   "cascade_id", "task_id", "old_owner_activation", "old_generation", "new_generation",
   "old_version", "new_version", "source_grant_id", "source_grant_version",
-  "derived_grant_id", "derived_grant_version", "stop_closed_at",
+  "derived_grant_id", "derived_grant_version", "task_state_before", "stop_closed_at",
 ] as const
 
 export const REQUIRED_PARENT_CASCADE_AUDIT_COLUMNS = [
   "cascade_id", "parent_task_id", "caller_session_id", "old_owner_activation", "old_generation",
   "new_owner_activation", "new_generation", "old_parent_version", "new_parent_version",
   "target_session_id", "scope_directory", "scope_peer_scope", "mode", "intent",
-  "deployment_statement", "terms_digest", "old_stop_closed_at", "challenge_ref", "confirmed_at",
+  "deployment_statement", "terms_digest", "old_stop_closed_at",
+  "old_parent_grant_id", "old_parent_grant_version", "new_parent_grant_id", "new_parent_grant_version",
+  "challenge_ref", "confirmed_at",
 ] as const
 
 interface DelegatedLinkRow {
@@ -586,6 +600,7 @@ interface CascadeChildRow {
   readonly generation: number
   readonly task_version: number
   readonly watch_state: string
+  readonly task_state: string
   readonly stop_closed_at: number
   readonly source_grant_id: string
   readonly source_grant_version: number
@@ -849,7 +864,7 @@ export function confirmDelegatedRecovery(
           newDerivedVersion,
           newGeneration,
           validation.child.target_session_id,
-          correctionReviewFor(mode),
+          WATCH_CORRECTION_TERMS,
           deployment,
           digest,
           challengeRef(challengeID),
@@ -872,7 +887,7 @@ export function confirmDelegatedRecovery(
           newDerivedVersion,
           newGeneration,
           validation.child.target_session_id,
-          correctionReviewFor(mode),
+          WATCH_CORRECTION_TERMS,
           deployment,
           digest,
           challengeRef(challengeID),
@@ -1021,10 +1036,10 @@ export function prepareParentCascade(
     host.db
       .query(
         `INSERT INTO watch_parent_cascade_children (
-          challenge, task_id, owner_activation, generation, task_version, watch_state,
+          challenge, task_id, owner_activation, generation, task_version, watch_state, task_state,
           stop_closed_at, source_grant_id, source_grant_version, source_grant_state,
           derived_grant_id, derived_grant_version, derived_grant_state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         challenge,
@@ -1033,6 +1048,7 @@ export function prepareParentCascade(
         child.task.generation,
         child.task.version,
         child.task.watch_state,
+        child.task.task_state,
         child.stop.closed_at,
         child.link.grant_id,
         child.link.grant_version,
@@ -1176,20 +1192,23 @@ export function confirmParentCascade(
         throw new LedgerRecoveryFailure("stale_version", `the child derived grant ${child.task.task_id} changed`)
       }
     }
-    const paused = host.db
-      .query(
-        `UPDATE watch_tasks SET watch_state = 'paused', version = version + 1, updated_at = ?
-         WHERE task_id = ? AND version = ? AND owner_activation = ? AND generation = ?`,
-      )
-      .run(
-        input.at,
-        child.task.task_id,
-        child.task.version,
-        child.task.owner_activation,
-        child.task.generation,
-      )
-    if (paused.changes !== 1) {
-      throw new LedgerRecoveryFailure("stale_version", `the child task ${child.task.task_id} changed during the cascade`)
+    const terminal = child.task.watch_state === "ended" || child.task.task_state === "completed"
+    if (!terminal) {
+      const paused = host.db
+        .query(
+          `UPDATE watch_tasks SET watch_state = 'paused', version = version + 1, updated_at = ?
+           WHERE task_id = ? AND version = ? AND owner_activation = ? AND generation = ?`,
+        )
+        .run(
+          input.at,
+          child.task.task_id,
+          child.task.version,
+          child.task.owner_activation,
+          child.task.generation,
+        )
+      if (paused.changes !== 1) {
+        throw new LedgerRecoveryFailure("stale_version", `the child task ${child.task.task_id} changed during the cascade`)
+      }
     }
     childAudits.push({
       taskID: child.task.task_id,
@@ -1197,13 +1216,25 @@ export function confirmParentCascade(
       oldGeneration: child.task.generation,
       newGeneration: child.task.generation,
       oldVersion: child.task.version,
-      newVersion: child.task.version + 1,
+      newVersion: terminal ? child.task.version : child.task.version + 1,
       sourceGrantID: child.link.grant_id,
       sourceGrantVersion: child.link.grant_version,
       derivedGrantID: child.derived?.grant_id ?? null,
       derivedGrantVersion: child.derived?.version ?? null,
+      taskStateBefore: child.task.task_state,
       stopClosedAt: child.stop.closed_at!,
     })
+  }
+  const oldParentGrant = correctionGrantRow(host.db, validation.parent.task_id)
+  if (oldParentGrant !== null && oldParentGrant.state === "granted") {
+    const revoked = host.db
+      .query(
+        "UPDATE watch_correction_grants SET state = 'revoked', version = version + 1, revoked_at = ? WHERE task_id = ? AND state = 'granted'",
+      )
+      .run(input.at, validation.parent.task_id)
+    if (revoked.changes !== 1) {
+      throw new LedgerRecoveryFailure("stale_version", "the parent correction grant changed during the cascade")
+    }
   }
   const newParentGeneration = validation.parent.generation + 1
   const newParentVersion = validation.parent.version + 1
@@ -1226,16 +1257,18 @@ export function confirmParentCascade(
   if (parentUpdate.changes !== 1) {
     throw new LedgerRecoveryFailure("stale_version", "the parent task changed during the cascade")
   }
-  if (mode === "limited-correction") {
-    replaceParentCorrectionGrant(
-      host,
-      validation.parent,
-      newParentGeneration,
-      input.deployment!,
-      challengeRef(challengeID),
-      input.at,
-    )
-  }
+  const newParentGrant =
+    mode === "limited-correction"
+      ? replaceParentCorrectionGrant(
+          host,
+          validation.parent,
+          oldParentGrant,
+          newParentGeneration,
+          input.deployment!,
+          challengeRef(challengeID),
+          input.at,
+        )
+      : null
   const consumed = host.db
     .query("UPDATE watch_parent_cascade_challenges SET consumed_at = ? WHERE challenge = ? AND consumed_at IS NULL")
     .run(input.at, challengeID)
@@ -1249,8 +1282,10 @@ export function confirmParentCascade(
         cascade_id, parent_task_id, caller_session_id, old_owner_activation, old_generation,
         new_owner_activation, new_generation, old_parent_version, new_parent_version,
         target_session_id, scope_directory, scope_peer_scope, mode, intent, deployment_statement,
-        terms_digest, old_stop_closed_at, challenge_ref, confirmed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?)`,
+        terms_digest, old_stop_closed_at,
+        old_parent_grant_id, old_parent_grant_version, new_parent_grant_id, new_parent_grant_version,
+        challenge_ref, confirmed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       cascadeID,
@@ -1269,6 +1304,10 @@ export function confirmParentCascade(
       input.deployment ?? null,
       currentTerms,
       validation.stop.closed_at,
+      oldParentGrant?.grant_id ?? null,
+      oldParentGrant?.version ?? null,
+      newParentGrant?.grantID ?? null,
+      newParentGrant?.version ?? null,
       challengeRef(challengeID),
       input.at,
     )
@@ -1278,8 +1317,8 @@ export function confirmParentCascade(
         `INSERT INTO watch_parent_cascade_audit_children (
           cascade_id, task_id, old_owner_activation, old_generation, new_generation,
           old_version, new_version, source_grant_id, source_grant_version,
-          derived_grant_id, derived_grant_version, stop_closed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          derived_grant_id, derived_grant_version, task_state_before, stop_closed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         cascadeID,
@@ -1293,6 +1332,7 @@ export function confirmParentCascade(
         child.sourceGrantVersion,
         child.derivedGrantID,
         child.derivedGrantVersion,
+        child.taskStateBefore,
         child.stopClosedAt,
       )
   }
@@ -1543,8 +1583,14 @@ function readCascadePrepare(
   const links = host.db
     .query("SELECT * FROM watch_delegated_tasks WHERE parent_task_id = ? ORDER BY task_id")
     .all(parent.task_id) as DelegatedLinkRow[]
-  if (links.length === 0) {
-    throw new LedgerRecoveryFailure("invalid_transition", "the parent has no delegated children; use ordinary recovery")
+  const grantRows = host.db
+    .query("SELECT * FROM watch_delegation_grants WHERE parent_task_id = ? AND state = 'granted' ORDER BY grant_id")
+    .all(parent.task_id) as DelegationGrantRow[]
+  if (links.length === 0 && grantRows.length === 0) {
+    throw new LedgerRecoveryFailure(
+      "invalid_transition",
+      "the parent has no delegated children or active source grants; use ordinary recovery",
+    )
   }
   const children: CascadeChildValidation[] = []
   for (const link of links) {
@@ -1558,11 +1604,21 @@ function readCascadePrepare(
     ) {
       throw new LedgerRecoveryFailure("corrupt", "a delegated child link contradicts its tasks")
     }
-    if (child.watch_state === "ended" || child.task_state === "completed") {
-      throw new LedgerRecoveryFailure("invalid_transition", `the child ${child.task_id} is ended or completed`)
+    if (
+      child.watch_state !== "active" &&
+      child.watch_state !== "paused" &&
+      child.watch_state !== "ended"
+    ) {
+      throw new LedgerRecoveryFailure("invalid_transition", `the child ${child.task_id} has an unknown watch state`)
     }
-    if (child.watch_state !== "active" && child.watch_state !== "paused") {
-      throw new LedgerRecoveryFailure("invalid_transition", `the child ${child.task_id} is not active or paused`)
+    if (
+      child.task_state !== "not-started" &&
+      child.task_state !== "in-progress" &&
+      child.task_state !== "waiting" &&
+      child.task_state !== "blocked" &&
+      child.task_state !== "completed"
+    ) {
+      throw new LedgerRecoveryFailure("invalid_transition", `the child ${child.task_id} has an unknown task state`)
     }
     if (link.verified_directory !== directory || link.verified_scope !== peerScope) {
       throw new LedgerRecoveryFailure("not_granted", `the child ${child.task_id} is at another location or scope`)
@@ -1588,9 +1644,6 @@ function readCascadePrepare(
       sourceGrantState: parseGrantState(linkGrant.state),
     })
   }
-  const grantRows = host.db
-    .query("SELECT * FROM watch_delegation_grants WHERE parent_task_id = ? AND state = 'granted' ORDER BY grant_id")
-    .all(parent.task_id) as DelegationGrantRow[]
   const grants = grantRows.map((row) => ({
     grantID: row.grant_id,
     version: row.version,
@@ -1691,7 +1744,13 @@ function childSnapshot(child: CascadeChildValidation): DelegatedRecoveryChildSna
     ownerActivation: child.task.owner_activation,
     generation: child.task.generation,
     version: child.task.version,
-    watchState: child.task.watch_state as "active" | "paused",
+    watchState: child.task.watch_state as "active" | "paused" | "ended",
+    taskState: child.task.task_state as
+      | "not-started"
+      | "in-progress"
+      | "waiting"
+      | "blocked"
+      | "completed",
     stopClosedAt: child.stop.closed_at!,
     sourceGrantID: child.link.grant_id,
     sourceGrantVersion: child.link.grant_version,
@@ -1729,6 +1788,7 @@ function sameChildSet(
       row.generation === child.task.generation &&
       row.task_version === child.task.version &&
       row.watch_state === child.task.watch_state &&
+      row.task_state === child.task.task_state &&
       row.stop_closed_at === child.stop.closed_at &&
       row.source_grant_id === child.link.grant_id &&
       row.source_grant_version === child.link.grant_version &&
@@ -1760,12 +1820,12 @@ function sameGrantSet(
 function replaceParentCorrectionGrant(
   host: RecoveryLedgerHost,
   parent: RecoveryTaskRow,
+  old: CorrectionGrantRow | null,
   generation: number,
   deployment: "single-host-same-location",
   confirmationID: string,
   at: number,
-): void {
-  const old = correctionGrantRow(host.db, parent.task_id)
+): { readonly grantID: string; readonly version: number } {
   const grantID = randomUUID()
   const version = (old?.version ?? 0) + 1
   const digest = correctionTermsDigestFor({
@@ -1790,7 +1850,7 @@ function replaceParentCorrectionGrant(
         version,
         generation,
         parent.target_session_id,
-        WATCH_DELEGATED_RECOVERY_TERMS,
+        WATCH_CORRECTION_TERMS,
         deployment,
         digest,
         confirmationID,
@@ -1811,7 +1871,7 @@ function replaceParentCorrectionGrant(
         version,
         generation,
         parent.target_session_id,
-        WATCH_DELEGATED_RECOVERY_TERMS,
+        WATCH_CORRECTION_TERMS,
         deployment,
         digest,
         confirmationID,
@@ -1819,11 +1879,10 @@ function replaceParentCorrectionGrant(
         parent.task_id,
       )
   }
+  return { grantID, version }
 }
 
-function correctionReviewFor(_mode: WatchMode): string {
-  return WATCH_DELEGATED_RECOVERY_TERMS
-}
+
 
 function delegatedAuditRow(host: RecoveryLedgerHost, recoveryID: string): DelegatedRecoveryAuditRecord {
   const row = host.db
@@ -1888,6 +1947,10 @@ function cascadeAuditRow(host: RecoveryLedgerHost, cascadeID: string): ParentCas
     deployment: (row["deployment_statement"] as "single-host-same-location" | null) ?? null,
     termsDigest: String(row["terms_digest"]),
     oldStopClosedAt: Number(row["old_stop_closed_at"]),
+    oldParentGrantID: row["old_parent_grant_id"] as string | null,
+    oldParentGrantVersion: row["old_parent_grant_version"] as number | null,
+    newParentGrantID: row["new_parent_grant_id"] as string | null,
+    newParentGrantVersion: row["new_parent_grant_version"] as number | null,
     challengeRef: String(row["challenge_ref"]),
     confirmedAt: Number(row["confirmed_at"]),
     children: childRows.map((child) => ({
@@ -1901,6 +1964,7 @@ function cascadeAuditRow(host: RecoveryLedgerHost, cascadeID: string): ParentCas
       sourceGrantVersion: child["source_grant_version"] as number | null,
       derivedGrantID: child["derived_grant_id"] as string | null,
       derivedGrantVersion: child["derived_grant_version"] as number | null,
+      taskStateBefore: String(child["task_state_before"]),
       stopClosedAt: Number(child["stop_closed_at"]),
     })),
   }
