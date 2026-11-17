@@ -168,10 +168,13 @@ It adds additive tables inside unreleased schema 12:
 - `watch_parent_cascade_challenges`, `watch_parent_cascade_children`,
   `watch_parent_cascade_grants`, `watch_parent_cascade_audit` and
   `watch_parent_cascade_audit_children`: parent cascade. The challenge snapshots
-  the complete affected child set (task/owner/generation/version/watch state,
-  stop closure, source grant id/version/state, derived grant id/version/state)
-  and the complete active source-grant set. Confirmation recomputes both sets
-  and refuses any addition/removal/version change as stale.
+  the complete affected child set (task/owner/generation/version/watch+task
+  state, stop closure, source grant id/version/state, derived grant
+  id/version/state) and the complete active source-grant set. Confirmation
+  recomputes both sets and refuses any addition/removal/version change as
+  stale. A source-only parent (active grants, no enrolled child) is a valid
+  cascade set; only a parent with neither children nor active sources uses
+  ordinary recovery.
 
 Child rebind keeps the original child taskID/goal/target/session, attempt
 budget and episode window. Its new owner must be the current parent owner; the
@@ -184,14 +187,18 @@ grant. The original enrollment request/fingerprint and attempts are not
 rewritten.
 
 Parent cascade requires the parent and every affected child to be really
-quiesced; a missing/stopping proof, pending attempt, or end/completed task
-refuses the whole review. On confirm it revokes the reviewed source and derived
-grants, pauses each unchanged child with a version bump (budget/window kept),
-and gives the parent one explicit new owner plus its own limited correction
-grant when reviewed as limited. It never creates a delegation source for the
-new parent; that still requires a separate controlled delegation grant, after
-which the child same-task rebind can run. An old stop row binds only the old
-owner/generation and cannot be reused for the new generation.
+quiesced; a missing/stopping proof or pending attempt refuses the whole review.
+Terminal (completed/ended) children are allowed when their proof and no-pending
+gate pass: their state, task state, version, goal and attempts are preserved,
+never resumed, paused or recreated. On confirm it revokes the reviewed source
+and derived grants, pauses each non-terminal unchanged child with a version
+bump (budget/window kept), and gives the parent one explicit new owner. Any
+old parent correction grant is revoked in every mode; a limited review signs a
+new parent grant only from the canonical `WATCH_CORRECTION_TERMS` review (the
+recovery terms stay on the challenge/audit). It never creates a delegation
+source for the new parent; that still requires a separate controlled delegation
+grant, after which the child same-task rebind can run. An old stop row binds
+only the old owner/generation and cannot be reused for the new generation.
 
 Ordinary recovery still refuses delegated children and parents with live
 delegation links; it never guesses child fields or cascades automatically.
@@ -261,14 +268,18 @@ Bun 1.4.4, real SQLite:
   old idle facts before transfer; after transfer they are gone, the late old
   sample cannot seed the new owner, and the new binding starts unknown; a
   paused transfer is not sampled and has no ready observation.
-- `test/watch-delegated-recovery-ledger.test.ts`: 11 pass — fully quiesced
-  parent cascade revokes source/derived grants, pauses unchanged children and
-  keeps budget/window; pending/missing proof refuses; late child/source/parent
-  changes are stale with no mutation; ordinary recovery refuses delegated tasks;
-  new parent source then original-child rebind keeps budget; limited child
-  rebind signs a source-bound derived grant; wrong parent/target/scope/mode/
-  resume, source version change and concurrent second confirmation refuse;
-  schema 11→12 creates the delegated tables additively.
+- `test/watch-delegated-recovery-ledger.test.ts`: 17 pass — fully quiesced
+  parent cascade revokes source/derived grants, pauses non-terminal unchanged
+  children and keeps budget/window; alert cascade also revokes an old parent
+  correction grant while limited signs a canonical new one; source-only parent
+  cascade revokes the source; terminal completed/ended children pass with their
+  state/version/goal preserved; pending/missing proof and a terminal child with
+  a pending attempt refuse; late child/source/parent/terminal changes are stale
+  with no mutation; ordinary recovery refuses delegated tasks; new parent
+  source then original-child rebind keeps budget; limited child rebind signs a
+  source-bound derived grant with the canonical review; wrong parent/target/
+  scope/mode/resume, source version change and concurrent second confirmation
+  refuse; schema 11→12 creates the delegated tables additively.
 - `test/watch-lifecycle.test.ts` includes the `10→11` migration accepting
   another opener already at 12 without downgrading metadata.
 - Targeted (recovery, RPC, lifecycle/shutdown/delegation entry/ledger/executor/
