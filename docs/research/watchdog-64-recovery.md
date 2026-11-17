@@ -154,6 +154,43 @@ from the old binding, a late old sample cannot store over the new binding, and
 a paused task is not sampled. Alert transfer remains alert-only; it does not
 claim automatic correction readiness.
 
+## Controlled recovery contract shape (UI checkpoint)
+
+`watchRecovery` remains one sibling surface with a `branch` discriminator;
+there is no second model entry point.
+
+- Input: `operation` (`view|prepare|confirm`), `sessionID`, `mode`, `intent`
+  are always required. `branch` is optional and defaults to `ordinary`.
+- `ordinary`: `taskID` required and is the watched task; `parentTaskID`/
+  `childTaskID` are forbidden. `expectedVersion` is required for
+  prepare/confirm and means that task's version.
+- `child-rebind`: `parentTaskID` and `childTaskID` are both required; `taskID`
+  is forbidden. `expectedVersion` means the child version and
+  `expectedParentVersion` is required for prepare/confirm.
+- `parent-cascade`: only `parentTaskID` is required; `taskID` and
+  `childTaskID` are forbidden. `expectedVersion` means the parent version;
+  `expectedParentVersion` is forbidden.
+- Any other task-id combination is ambiguous and rejected before a ledger
+  write. The external body carries only user choices; new owner, generation,
+  location/scope, host fence, trust flags, child/source lists, consent and
+  force fields are never external inputs.
+- `view` is read-only, has no challenge/nonce and no notification; it may be
+  `ok: true` with `missingEvidence` when recovery is not ready. `prepare` is the
+  only response carrying the raw private challenge. `confirm` accepts no child
+  or source list; the service/ledger recompute the complete reviewed set.
+- The payload's `task` is the primary task view: ordinary task, rebinding child,
+  or cascading parent. Cascade child rows are metadata only and carry `goal:
+  null` unless this caller is authorized; the child set and source grants are
+  bounded (`64` each) and an oversized set is refused, never silently
+  truncated. The review and challenge expose `children` and `sourceGrants` for
+  a paged UI, but the ledger still verifies the full set.
+- Ordinary legacy calls without `branch` keep the existing behavior and reader
+  defaults (`branch: "ordinary"`, null parent/child, empty sets).
+- Challenge/document terms remain the recovery/delegated terms; a new
+  correction grant's `review_summary` is the canonical
+  `WATCH_CORRECTION_TERMS`, with its digest matching that review. A callback
+  port's fresh fence is metadata, not human consent.
+
 ## Delegated recovery ledger (first checkpoint)
 
 The delegated ledger branch is implemented; its service/RPC wire is not yet.

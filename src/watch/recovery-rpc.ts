@@ -268,8 +268,10 @@ function challengeView(record: {
 }): RecoveryChallengeView {
   return {
     challenge: record.challenge,
+    branch: "ordinary",
     taskID: record.taskID,
     expectedTaskVersion: record.expectedTaskVersion,
+    expectedParentVersion: null,
     oldOwnerActivation: record.oldOwnerActivation,
     oldGeneration: record.oldGeneration,
     newOwnerActivation: record.newOwnerActivation,
@@ -279,6 +281,12 @@ function challengeView(record: {
     mode: record.mode,
     intent: record.intent,
     deployment: record.deployment ?? null,
+    parentTaskID: null,
+    childTaskID: null,
+    sourceGrantID: null,
+    sourceGrantVersion: null,
+    children: [],
+    sourceGrants: [],
     termsDigest: record.termsDigest,
     reviewSummary: record.reviewSummary,
     expiresAt: record.expiresAt,

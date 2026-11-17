@@ -1,11 +1,11 @@
 /**
  * The controlled responsibility-recovery RPC contract.
  *
- * This is a sibling of `watchGrant`/`watchDelegation`, not a widening of the
- * model tool. The external request carries only the user's choices; the new
- * owner, fresh location/scope and host fence are injected by this plugin
- * instance. The raw challenge appears only in the prepare response and the
- * private closure; view and normal watch surfaces never carry it.
+ * One sibling surface carries three explicitly named branches:
+ * ordinary transfer, delegated child same-task rebind, and parent cascade.
+ * The external request carries only the user's choices and branch identity;
+ * the new owner, fresh one-hop facts, source set and host fence are injected
+ * by this plugin instance. A raw challenge appears only in prepare.
  */
 
 import type {
@@ -13,6 +13,8 @@ import type {
   WatchControls,
   WatchMode,
   WatchTaskView,
+  WatchedTaskState,
+  WatchState,
 } from "../domain/watch.ts"
 import type { WatchFailureView } from "./contract.ts"
 import type { RecoveryIntent } from "./recovery.ts"
@@ -30,8 +32,40 @@ import {
 export const WATCH_RECOVERY_UNAVAILABLE_REASON =
   "Responsibility recovery is a controlled transfer of the same task, not a resume and not a force takeover. It requires a persisted quiescence proof from the old executor, no unresolved attempt, the exact current task binding and an explicitly named new owner. Resume-monitoring needs a verified new observation baseline that this build does not have; limited correction needs a verified host observation runtime. The model-facing resume/transfer operations remain unavailable."
 
+export type RecoveryBranch = "ordinary" | "child-rebind" | "parent-cascade"
+
+export const RECOVERY_CHILD_LIMIT = 64
+export const RECOVERY_SOURCE_GRANT_LIMIT = 64
+
+export interface RecoveryCascadeChildView {
+  readonly taskID: string
+  readonly targetSessionID: string
+  readonly ownerActivation: string
+  readonly generation: number
+  readonly version: number
+  readonly watchState: WatchState
+  readonly taskState: WatchedTaskState
+  readonly stopClosedAt: number
+  readonly sourceGrantID: string
+  readonly sourceGrantVersion: number
+  readonly sourceGrantState: "granted" | "revoked"
+  readonly derivedGrantID: string | null
+  readonly derivedGrantVersion: number | null
+  readonly derivedGrantState: "granted" | "revoked" | null
+  /** Only present when this caller is authorized to see the child's content. */
+  readonly goal: string | null
+}
+
+export interface RecoverySourceGrantView {
+  readonly grantID: string
+  readonly version: number
+  readonly targetSessionID: string
+  readonly mode: WatchMode
+}
+
 export interface RecoveryReviewView {
   readonly terms: string
+  readonly branch: RecoveryBranch
   readonly newOwnerActivation: string
   readonly newOwnerDescription: string
   readonly intent: RecoveryIntent
@@ -41,14 +75,22 @@ export interface RecoveryReviewView {
   readonly mode: WatchMode
   readonly deployment: "single-host-same-location" | null
   readonly expectedTaskVersion: number
+  readonly expectedParentVersion: number | null
   readonly oldOwnerActivation: string
   readonly oldGeneration: number
+  readonly parentTaskID: string | null
+  readonly childTaskID: string | null
+  readonly children: readonly RecoveryCascadeChildView[]
+  readonly sourceGrants: readonly RecoverySourceGrantView[]
 }
 
 export interface RecoveryChallengeView {
   readonly challenge: string
+  readonly branch: RecoveryBranch
+  /** Primary task: ordinary task, rebinding child, or cascading parent. */
   readonly taskID: string
   readonly expectedTaskVersion: number
+  readonly expectedParentVersion: number | null
   readonly oldOwnerActivation: string
   readonly oldGeneration: number
   readonly newOwnerActivation: string
@@ -58,6 +100,12 @@ export interface RecoveryChallengeView {
   readonly mode: WatchMode
   readonly intent: RecoveryIntent
   readonly deployment: "single-host-same-location" | null
+  readonly parentTaskID: string | null
+  readonly childTaskID: string | null
+  readonly sourceGrantID: string | null
+  readonly sourceGrantVersion: number | null
+  readonly children: readonly RecoveryCascadeChildView[]
+  readonly sourceGrants: readonly RecoverySourceGrantView[]
   readonly termsDigest: string
   readonly reviewSummary: string
   readonly expiresAt: number
@@ -66,6 +114,7 @@ export interface RecoveryChallengeView {
 export interface WatchRecoveryPayload {
   readonly ok: boolean
   readonly challenge: RecoveryChallengeView | null
+  /** Primary task view: ordinary task, rebinding child, or cascading parent. */
   readonly task: WatchTaskView | null
   readonly capability: WatchCapability
   readonly controls: WatchControls
@@ -74,11 +123,66 @@ export interface WatchRecoveryPayload {
   readonly failure: WatchFailureView | null
 }
 
+const sourceGrantSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    grantID: { type: "string", minLength: 1 },
+    version: { type: "integer", minimum: 1 },
+    targetSessionID: { type: "string", minLength: 1 },
+    mode: { type: "string", enum: ["alert", "limited-correction"] },
+  },
+  required: ["grantID", "version", "targetSessionID", "mode"],
+} as const
+
+const cascadeChildSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    taskID: { type: "string", minLength: 1 },
+    targetSessionID: { type: "string", minLength: 1 },
+    ownerActivation: { type: "string", minLength: 1 },
+    generation: { type: "integer", minimum: 1 },
+    version: { type: "integer", minimum: 1 },
+    watchState: { type: "string", enum: ["active", "paused", "ended"] },
+    taskState: {
+      type: "string",
+      enum: ["not-started", "in-progress", "waiting", "blocked", "completed"],
+    },
+    stopClosedAt: { type: "integer", minimum: 0 },
+    sourceGrantID: { type: "string", minLength: 1 },
+    sourceGrantVersion: { type: "integer", minimum: 1 },
+    sourceGrantState: { type: "string", enum: ["granted", "revoked"] },
+    derivedGrantID: { type: ["string", "null"] },
+    derivedGrantVersion: { type: ["integer", "null"] },
+    derivedGrantState: { type: ["string", "null"], enum: ["granted", "revoked", null] },
+    goal: { type: ["string", "null"] },
+  },
+  required: [
+    "taskID",
+    "targetSessionID",
+    "ownerActivation",
+    "generation",
+    "version",
+    "watchState",
+    "taskState",
+    "stopClosedAt",
+    "sourceGrantID",
+    "sourceGrantVersion",
+    "sourceGrantState",
+    "derivedGrantID",
+    "derivedGrantVersion",
+    "derivedGrantState",
+    "goal",
+  ],
+} as const
+
 const reviewSchema = {
   type: "object",
   additionalProperties: false,
   properties: {
     terms: { type: "string" },
+    branch: { type: "string", enum: ["ordinary", "child-rebind", "parent-cascade"] },
     newOwnerActivation: { type: "string", minLength: 1 },
     newOwnerDescription: { type: "string", minLength: 1 },
     intent: { type: "string", enum: ["transfer-only", "resume-monitoring"] },
@@ -88,11 +192,17 @@ const reviewSchema = {
     mode: { type: "string", enum: ["alert", "limited-correction"] },
     deployment: { type: ["string", "null"], enum: ["single-host-same-location", null] },
     expectedTaskVersion: { type: "integer", minimum: 1 },
+    expectedParentVersion: { type: ["integer", "null"], minimum: 1 },
     oldOwnerActivation: { type: "string", minLength: 1 },
     oldGeneration: { type: "integer", minimum: 1 },
+    parentTaskID: { type: ["string", "null"] },
+    childTaskID: { type: ["string", "null"] },
+    children: { type: "array", items: cascadeChildSchema, maxItems: RECOVERY_CHILD_LIMIT },
+    sourceGrants: { type: "array", items: sourceGrantSchema, maxItems: RECOVERY_SOURCE_GRANT_LIMIT },
   },
   required: [
     "terms",
+    "branch",
     "newOwnerActivation",
     "newOwnerDescription",
     "intent",
@@ -102,8 +212,13 @@ const reviewSchema = {
     "mode",
     "deployment",
     "expectedTaskVersion",
+    "expectedParentVersion",
     "oldOwnerActivation",
     "oldGeneration",
+    "parentTaskID",
+    "childTaskID",
+    "children",
+    "sourceGrants",
   ],
 } as const
 
@@ -112,8 +227,10 @@ const challengeSchema = {
   additionalProperties: false,
   properties: {
     challenge: { type: "string", minLength: 1 },
+    branch: { type: "string", enum: ["ordinary", "child-rebind", "parent-cascade"] },
     taskID: { type: "string", minLength: 1 },
     expectedTaskVersion: { type: "integer", minimum: 1 },
+    expectedParentVersion: { type: ["integer", "null"], minimum: 1 },
     oldOwnerActivation: { type: "string", minLength: 1 },
     oldGeneration: { type: "integer", minimum: 1 },
     newOwnerActivation: { type: "string", minLength: 1 },
@@ -123,14 +240,22 @@ const challengeSchema = {
     mode: { type: "string", enum: ["alert", "limited-correction"] },
     intent: { type: "string", enum: ["transfer-only", "resume-monitoring"] },
     deployment: { type: ["string", "null"], enum: ["single-host-same-location", null] },
+    parentTaskID: { type: ["string", "null"] },
+    childTaskID: { type: ["string", "null"] },
+    sourceGrantID: { type: ["string", "null"] },
+    sourceGrantVersion: { type: ["integer", "null"] },
+    children: { type: "array", items: cascadeChildSchema, maxItems: RECOVERY_CHILD_LIMIT },
+    sourceGrants: { type: "array", items: sourceGrantSchema, maxItems: RECOVERY_SOURCE_GRANT_LIMIT },
     termsDigest: { type: "string", minLength: 1 },
     reviewSummary: { type: "string" },
     expiresAt: { type: "integer", minimum: 0 },
   },
   required: [
     "challenge",
+    "branch",
     "taskID",
     "expectedTaskVersion",
+    "expectedParentVersion",
     "oldOwnerActivation",
     "oldGeneration",
     "newOwnerActivation",
@@ -140,6 +265,12 @@ const challengeSchema = {
     "mode",
     "intent",
     "deployment",
+    "parentTaskID",
+    "childTaskID",
+    "sourceGrantID",
+    "sourceGrantVersion",
+    "children",
+    "sourceGrants",
     "termsDigest",
     "reviewSummary",
     "expiresAt",
@@ -152,16 +283,20 @@ export const watchRecoveryRpcMethod = {
     additionalProperties: false,
     properties: {
       operation: { type: "string", enum: ["view", "prepare", "confirm"] },
+      branch: { type: "string", enum: ["ordinary", "child-rebind", "parent-cascade"] },
       sessionID: { type: "string", minLength: 1 },
       taskID: { type: "string", minLength: 1 },
+      parentTaskID: { type: "string", minLength: 1 },
+      childTaskID: { type: "string", minLength: 1 },
       expectedVersion: { type: "integer", minimum: 1 },
+      expectedParentVersion: { type: "integer", minimum: 1 },
       mode: { type: "string", enum: ["alert", "limited-correction"] },
       intent: { type: "string", enum: ["transfer-only", "resume-monitoring"] },
       deployment: { type: "string", enum: ["single-host-same-location"] },
       challenge: { type: "string", minLength: 1 },
       termsDigest: { type: "string", minLength: 1 },
     },
-    required: ["operation", "sessionID", "taskID", "mode", "intent"],
+    required: ["operation", "sessionID", "mode", "intent"],
   },
   output: {
     type: "object",
@@ -176,16 +311,7 @@ export const watchRecoveryRpcMethod = {
       missingEvidence: { type: ["string", "null"] },
       failure: { ...failureSchema, type: ["object", "null"] },
     },
-    required: [
-      "ok",
-      "challenge",
-      "task",
-      "capability",
-      "controls",
-      "review",
-      "missingEvidence",
-      "failure",
-    ],
+    required: ["ok", "challenge", "task", "capability", "controls", "review", "missingEvidence", "failure"],
   },
 } as const
 
@@ -207,9 +333,14 @@ export function readWatchRecoveryPayload(value: unknown): WatchRecoveryPayload |
   return { ok, challenge, task, capability, controls, review, missingEvidence, failure }
 }
 
+function readBranch(value: unknown): RecoveryBranch {
+  return value === "child-rebind" || value === "parent-cascade" ? value : "ordinary"
+}
+
 function readReview(value: unknown): RecoveryReviewView | undefined {
   const record = asRecord(value)
   if (record === undefined) return undefined
+  const branch = readBranch(record["branch"])
   const terms = record["terms"]
   const newOwnerActivation = record["newOwnerActivation"]
   const newOwnerDescription = record["newOwnerDescription"]
@@ -220,8 +351,13 @@ function readReview(value: unknown): RecoveryReviewView | undefined {
   const mode = record["mode"]
   const deployment = record["deployment"]
   const expectedTaskVersion = record["expectedTaskVersion"]
+  const expectedParentVersion = record["expectedParentVersion"] ?? null
   const oldOwnerActivation = record["oldOwnerActivation"]
   const oldGeneration = record["oldGeneration"]
+  const parentTaskID = record["parentTaskID"] ?? null
+  const childTaskID = record["childTaskID"] ?? null
+  const children = readCascadeChildren(record["children"] ?? [])
+  const sourceGrants = readSourceGrants(record["sourceGrants"] ?? [])
   if (typeof terms !== "string" || typeof newOwnerActivation !== "string") return undefined
   if (typeof newOwnerDescription !== "string" || typeof targetSessionID !== "string") return undefined
   if (intent !== "transfer-only" && intent !== "resume-monitoring") return undefined
@@ -232,8 +368,13 @@ function readReview(value: unknown): RecoveryReviewView | undefined {
   if (deployment !== "single-host-same-location" && deployment !== null) return undefined
   if (!isPositiveInteger(expectedTaskVersion) || typeof oldOwnerActivation !== "string") return undefined
   if (!isPositiveInteger(oldGeneration)) return undefined
+  if (expectedParentVersion !== null && !isPositiveInteger(expectedParentVersion)) return undefined
+  if (parentTaskID !== null && typeof parentTaskID !== "string") return undefined
+  if (childTaskID !== null && typeof childTaskID !== "string") return undefined
+  if (children === undefined || sourceGrants === undefined) return undefined
   return {
     terms,
+    branch,
     newOwnerActivation,
     newOwnerDescription,
     intent,
@@ -243,17 +384,24 @@ function readReview(value: unknown): RecoveryReviewView | undefined {
     mode,
     deployment,
     expectedTaskVersion,
+    expectedParentVersion,
     oldOwnerActivation,
     oldGeneration,
+    parentTaskID,
+    childTaskID,
+    children,
+    sourceGrants,
   }
 }
 
 function readChallenge(value: unknown): RecoveryChallengeView | undefined {
   const record = asRecord(value)
   if (record === undefined) return undefined
+  const branch = readBranch(record["branch"])
   const challenge = record["challenge"]
   const taskID = record["taskID"]
   const expectedTaskVersion = record["expectedTaskVersion"]
+  const expectedParentVersion = record["expectedParentVersion"] ?? null
   const oldOwnerActivation = record["oldOwnerActivation"]
   const oldGeneration = record["oldGeneration"]
   const newOwnerActivation = record["newOwnerActivation"]
@@ -263,6 +411,12 @@ function readChallenge(value: unknown): RecoveryChallengeView | undefined {
   const mode = record["mode"]
   const intent = record["intent"]
   const deployment = record["deployment"]
+  const parentTaskID = record["parentTaskID"] ?? null
+  const childTaskID = record["childTaskID"] ?? null
+  const sourceGrantID = record["sourceGrantID"] ?? null
+  const sourceGrantVersion = record["sourceGrantVersion"] ?? null
+  const children = readCascadeChildren(record["children"] ?? [])
+  const sourceGrants = readSourceGrants(record["sourceGrants"] ?? [])
   const termsDigest = record["termsDigest"]
   const reviewSummary = record["reviewSummary"]
   const expiresAt = record["expiresAt"]
@@ -273,12 +427,20 @@ function readChallenge(value: unknown): RecoveryChallengeView | undefined {
   if (typeof peerScope !== "string" || (mode !== "alert" && mode !== "limited-correction")) return undefined
   if (intent !== "transfer-only" && intent !== "resume-monitoring") return undefined
   if (deployment !== "single-host-same-location" && deployment !== null) return undefined
+  if (expectedParentVersion !== null && !isPositiveInteger(expectedParentVersion)) return undefined
+  if (parentTaskID !== null && typeof parentTaskID !== "string") return undefined
+  if (childTaskID !== null && typeof childTaskID !== "string") return undefined
+  if (sourceGrantID !== null && typeof sourceGrantID !== "string") return undefined
+  if (sourceGrantVersion !== null && !isPositiveInteger(sourceGrantVersion)) return undefined
+  if (children === undefined || sourceGrants === undefined) return undefined
   if (typeof termsDigest !== "string" || typeof reviewSummary !== "string") return undefined
   if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt < 0) return undefined
   return {
     challenge,
+    branch,
     taskID,
     expectedTaskVersion,
+    expectedParentVersion,
     oldOwnerActivation,
     oldGeneration,
     newOwnerActivation,
@@ -288,10 +450,104 @@ function readChallenge(value: unknown): RecoveryChallengeView | undefined {
     mode,
     intent,
     deployment,
+    parentTaskID,
+    childTaskID,
+    sourceGrantID,
+    sourceGrantVersion,
+    children,
+    sourceGrants,
     termsDigest,
     reviewSummary,
     expiresAt,
   }
+}
+
+function readCascadeChildren(value: unknown): readonly RecoveryCascadeChildView[] | undefined {
+  if (!Array.isArray(value) || value.length > RECOVERY_CHILD_LIMIT) return undefined
+  const children: RecoveryCascadeChildView[] = []
+  for (const candidate of value) {
+    const record = asRecord(candidate)
+    if (record === undefined) return undefined
+    const taskID = record["taskID"]
+    const targetSessionID = record["targetSessionID"]
+    const ownerActivation = record["ownerActivation"]
+    const generation = record["generation"]
+    const version = record["version"]
+    const watchState = record["watchState"]
+    const taskState = record["taskState"]
+    const stopClosedAt = record["stopClosedAt"]
+    const sourceGrantID = record["sourceGrantID"]
+    const sourceGrantVersion = record["sourceGrantVersion"]
+    const sourceGrantState = record["sourceGrantState"]
+    const derivedGrantID = record["derivedGrantID"]
+    const derivedGrantVersion = record["derivedGrantVersion"]
+    const derivedGrantState = record["derivedGrantState"]
+    const goal = record["goal"]
+    if (typeof taskID !== "string" || typeof targetSessionID !== "string") return undefined
+    if (typeof ownerActivation !== "string" || !isPositiveInteger(generation)) return undefined
+    if (!isPositiveInteger(version)) return undefined
+    if (watchState !== "active" && watchState !== "paused" && watchState !== "ended") return undefined
+    if (
+      taskState !== "not-started" &&
+      taskState !== "in-progress" &&
+      taskState !== "waiting" &&
+      taskState !== "blocked" &&
+      taskState !== "completed"
+    ) {
+      return undefined
+    }
+    if (typeof stopClosedAt !== "number" || !Number.isSafeInteger(stopClosedAt) || stopClosedAt < 0) {
+      return undefined
+    }
+    if (typeof sourceGrantID !== "string" || !isPositiveInteger(sourceGrantVersion)) return undefined
+    if (sourceGrantState !== "granted" && sourceGrantState !== "revoked") return undefined
+    if (derivedGrantID !== null && typeof derivedGrantID !== "string") return undefined
+    if (derivedGrantVersion !== null && !isPositiveInteger(derivedGrantVersion)) return undefined
+    if (
+      derivedGrantState !== null &&
+      derivedGrantState !== "granted" &&
+      derivedGrantState !== "revoked"
+    ) {
+      return undefined
+    }
+    if (goal !== null && typeof goal !== "string") return undefined
+    children.push({
+      taskID,
+      targetSessionID,
+      ownerActivation,
+      generation,
+      version,
+      watchState,
+      taskState,
+      stopClosedAt,
+      sourceGrantID,
+      sourceGrantVersion,
+      sourceGrantState,
+      derivedGrantID,
+      derivedGrantVersion,
+      derivedGrantState,
+      goal,
+    })
+  }
+  return children
+}
+
+function readSourceGrants(value: unknown): readonly RecoverySourceGrantView[] | undefined {
+  if (!Array.isArray(value) || value.length > RECOVERY_SOURCE_GRANT_LIMIT) return undefined
+  const grants: RecoverySourceGrantView[] = []
+  for (const candidate of value) {
+    const record = asRecord(candidate)
+    if (record === undefined) return undefined
+    const grantID = record["grantID"]
+    const version = record["version"]
+    const targetSessionID = record["targetSessionID"]
+    const mode = record["mode"]
+    if (typeof grantID !== "string" || !isPositiveInteger(version)) return undefined
+    if (typeof targetSessionID !== "string") return undefined
+    if (mode !== "alert" && mode !== "limited-correction") return undefined
+    grants.push({ grantID, version, targetSessionID, mode })
+  }
+  return grants
 }
 
 function isPositiveInteger(value: unknown): value is number {

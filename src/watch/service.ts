@@ -585,6 +585,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     resultingWatchState: "active" | "paused" | null,
   ): RecoveryReviewView => ({
     terms: WATCH_RECOVERY_TERMS,
+    branch: "ordinary",
     newOwnerActivation: options.activationID,
     newOwnerDescription: "this plugin instance at this location",
     intent,
@@ -594,8 +595,13 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     mode,
     deployment: deployment ?? null,
     expectedTaskVersion: task.version,
+    expectedParentVersion: null,
     oldOwnerActivation: task.ownerActivation,
     oldGeneration: task.generation,
+    parentTaskID: null,
+    childTaskID: null,
+    children: [],
+    sourceGrants: [],
   })
 
   interface RecoveryRead {
