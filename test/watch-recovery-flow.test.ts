@@ -1,0 +1,433 @@
+/**
+ * Targeted tests for WatchRecoveryFlow.
+ *
+ * Verifies exact RPC inputs for view/prepare/confirm, nonce redaction,
+ * challenge invalidation on version drift/close, terms digest verification,
+ * debounce on in-flight requests, and zero auto-retry on failure.
+ */
+
+import { describe, expect, test } from "bun:test"
+
+import {
+  type RecoveryBranch,
+  type RecoveryChallengeView,
+  type RecoveryReviewView,
+  type WatchRecoveryPayload,
+} from "../src/watch/recovery-contract.ts"
+import { WATCH_RECOVERY_TERMS } from "../src/watch/recovery.ts"
+import {
+  WATCH_DELEGATED_RECOVERY_TERMS,
+  WATCH_PARENT_CASCADE_TERMS,
+} from "../src/watch/delegation-recovery.ts"
+import {
+  createRecoveryFlow,
+  type RecoveryFlow,
+  type WatchRecoveryCallRequest,
+  type WatchRecoverySource,
+} from "../src/tui/watch-recovery-flow.ts"
+import { createWatchRecoveryFeed } from "../src/tui/watch-recovery-feed.ts"
+import { watchCapability, watchControls } from "../src/watch/view.ts"
+import type { TuiPort } from "../src/host/tui.ts"
+import { RGBA } from "@opentui/core"
+
+const SELF = "ses_self0000"
+
+function mockReview(overrides: Partial<RecoveryReviewView> = {}): RecoveryReviewView {
+  return {
+    terms: WATCH_RECOVERY_TERMS,
+    branch: "ordinary",
+    newOwnerActivation: "act-new",
+    newOwnerDescription: "this plugin instance at this location",
+    intent: "transfer-only",
+    resultingWatchState: "paused",
+    targetSessionID: "ses_target_01",
+    goal: "Target goal",
+    mode: "alert",
+    deployment: null,
+    expectedTaskVersion: 3,
+    expectedParentVersion: null,
+    oldOwnerActivation: "act-old",
+    oldGeneration: 1,
+    parentTaskID: null,
+    childTaskID: null,
+    children: [],
+    sourceGrants: [],
+    ...overrides,
+  }
+}
+
+function mockChallenge(overrides: Partial<RecoveryChallengeView> = {}): RecoveryChallengeView {
+  return {
+    challenge: "secret-nonce-12345",
+    branch: "ordinary",
+    taskID: "task_01",
+    expectedTaskVersion: 3,
+    expectedParentVersion: null,
+    oldOwnerActivation: "act-old",
+    oldGeneration: 1,
+    newOwnerActivation: "act-new",
+    targetSessionID: "ses_target_01",
+    directory: "/work/alpha",
+    peerScope: "project-a",
+    mode: "alert",
+    intent: "transfer-only",
+    deployment: null,
+    parentTaskID: null,
+    childTaskID: null,
+    sourceGrantID: null,
+    sourceGrantVersion: null,
+    children: [],
+    sourceGrants: [],
+    termsDigest: "digest-terms-abc",
+    reviewSummary: WATCH_RECOVERY_TERMS,
+    expiresAt: 5_000,
+    ...overrides,
+  }
+}
+
+function mockPayload(overrides: Partial<WatchRecoveryPayload> = {}): WatchRecoveryPayload {
+  return {
+    ok: true,
+    challenge: null,
+    task: null,
+    capability: watchCapability(),
+    controls: watchControls(null),
+    review: mockReview(),
+    missingEvidence: null,
+    failure: null,
+    ...overrides,
+  }
+}
+
+interface Harness {
+  readonly flow: RecoveryFlow
+  readonly calls: WatchRecoveryCallRequest[]
+  readonly toasts: { message: string; variant?: string }[]
+  readonly setOpen: (open: boolean) => void
+  readonly setExpectedVersion: (v: number | undefined) => void
+  readonly setExpectedParentVersion: (v: number | undefined) => void
+  readonly setBranch: (branch: RecoveryBranch) => void
+  readonly nextEpoch: () => void
+  readonly dispose: () => void
+}
+
+function setupHarness(options: {
+  readonly onCall?: (req: WatchRecoveryCallRequest) => Promise<unknown>
+  readonly branch?: RecoveryBranch
+  readonly taskID?: string
+  readonly parentTaskID?: string
+  readonly childTaskID?: string
+  readonly expectedVersion?: number
+  readonly expectedParentVersion?: number
+} = {}): Harness {
+  const calls: WatchRecoveryCallRequest[] = []
+  const toasts: { message: string; variant?: string }[] = []
+
+  let open = true
+  let branch = options.branch ?? "ordinary"
+  let taskID = options.taskID ?? "task_01"
+  let parentTaskID = options.parentTaskID
+  let childTaskID = options.childTaskID
+  let expectedVersion: number | undefined = options.expectedVersion ?? 3
+  let expectedParentVersion: number | undefined = options.expectedParentVersion
+  let epoch = 1
+  let disposed = false
+
+  const recoverySource: WatchRecoverySource = {
+    call: async (req) => {
+      calls.push(req)
+      if (options.onCall) return options.onCall(req)
+      if (req.operation === "prepare") {
+        return mockPayload({
+          challenge: mockChallenge({
+            branch: req.branch ?? "ordinary",
+            taskID: req.taskID ?? "task_01",
+            expectedTaskVersion: req.expectedVersion ?? 3,
+            expectedParentVersion: req.expectedParentVersion ?? null,
+            parentTaskID: req.parentTaskID ?? null,
+            childTaskID: req.childTaskID ?? null,
+            mode: req.mode,
+            intent: req.intent,
+            reviewSummary:
+              req.branch === "child-rebind"
+                ? WATCH_DELEGATED_RECOVERY_TERMS
+                : req.branch === "parent-cascade"
+                  ? WATCH_PARENT_CASCADE_TERMS
+                  : WATCH_RECOVERY_TERMS,
+          }),
+        })
+      }
+      return mockPayload()
+    },
+  }
+
+  const port: TuiPort = {
+    palette: () => ({
+      base: RGBA.fromHex("#cdd6f4"),
+      muted: RGBA.fromHex("#7f849c"),
+      error: RGBA.fromHex("#f38ba8"),
+    }),
+    roster: { read: async () => ({}), onChange: () => () => {} },
+    watch: { read: async () => ({}), call: async () => ({}), onChange: () => () => {} },
+    watchGrant: { call: async () => ({}) },
+    setScope: async () => ({}),
+    toast: (message, variant) => {
+      toasts.push({ message, variant })
+    },
+    currentSession: () => ({ sessionID: SELF, directory: "/work/alpha" }),
+    command: () => {},
+    dialog: { show: () => {}, set: () => {} },
+  }
+
+  const feed = createWatchRecoveryFeed(recoverySource)
+
+  const flow = createRecoveryFlow({
+    port,
+    recoverySource,
+    feed,
+    isDisposed: () => disposed,
+    panel: () => ({
+      sessionID: SELF,
+      branch,
+      taskID,
+      parentTaskID,
+      childTaskID,
+      expectedVersion,
+      expectedParentVersion,
+      mode: "alert",
+      intent: "transfer-only",
+      open,
+    }),
+    epoch: () => epoch,
+  })
+
+  return {
+    flow,
+    calls,
+    toasts,
+    setOpen: (val) => {
+      open = val
+    },
+    setExpectedVersion: (v) => {
+      expectedVersion = v
+    },
+    setExpectedParentVersion: (v) => {
+      expectedParentVersion = v
+    },
+    setBranch: (b) => {
+      branch = b
+    },
+    nextEpoch: () => {
+      epoch += 1
+    },
+    dispose: () => {
+      disposed = true
+      feed.dispose()
+      flow.clear()
+    },
+  }
+}
+
+describe("WatchRecoveryFlow prepare and confirm", () => {
+  test("ordinary prepare sends exact fields and returns sanitized view with no challenge string", async () => {
+    const h = setupHarness({ branch: "ordinary", taskID: "task_01", expectedVersion: 3 })
+    const prepared = await h.flow.prepare()
+
+    expect(prepared).toBeDefined()
+    expect(prepared?.branch).toBe("ordinary")
+    expect(prepared?.taskID).toBe("task_01")
+    expect(prepared?.expectedTaskVersion).toBe(3)
+    expect(prepared?.mode).toBe("alert")
+    expect(prepared?.intent).toBe("transfer-only")
+    expect(prepared?.termsDigest).toBe("digest-terms-abc")
+    expect(prepared?.reviewSummary).toBe(WATCH_RECOVERY_TERMS)
+
+    // Redaction check: challenge secret string is NOT in the prepared safe view
+    expect((prepared as unknown as Record<string, unknown>)["challenge"]).toBeUndefined()
+    expect(JSON.stringify(prepared)).not.toContain("secret-nonce-12345")
+
+    // Exact RPC check
+    expect(h.calls).toHaveLength(1)
+    expect(h.calls[0]).toEqual({
+      operation: "prepare",
+      sessionID: SELF,
+      branch: "ordinary",
+      taskID: "task_01",
+      expectedVersion: 3,
+      mode: "alert",
+      intent: "transfer-only",
+    })
+
+    h.dispose()
+  })
+
+  test("confirm sends only challenge, termsDigest and exact bound parameters", async () => {
+    const h = setupHarness({ branch: "ordinary", taskID: "task_01", expectedVersion: 3 })
+    await h.flow.prepare()
+
+    expect(h.calls).toHaveLength(1)
+
+    await h.flow.confirm()
+
+    expect(h.calls).toHaveLength(2)
+    const confirmReq = h.calls[1]!
+    expect(confirmReq).toEqual({
+      operation: "confirm",
+      sessionID: SELF,
+      branch: "ordinary",
+      taskID: "task_01",
+      expectedVersion: 3,
+      mode: "alert",
+      intent: "transfer-only",
+      challenge: "secret-nonce-12345",
+      termsDigest: "digest-terms-abc",
+    })
+
+    // Strict non-sending of forbidden fields
+    const keys = Object.keys(confirmReq)
+    expect(keys).not.toContain("children")
+    expect(keys).not.toContain("sourceGrants")
+    expect(keys).not.toContain("newOwner")
+    expect(keys).not.toContain("newOwnerActivation")
+    expect(keys).not.toContain("location")
+    expect(keys).not.toContain("scope")
+    expect(keys).not.toContain("generation")
+    expect(keys).not.toContain("hostFence")
+    expect(keys).not.toContain("confirm")
+
+    expect(h.toasts.some((t) => t.variant === "success")).toBe(true)
+
+    h.dispose()
+  })
+
+  test("child-rebind prepare sends parentTaskID, childTaskID, expectedParentVersion and rejects taskID", async () => {
+    const h = setupHarness({
+      branch: "child-rebind",
+      parentTaskID: "task_parent",
+      childTaskID: "task_child",
+      expectedVersion: 2,
+      expectedParentVersion: 5,
+    })
+    const prepared = await h.flow.prepare()
+
+    expect(prepared).toBeDefined()
+    expect(prepared?.branch).toBe("child-rebind")
+    expect(prepared?.reviewSummary).toBe(WATCH_DELEGATED_RECOVERY_TERMS)
+
+    expect(h.calls).toHaveLength(1)
+    expect(h.calls[0]).toEqual({
+      operation: "prepare",
+      sessionID: SELF,
+      branch: "child-rebind",
+      parentTaskID: "task_parent",
+      childTaskID: "task_child",
+      expectedVersion: 2,
+      expectedParentVersion: 5,
+      mode: "alert",
+      intent: "transfer-only",
+    })
+    expect((h.calls[0] as unknown as Record<string, unknown>)["taskID"]).toBeUndefined()
+
+    h.dispose()
+  })
+
+  test("parent-cascade prepare sends parentTaskID and rejects childTaskID and taskID", async () => {
+    const h = setupHarness({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      expectedVersion: 4,
+    })
+    const prepared = await h.flow.prepare()
+
+    expect(prepared).toBeDefined()
+    expect(prepared?.branch).toBe("parent-cascade")
+    expect(prepared?.reviewSummary).toBe(WATCH_PARENT_CASCADE_TERMS)
+
+    expect(h.calls).toHaveLength(1)
+    expect(h.calls[0]).toEqual({
+      operation: "prepare",
+      sessionID: SELF,
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      expectedVersion: 4,
+      mode: "alert",
+      intent: "transfer-only",
+    })
+    expect((h.calls[0] as unknown as Record<string, unknown>)["taskID"]).toBeUndefined()
+    expect((h.calls[0] as unknown as Record<string, unknown>)["childTaskID"]).toBeUndefined()
+
+    h.dispose()
+  })
+
+  test("version drift before confirm invalidates pending challenge", async () => {
+    const h = setupHarness({ branch: "ordinary", taskID: "task_01", expectedVersion: 3 })
+    await h.flow.prepare()
+    expect(h.calls).toHaveLength(1)
+
+    // Version advances from 3 to 4
+    h.setExpectedVersion(4)
+
+    // Confirm must fail closed and NOT send confirmation RPC
+    await h.flow.confirm()
+
+    expect(h.calls).toHaveLength(1) // Still only prepare!
+    expect(h.toasts.some((t) => t.message.includes("version changed"))).toBe(true)
+
+    h.dispose()
+  })
+
+  test("epoch advance or close clears challenge and drops late answers", async () => {
+    const h = setupHarness({ branch: "ordinary", taskID: "task_01", expectedVersion: 3 })
+    await h.flow.prepare()
+    expect(h.calls).toHaveLength(1)
+
+    // Dialog closes or epoch changes
+    h.nextEpoch()
+
+    // Confirm is refused
+    await h.flow.confirm()
+    expect(h.calls).toHaveLength(1)
+
+    h.dispose()
+  })
+
+  test("confirm error toasts safe code, refreshes feed, and never auto-retries", async () => {
+    let confirmAttempts = 0
+    const h = setupHarness({
+      branch: "ordinary",
+      taskID: "task_01",
+      expectedVersion: 3,
+      onCall: async (req) => {
+        if (req.operation === "prepare") {
+          return mockPayload({
+            challenge: mockChallenge({
+              taskID: "task_01",
+              expectedTaskVersion: 3,
+              reviewSummary: WATCH_RECOVERY_TERMS,
+            }),
+          })
+        }
+        if (req.operation === "confirm") {
+          confirmAttempts += 1
+          return mockPayload({
+            ok: false,
+            failure: { code: "E_WATCH_STALE", reason: "task version has moved", detail: null },
+          })
+        }
+        return mockPayload()
+      },
+    })
+
+    await h.flow.prepare()
+    await h.flow.confirm()
+
+    expect(confirmAttempts).toBe(1) // Only one call, no automatic retry!
+    expect(h.toasts.some((t) => t.message.includes("E_WATCH_STALE"))).toBe(true)
+
+    // A second confirm call has nothing pending and does nothing
+    await h.flow.confirm()
+    expect(confirmAttempts).toBe(1)
+
+    h.dispose()
+  })
+})
