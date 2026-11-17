@@ -449,8 +449,15 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
       }
     }
     if (disposed) return
+    const known = new Map(tasks.map((task) => [task.taskID, task]))
     for (const taskID of [...observations.keys()]) {
       if (!seen.has(taskID)) {
+        const task = known.get(taskID)
+        if (task !== undefined && task.watchState !== "active") {
+          // A paused/ended task keeps no retained facts that a future resume
+          // could mistake for a new owner's baseline.
+          resetTargetFacts(task.targetSessionID, now)
+        }
         observations.delete(taskID)
         taskVersions.delete(taskID)
         taskBindings.delete(taskID)

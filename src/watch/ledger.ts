@@ -31,6 +31,29 @@ import { Database } from "bun:sqlite"
 
 import { correctionTermsDigestFor } from "./correction-terms.ts"
 import {
+  confirmParentCascade,
+  confirmDelegatedRecovery,
+  DELEGATED_RECOVERY_DDL,
+  DELEGATED_RECOVERY_REQUIRED_TABLES,
+  prepareDelegatedRecovery,
+  prepareParentCascade,
+  REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS,
+  REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS,
+  REQUIRED_PARENT_CASCADE_AUDIT_CHILD_COLUMNS,
+  REQUIRED_PARENT_CASCADE_AUDIT_COLUMNS,
+  REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS,
+  REQUIRED_PARENT_CASCADE_CHILD_COLUMNS,
+  REQUIRED_PARENT_CASCADE_GRANT_COLUMNS,
+  type DelegatedRecoveryAuditRecord,
+  type DelegatedRecoveryChallengeRecord,
+  type DelegatedRecoveryConfirmInput,
+  type DelegatedRecoveryPrepareInput,
+  type ParentCascadeAuditRecord,
+  type ParentCascadeChallengeRecord,
+  type ParentCascadeConfirmInput,
+  type ParentCascadePrepareInput,
+} from "./ledger-delegated-recovery.ts"
+import {
   confirmRecovery,
   LedgerRecoveryFailure,
   prepareRecovery,
@@ -131,6 +154,17 @@ export type {
   RecoveryFacts,
   RecoveryPrepareInput,
 } from "./ledger-recovery.ts"
+
+export type {
+  DelegatedRecoveryAuditRecord,
+  DelegatedRecoveryChallengeRecord,
+  DelegatedRecoveryConfirmInput,
+  DelegatedRecoveryPrepareInput,
+  ParentCascadeAuditRecord,
+  ParentCascadeChallengeRecord,
+  ParentCascadeConfirmInput,
+  ParentCascadePrepareInput,
+} from "./ledger-delegated-recovery.ts"
 
 export const WATCH_LEDGER_SCHEMA_VERSION = 12
 export const WATCH_LEDGER_PROTOCOL_VERSION = 1
@@ -433,6 +467,19 @@ export interface WatchLedger {
   recoveryAudit(taskID: string): LedgerResult<RecoveryAuditRecord | null>
   recoveryChallenge(taskID: string): LedgerResult<RecoveryChallengeRecord | null>
   recoveryFacts(taskID: string): LedgerResult<RecoveryFacts>
+  prepareDelegatedRecovery(input: DelegatedRecoveryPrepareInput): LedgerResult<DelegatedRecoveryChallengeRecord>
+  confirmDelegatedRecovery(input: DelegatedRecoveryConfirmInput): LedgerResult<{
+    readonly task: WatchTaskRecord
+    readonly audit: DelegatedRecoveryAuditRecord
+    readonly changed: boolean
+  }>
+  prepareParentCascade(input: ParentCascadePrepareInput): LedgerResult<ParentCascadeChallengeRecord>
+  confirmParentCascade(input: ParentCascadeConfirmInput): LedgerResult<{
+    readonly parent: WatchTaskRecord
+    readonly audit: ParentCascadeAuditRecord
+    readonly children: readonly WatchTaskRecord[]
+    readonly changed: boolean
+  }>
   alerts(taskID: string): LedgerResult<WatchAlertsSnapshot>
   upsertAlert(input: UpsertWatchAlertInput): LedgerResult<{
     readonly alert: WatchAlertRecord
@@ -867,7 +914,7 @@ CREATE TABLE IF NOT EXISTS watch_executor_stops (
   PRIMARY KEY (task_id, generation, owner_activation),
   CHECK ((state = 'stopping' AND closed_at IS NULL) OR (state = 'quiesced' AND closed_at IS NOT NULL))
 );
-` + DELEGATION_DDL + RECOVERY_DDL
+` + DELEGATION_DDL + RECOVERY_DDL + DELEGATED_RECOVERY_DDL
 
 const REQUIRED_TABLES = [
   "meta",
@@ -882,9 +929,14 @@ const REQUIRED_TABLES = [
   "watch_executor_stops",
   ...DELEGATION_REQUIRED_TABLES,
   ...RECOVERY_REQUIRED_TABLES,
+  ...DELEGATED_RECOVERY_REQUIRED_TABLES,
 ]
 const REQUIRED_SCHEMA11_TABLES = REQUIRED_TABLES.filter(
-  (table) => !RECOVERY_REQUIRED_TABLES.includes(table as (typeof RECOVERY_REQUIRED_TABLES)[number]),
+  (table) =>
+    !RECOVERY_REQUIRED_TABLES.includes(table as (typeof RECOVERY_REQUIRED_TABLES)[number]) &&
+    !DELEGATED_RECOVERY_REQUIRED_TABLES.includes(
+      table as (typeof DELEGATED_RECOVERY_REQUIRED_TABLES)[number],
+    ),
 )
 const REQUIRED_EXECUTOR_STOP_COLUMNS = [
   "task_id",
@@ -1278,6 +1330,13 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
       if (schema >= 12) {
         assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
         assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
+        assertColumns(db, "watch_delegated_recovery_challenges", REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS)
+        assertColumns(db, "watch_delegated_recovery_audit", REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS)
+        assertColumns(db, "watch_parent_cascade_challenges", REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS)
+        assertColumns(db, "watch_parent_cascade_children", REQUIRED_PARENT_CASCADE_CHILD_COLUMNS)
+        assertColumns(db, "watch_parent_cascade_grants", REQUIRED_PARENT_CASCADE_GRANT_COLUMNS)
+        assertColumns(db, "watch_parent_cascade_audit", REQUIRED_PARENT_CASCADE_AUDIT_COLUMNS)
+        assertColumns(db, "watch_parent_cascade_audit_children", REQUIRED_PARENT_CASCADE_AUDIT_CHILD_COLUMNS)
       }
       const mismatch = db
         .query("SELECT COUNT(*) AS n FROM watch_tasks WHERE ledger_id <> ?")
@@ -1325,6 +1384,12 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
         }
         assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
         assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
+        assertColumns(db, "watch_delegated_recovery_challenges", REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS)
+        assertColumns(db, "watch_delegated_recovery_audit", REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS)
+        assertColumns(db, "watch_parent_cascade_challenges", REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS)
+        assertColumns(db, "watch_parent_cascade_children", REQUIRED_PARENT_CASCADE_CHILD_COLUMNS)
+        assertColumns(db, "watch_parent_cascade_grants", REQUIRED_PARENT_CASCADE_GRANT_COLUMNS)
+        assertColumns(db, "watch_parent_cascade_audit", REQUIRED_PARENT_CASCADE_AUDIT_COLUMNS)
         schema = after.schemaVersion
       }
       if (schema === WATCH_LEDGER_SCHEMA_VERSION) {
@@ -1532,8 +1597,16 @@ export function migrateSchema11To12(
       throw new LedgerFailure("unsupported_schema", `schema_version=${String(metadata.schemaVersion)}`)
     }
     db.run(RECOVERY_DDL)
+    db.run(DELEGATED_RECOVERY_DDL)
     assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
     assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
+    assertColumns(db, "watch_delegated_recovery_challenges", REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS)
+    assertColumns(db, "watch_delegated_recovery_audit", REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS)
+    assertColumns(db, "watch_parent_cascade_challenges", REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS)
+    assertColumns(db, "watch_parent_cascade_children", REQUIRED_PARENT_CASCADE_CHILD_COLUMNS)
+    assertColumns(db, "watch_parent_cascade_grants", REQUIRED_PARENT_CASCADE_GRANT_COLUMNS)
+    assertColumns(db, "watch_parent_cascade_audit", REQUIRED_PARENT_CASCADE_AUDIT_COLUMNS)
+    assertColumns(db, "watch_parent_cascade_audit_children", REQUIRED_PARENT_CASCADE_AUDIT_CHILD_COLUMNS)
     db.query("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(WATCH_LEDGER_SCHEMA_VERSION))
   }).immediate()
 }
@@ -2073,6 +2146,31 @@ class SqliteWatchLedger implements WatchLedger {
 
   recoveryFacts(taskID: string): LedgerResult<RecoveryFacts> {
     return this.read(() => recoveryFactsFor(this.recoveryHost(), taskID))
+  }
+
+  prepareDelegatedRecovery(input: DelegatedRecoveryPrepareInput): LedgerResult<DelegatedRecoveryChallengeRecord> {
+    return this.immediate(() => prepareDelegatedRecovery(this.recoveryHost(), input))
+  }
+
+  confirmDelegatedRecovery(input: DelegatedRecoveryConfirmInput): LedgerResult<{
+    readonly task: WatchTaskRecord
+    readonly audit: DelegatedRecoveryAuditRecord
+    readonly changed: boolean
+  }> {
+    return this.immediate(() => confirmDelegatedRecovery(this.recoveryHost(), input))
+  }
+
+  prepareParentCascade(input: ParentCascadePrepareInput): LedgerResult<ParentCascadeChallengeRecord> {
+    return this.immediate(() => prepareParentCascade(this.recoveryHost(), input))
+  }
+
+  confirmParentCascade(input: ParentCascadeConfirmInput): LedgerResult<{
+    readonly parent: WatchTaskRecord
+    readonly audit: ParentCascadeAuditRecord
+    readonly children: readonly WatchTaskRecord[]
+    readonly changed: boolean
+  }> {
+    return this.immediate(() => confirmParentCascade(this.recoveryHost(), input))
   }
 
   alerts(taskID: string): LedgerResult<WatchAlertsSnapshot> {
