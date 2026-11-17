@@ -199,4 +199,56 @@ describe("createWatchRecoveryFeed", () => {
     expect(feed.state().kind).toBe("loading")
     feed.dispose()
   })
+
+  test("reopening same request after close drops earlier in-flight response", async () => {
+    let resolveFirst: ((val: unknown) => void) | undefined
+    let resolveSecond: ((val: unknown) => void) | undefined
+    let calls = 0
+
+    const source: WatchRecoveryFeedSource = {
+      call: async () => {
+        calls += 1
+        if (calls === 1) {
+          return new Promise((resolve) => {
+            resolveFirst = resolve
+          })
+        }
+        return new Promise((resolve) => {
+          resolveSecond = resolve
+        })
+      },
+    }
+
+    const feed = createWatchRecoveryFeed(source)
+    const req = { sessionID: SELF, taskID: "task_01", mode: "alert" as const, intent: "transfer-only" as const }
+
+    feed.open(req)
+    expect(calls).toBe(1)
+
+    // User closes panel
+    feed.close()
+
+    // User re-opens panel for the same request
+    feed.open(req)
+    expect(calls).toBe(2)
+
+    // Second response arrives
+    resolveSecond?.(mockPayload({ review: mockReview({ goal: "Second attempt goal" }) }))
+    await new Promise((r) => setTimeout(r, 10))
+
+    expect(feed.state().kind).toBe("payload")
+    if (feed.state().kind === "payload") {
+      expect((feed.state() as { payload: WatchRecoveryPayload }).payload.review?.goal).toBe("Second attempt goal")
+    }
+
+    // Now late first response arrives -> must NOT overwrite with first response
+    resolveFirst?.(mockPayload({ review: mockReview({ goal: "First stale goal" }) }))
+    await new Promise((r) => setTimeout(r, 10))
+
+    if (feed.state().kind === "payload") {
+      expect((feed.state() as { payload: WatchRecoveryPayload }).payload.review?.goal).toBe("Second attempt goal")
+    }
+
+    feed.dispose()
+  })
 })

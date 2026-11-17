@@ -107,7 +107,9 @@ interface Harness {
   readonly setExpectedVersion: (v: number | undefined) => void
   readonly setExpectedParentVersion: (v: number | undefined) => void
   readonly setBranch: (branch: RecoveryBranch) => void
+  readonly setReview: (r: RecoveryReviewView | null) => void
   readonly nextEpoch: () => void
+  readonly setClock: (t: number) => void
   readonly dispose: () => void
 }
 
@@ -119,6 +121,8 @@ function setupHarness(options: {
   readonly childTaskID?: string
   readonly expectedVersion?: number
   readonly expectedParentVersion?: number
+  readonly review?: RecoveryReviewView | null
+  readonly now?: () => number
 } = {}): Harness {
   const calls: WatchRecoveryCallRequest[] = []
   const toasts: { message: string; variant?: string }[] = []
@@ -130,8 +134,10 @@ function setupHarness(options: {
   let childTaskID = options.childTaskID
   let expectedVersion: number | undefined = options.expectedVersion ?? 3
   let expectedParentVersion: number | undefined = options.expectedParentVersion
+  let review: RecoveryReviewView | null = options.review !== undefined ? options.review : null
   let epoch = 1
   let disposed = false
+  let clockTime = 1_000
 
   const recoverySource: WatchRecoverySource = {
     call: async (req) => {
@@ -197,8 +203,10 @@ function setupHarness(options: {
       mode: "alert",
       intent: "transfer-only",
       open,
+      review,
     }),
     epoch: () => epoch,
+    now: () => (options.now ? options.now() : clockTime),
   })
 
   return {
@@ -217,8 +225,14 @@ function setupHarness(options: {
     setBranch: (b) => {
       branch = b
     },
+    setReview: (r) => {
+      review = r
+    },
     nextEpoch: () => {
       epoch += 1
+    },
+    setClock: (t) => {
+      clockTime = t
     },
     dispose: () => {
       disposed = true
@@ -425,6 +439,155 @@ describe("WatchRecoveryFlow prepare and confirm", () => {
     expect(h.toasts.some((t) => t.message.includes("E_WATCH_STALE"))).toBe(true)
 
     // A second confirm call has nothing pending and does nothing
+    await h.flow.confirm()
+    expect(confirmAttempts).toBe(1)
+
+    h.dispose()
+  })
+
+  test("delayed prepare arriving after cancel is dropped by flowToken", async () => {
+    let resolvePrepare: ((val: unknown) => void) | undefined
+    const h = setupHarness({
+      branch: "ordinary",
+      taskID: "task_01",
+      expectedVersion: 3,
+      onCall: async (req) => {
+        if (req.operation === "prepare") {
+          return new Promise((resolve) => {
+            resolvePrepare = resolve
+          })
+        }
+        return mockPayload()
+      },
+    })
+
+    const preparePromise = h.flow.prepare()
+
+    // User cancels or reconfigures while prepare is in-flight
+    h.flow.cancel()
+
+    // Now late prepare arrives
+    resolvePrepare?.(
+      mockPayload({
+        challenge: mockChallenge({
+          taskID: "task_01",
+          expectedTaskVersion: 3,
+          reviewSummary: WATCH_RECOVERY_TERMS,
+        }),
+      }),
+    )
+
+    const preparedResult = await preparePromise
+    expect(preparedResult).toBeUndefined()
+
+    // Confirm must have nothing pending
+    await h.flow.confirm()
+    // No confirm call should have been made
+    expect(h.calls.filter((c) => c.operation === "confirm")).toHaveLength(0)
+
+    h.dispose()
+  })
+
+  test("challenge expiry before confirm rejects confirmation with safe toast", async () => {
+    const h = setupHarness({
+      branch: "ordinary",
+      taskID: "task_01",
+      expectedVersion: 3,
+      onCall: async (req) => {
+        if (req.operation === "prepare") {
+          return mockPayload({
+            challenge: mockChallenge({
+              taskID: "task_01",
+              expectedTaskVersion: 3,
+              reviewSummary: WATCH_RECOVERY_TERMS,
+              expiresAt: 5_000,
+            }),
+          })
+        }
+        return mockPayload()
+      },
+    })
+
+    h.setClock(1_000)
+    const prep = await h.flow.prepare()
+    expect(prep).toBeDefined()
+
+    // Advance clock past expiration
+    h.setClock(6_000)
+
+    // Confirm is attempted after expiry
+    await h.flow.confirm()
+
+    // Challenge must be dropped, confirm RPC must NOT be sent
+    expect(h.calls.filter((c) => c.operation === "confirm")).toHaveLength(0)
+    expect(h.toasts.some((t) => t.message.includes("challenge has expired"))).toBe(true)
+
+    h.dispose()
+  })
+
+  test("challenge binding mismatch with review rejects prepare", async () => {
+    const reviewed = mockReview({
+      branch: "ordinary",
+      expectedTaskVersion: 3,
+      oldOwnerActivation: "act-original-owner",
+    })
+
+    const h = setupHarness({
+      branch: "ordinary",
+      taskID: "task_01",
+      expectedVersion: 3,
+      review: reviewed,
+      onCall: async () => {
+        return mockPayload({
+          challenge: mockChallenge({
+            taskID: "task_01",
+            expectedTaskVersion: 3,
+            oldOwnerActivation: "act-attacker-fake-owner", // MISMATCH!
+            reviewSummary: WATCH_RECOVERY_TERMS,
+          }),
+        })
+      },
+    })
+
+    const prep = await h.flow.prepare()
+    expect(prep).toBeUndefined()
+    expect(h.toasts.some((t) => t.message.includes("does not match the reviewed task facts"))).toBe(true)
+
+    h.dispose()
+  })
+
+  test("confirm consumes local challenge before network call so network failure cannot be retried", async () => {
+    let confirmAttempts = 0
+    const h = setupHarness({
+      branch: "ordinary",
+      taskID: "task_01",
+      expectedVersion: 3,
+      onCall: async (req) => {
+        if (req.operation === "prepare") {
+          return mockPayload({
+            challenge: mockChallenge({
+              taskID: "task_01",
+              expectedTaskVersion: 3,
+              reviewSummary: WATCH_RECOVERY_TERMS,
+            }),
+          })
+        }
+        if (req.operation === "confirm") {
+          confirmAttempts += 1
+          throw new Error("Network timeout")
+        }
+        return mockPayload()
+      },
+    })
+
+    await h.flow.prepare()
+
+    // First confirm fails with network error
+    await h.flow.confirm()
+    expect(confirmAttempts).toBe(1)
+    expect(h.toasts.some((t) => t.message.includes("confirmation request failed"))).toBe(true)
+
+    // Second confirm attempt must NOT send RPC because nonce was consumed before the await
     await h.flow.confirm()
     expect(confirmAttempts).toBe(1)
 

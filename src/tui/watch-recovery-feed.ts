@@ -163,6 +163,7 @@ export function createWatchRecoveryFeed(
 
   const close = (): void => {
     opened = false
+    epoch += 1
     if (timer !== undefined) {
       clearInterval(timer)
       timer = undefined

@@ -10,12 +10,15 @@
  * Mismatches fail closed with generic nonce-safe errors.
  */
 
-import type { TuiPort } from "../host/tui.ts"
+import type { TuiPort, WatchRecoveryCallRequest, WatchRecoverySource } from "../host/tui.ts"
 import type { WatchMode } from "../domain/watch.ts"
 import {
   readWatchRecoveryPayload,
   type RecoveryBranch,
+  type RecoveryCascadeChildView,
   type RecoveryChallengeView,
+  type RecoveryReviewView,
+  type RecoverySourceGrantView,
 } from "../watch/recovery-contract.ts"
 import { WATCH_RECOVERY_TERMS, type RecoveryIntent } from "../watch/recovery.ts"
 import {
@@ -23,6 +26,8 @@ import {
   WATCH_PARENT_CASCADE_TERMS,
 } from "../watch/delegation-recovery.ts"
 import type { WatchRecoveryFeed } from "./watch-recovery-feed.ts"
+
+export type { WatchRecoveryCallRequest, WatchRecoverySource }
 
 const KNOWN_FAILURE_CODES = new Set([
   "E_WATCH_STALE",
@@ -43,26 +48,6 @@ export function safeFailureCode(code: unknown): string | undefined {
   return undefined
 }
 
-export interface WatchRecoveryCallRequest {
-  readonly operation: "view" | "prepare" | "confirm"
-  readonly sessionID: string
-  readonly branch?: RecoveryBranch
-  readonly taskID?: string
-  readonly parentTaskID?: string
-  readonly childTaskID?: string
-  readonly expectedVersion?: number
-  readonly expectedParentVersion?: number
-  readonly mode: WatchMode
-  readonly intent: RecoveryIntent
-  readonly deployment?: "single-host-same-location"
-  readonly challenge?: string
-  readonly termsDigest?: string
-}
-
-export interface WatchRecoverySource {
-  call(request: WatchRecoveryCallRequest): Promise<unknown>
-}
-
 export interface RecoveryFlowDeps {
   readonly port: TuiPort
   readonly recoverySource?: WatchRecoverySource
@@ -79,8 +64,10 @@ export interface RecoveryFlowDeps {
     readonly mode: WatchMode
     readonly intent: RecoveryIntent
     readonly open: boolean
+    readonly review?: RecoveryReviewView | null
   }
   readonly epoch: () => number
+  readonly now?: () => number
 }
 
 export interface PreparedRecoveryChallengeSafeView {
@@ -98,6 +85,9 @@ export interface PreparedRecoveryChallengeSafeView {
   readonly termsDigest: string
   readonly reviewSummary: string
   readonly expiresAt: number
+  readonly resultingWatchState: "active" | "paused" | null
+  readonly children: readonly RecoveryCascadeChildView[]
+  readonly sourceGrants: readonly RecoverySourceGrantView[]
   readonly childrenCount: number
   readonly sourceGrantsCount: number
 }
@@ -111,15 +101,25 @@ export interface RecoveryFlow {
 
 export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
   const { port, feed } = deps
+  let flowToken = 0
   let pending: RecoveryChallengeView | undefined
   let preparedEpoch: number | undefined
   let inFlight = false
 
+  const cancel = (): void => {
+    pending = undefined
+    preparedEpoch = undefined
+    flowToken += 1
+  }
+
+  const clear = (): void => {
+    pending = undefined
+    preparedEpoch = undefined
+    flowToken += 1
+  }
+
   const getSource = (): WatchRecoverySource | undefined => {
-    if (deps.recoverySource !== undefined) return deps.recoverySource
-    const candidate = (port as unknown as Record<string, unknown>)["watchRecovery"] as WatchRecoverySource | undefined
-    if (candidate !== undefined && typeof candidate.call === "function") return candidate
-    return undefined
+    return deps.recoverySource ?? port.watchRecovery
   }
 
   const stillCurrent = (startedEpoch: number, sessionID: string): boolean => {
@@ -169,7 +169,10 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
       port.toast("Ordinary recovery requires a task ID.", "warning")
       return undefined
     }
-    if (branch === "child-rebind" && (!panel.parentTaskID || !panel.childTaskID || panel.expectedParentVersion === undefined)) {
+    if (
+      branch === "child-rebind" &&
+      (!panel.parentTaskID || !panel.childTaskID || panel.expectedParentVersion === undefined)
+    ) {
       port.toast("Child rebind requires parentTaskID, childTaskID, and expectedParentVersion.", "warning")
       return undefined
     }
@@ -184,6 +187,7 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
     const expectedParentVersion = panel.expectedParentVersion
     const mode = panel.mode
     const intent = panel.intent
+    const callToken = ++flowToken
 
     inFlight = true
     let answer: unknown
@@ -208,7 +212,7 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
       })
     } catch {
       inFlight = false
-      if (!stillCurrent(startedEpoch, sessionID)) return undefined
+      if (flowToken !== callToken || !stillCurrent(startedEpoch, sessionID)) return undefined
       port.toast(
         "Could not prepare responsibility recovery: the request failed; re-read the task before trying again.",
         "error",
@@ -219,12 +223,13 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
       inFlight = false
     }
 
-    if (!stillCurrent(startedEpoch, sessionID)) return undefined
+    if (flowToken !== callToken || !stillCurrent(startedEpoch, sessionID)) return undefined
     if (
       deps.panel().expectedVersion !== expectedVersion ||
       deps.panel().expectedParentVersion !== expectedParentVersion
     ) {
       pending = undefined
+      preparedEpoch = undefined
       feed.refresh()
       return undefined
     }
@@ -236,6 +241,7 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
         "error",
       )
       pending = undefined
+      preparedEpoch = undefined
       feed.refresh()
       return undefined
     }
@@ -249,26 +255,77 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
         "error",
       )
       pending = undefined
+      preparedEpoch = undefined
       feed.refresh()
       return undefined
     }
 
     const challenge = payload.challenge
-    if (
-      challenge.branch !== branch ||
-      challenge.expectedTaskVersion !== expectedVersion ||
-      (expectedParentVersion !== undefined && challenge.expectedParentVersion !== expectedParentVersion) ||
-      challenge.mode !== mode ||
-      challenge.intent !== intent ||
-      (mode === "limited-correction" && challenge.deployment !== "single-host-same-location")
-    ) {
-      port.toast(
-        "Could not prepare responsibility recovery: the challenge parameters do not match the reviewed task.",
-        "error",
-      )
-      pending = undefined
-      feed.refresh()
-      return undefined
+
+    // Compare challenge parameters against reviewed facts
+    const activeReview = panel.review
+    if (activeReview) {
+      const matchBranch = challenge.branch === activeReview.branch
+      const matchMode = challenge.mode === activeReview.mode
+      const matchIntent = challenge.intent === activeReview.intent
+      const matchDeployment = challenge.deployment === activeReview.deployment
+      const matchOldOwner =
+        challenge.oldOwnerActivation === activeReview.oldOwnerActivation &&
+        challenge.oldGeneration === activeReview.oldGeneration
+      const matchNewOwner = challenge.newOwnerActivation === activeReview.newOwnerActivation
+      const expectedTask =
+        branch === "child-rebind"
+          ? (activeReview.childTaskID ?? panel.childTaskID)
+          : branch === "parent-cascade"
+            ? (activeReview.parentTaskID ?? panel.parentTaskID)
+            : panel.taskID
+      const matchTaskID = expectedTask !== undefined ? challenge.taskID === expectedTask : true
+      const matchExpectedVersion = challenge.expectedTaskVersion === activeReview.expectedTaskVersion
+      const matchExpectedParentVersion =
+        challenge.expectedParentVersion === activeReview.expectedParentVersion
+      const matchChildren = challenge.children.length === activeReview.children.length
+      const matchSources = challenge.sourceGrants.length === activeReview.sourceGrants.length
+
+      if (
+        !matchBranch ||
+        !matchMode ||
+        !matchIntent ||
+        !matchDeployment ||
+        !matchOldOwner ||
+        !matchNewOwner ||
+        !matchTaskID ||
+        !matchExpectedVersion ||
+        !matchExpectedParentVersion ||
+        !matchChildren ||
+        !matchSources
+      ) {
+        port.toast(
+          "Could not prepare responsibility recovery: the challenge does not match the reviewed task facts or collection.",
+          "error",
+        )
+        pending = undefined
+        preparedEpoch = undefined
+        feed.refresh()
+        return undefined
+      }
+    } else {
+      if (
+        challenge.branch !== branch ||
+        challenge.expectedTaskVersion !== expectedVersion ||
+        (expectedParentVersion !== undefined && challenge.expectedParentVersion !== expectedParentVersion) ||
+        challenge.mode !== mode ||
+        challenge.intent !== intent ||
+        (mode === "limited-correction" && challenge.deployment !== "single-host-same-location")
+      ) {
+        port.toast(
+          "Could not prepare responsibility recovery: the challenge parameters do not match the reviewed task.",
+          "error",
+        )
+        pending = undefined
+        preparedEpoch = undefined
+        feed.refresh()
+        return undefined
+      }
     }
 
     const canonicalTerms = canonicalTermsFor(branch)
@@ -278,6 +335,7 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
         "error",
       )
       pending = undefined
+      preparedEpoch = undefined
       feed.refresh()
       return undefined
     }
@@ -299,6 +357,9 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
       termsDigest: challenge.termsDigest,
       reviewSummary: challenge.reviewSummary,
       expiresAt: challenge.expiresAt,
+      resultingWatchState: activeReview?.resultingWatchState ?? (payload.task?.watchState === "active" ? "active" : "paused"),
+      children: challenge.children,
+      sourceGrants: challenge.sourceGrants,
       childrenCount: challenge.children.length,
       sourceGrantsCount: challenge.sourceGrants.length,
     }
@@ -321,8 +382,18 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
       return
     }
 
-    const source = getSource()
-    if (source === undefined) return
+    // Expiry check against real clock
+    const now = deps.now ? deps.now() : Date.now()
+    if (now >= challenge.expiresAt) {
+      pending = undefined
+      preparedEpoch = undefined
+      port.toast(
+        "Could not confirm responsibility recovery: the challenge has expired; review and prepare again.",
+        "error",
+      )
+      feed.refresh()
+      return
+    }
 
     if (
       challenge.expectedTaskVersion !== panel.expectedVersion ||
@@ -330,6 +401,7 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
         challenge.expectedParentVersion !== panel.expectedParentVersion)
     ) {
       pending = undefined
+      preparedEpoch = undefined
       port.toast(
         "Could not confirm responsibility recovery: the task version changed.",
         "error",
@@ -338,9 +410,18 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
       return
     }
 
+    const source = getSource()
+    if (source === undefined) return
+
     const startedEpoch = deps.epoch()
     const sessionID = panel.sessionID
     const branch = challenge.branch
+
+    // One-time pre-consumption of local nonce BEFORE the await!
+    const challengeToConfirm = challenge
+    pending = undefined
+    preparedEpoch = undefined
+    flowToken += 1
 
     inFlight = true
     let answer: unknown
@@ -349,30 +430,29 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
         operation: "confirm",
         sessionID,
         branch,
-        expectedVersion: challenge.expectedTaskVersion,
-        mode: challenge.mode,
-        intent: challenge.intent,
-        challenge: challenge.challenge,
-        termsDigest: challenge.termsDigest,
-        ...(branch === "ordinary" ? { taskID: challenge.taskID } : {}),
+        expectedVersion: challengeToConfirm.expectedTaskVersion,
+        mode: challengeToConfirm.mode,
+        intent: challengeToConfirm.intent,
+        challenge: challengeToConfirm.challenge,
+        termsDigest: challengeToConfirm.termsDigest,
+        ...(branch === "ordinary" ? { taskID: challengeToConfirm.taskID } : {}),
         ...(branch === "parent-cascade"
-          ? { parentTaskID: challenge.parentTaskID ?? challenge.taskID }
+          ? { parentTaskID: challengeToConfirm.parentTaskID ?? challengeToConfirm.taskID }
           : {}),
         ...(branch === "child-rebind"
           ? {
-              parentTaskID: challenge.parentTaskID!,
-              childTaskID: challenge.childTaskID ?? challenge.taskID,
-              expectedParentVersion: challenge.expectedParentVersion!,
+              parentTaskID: challengeToConfirm.parentTaskID!,
+              childTaskID: challengeToConfirm.childTaskID ?? challengeToConfirm.taskID,
+              expectedParentVersion: challengeToConfirm.expectedParentVersion!,
             }
           : {}),
-        ...(challenge.mode === "limited-correction" && challenge.deployment !== null
-          ? { deployment: challenge.deployment }
+        ...(challengeToConfirm.mode === "limited-correction" && challengeToConfirm.deployment !== null
+          ? { deployment: challengeToConfirm.deployment }
           : {}),
       })
     } catch {
       inFlight = false
       if (!stillCurrent(startedEpoch, sessionID)) return
-      pending = undefined
       port.toast(
         "Could not confirm responsibility recovery: the confirmation request failed; no retry was attempted.",
         "error",
@@ -384,7 +464,6 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
     }
 
     if (!stillCurrent(startedEpoch, sessionID)) return
-    pending = undefined
 
     const payload = readWatchRecoveryPayload(answer)
     if (payload === undefined) {
@@ -409,22 +488,24 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
     }
 
     feed.refresh()
-    port.toast(
-      "Responsibility recovery completed; watch remains paused. Check task status.",
-      "success",
-    )
+    const resultingState = payload.task?.watchState ?? "paused"
+    if (resultingState === "active") {
+      port.toast(
+        "Responsibility recovery completed; watch remains active for supervision. Check task status.",
+        "success",
+      )
+    } else {
+      port.toast(
+        "Responsibility recovery completed; watch remains paused. Check task status.",
+        "success",
+      )
+    }
   }
 
   return {
     prepare,
     confirm,
-    cancel: () => {
-      pending = undefined
-      preparedEpoch = undefined
-    },
-    clear: () => {
-      pending = undefined
-      preparedEpoch = undefined
-    },
+    cancel,
+    clear,
   }
 }
