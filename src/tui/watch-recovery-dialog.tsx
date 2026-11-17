@@ -5,18 +5,19 @@
  *
  * It provides an inspection view of recovery status, missing facts/evidence,
  * explicit parameter configuration (branch, intent, mode), canonical terms
- * review, and a two-step challenge confirmation flow.
+ * review, terminal-dimension-aware pagination, and a two-step challenge confirmation flow.
  *
  * Invariants:
  * - Challenge nonce is never held in signals or rendered to the terminal frame.
- * - goal === null is rendered as "(unauthorized / hidden)", never guessed.
- * - Intent distinction between "移交监护责任但保持暂停" and "恢复监护（当前缺基线不支持）"
- *   is prominently displayed.
- * - Version drift automatically invalidates review and prepared challenges.
+ * - goal === null is rendered as "(not available / hidden)", never guessed.
+ * - Intent distinction between "transfer-only" and "resume-monitoring" is prominent.
+ * - Resulting watch state (paused vs active) accurately reflects reality; never claims business resume.
+ * - Version drift automatically invalidates active review and prepared challenges.
+ * - Bounded 64-item collections for children and source grants support full page review.
  */
 
 import { createEffect, createMemo, createSignal, type JSX } from "solid-js"
-import { useKeyboard } from "@opentui/solid"
+import { useKeyboard, useTerminalDimensions } from "@opentui/solid"
 
 import type { TuiPalette } from "../host/tui.ts"
 import type { WatchMode } from "../domain/watch.ts"
@@ -39,8 +40,9 @@ export interface WatchRecoveryDialogProps {
   readonly state: () => RecoveryPaneState
   readonly sessionID: string
   readonly taskID: string | undefined
-  readonly taskVersion: number | undefined | (() => number | undefined)
   readonly parentTaskID?: string | undefined
+  readonly childTaskID?: string | undefined
+  readonly taskVersion: number | undefined | (() => number | undefined)
   readonly parentVersion?: number | undefined | (() => number | undefined)
   readonly initialBranch?: RecoveryBranch
   readonly initialMode?: WatchMode
@@ -64,6 +66,14 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
   const [intent, setIntent] = createSignal<RecoveryIntent>(props.initialIntent ?? "transfer-only")
   const [preparedView, setPreparedView] = createSignal<PreparedRecoveryChallengeSafeView | undefined>()
   const [busy, setBusy] = createSignal(false)
+  const [childPage, setChildPage] = createSignal(0)
+  const [sourcePage, setSourcePage] = createSignal(0)
+
+  const dimensions = useTerminalDimensions()
+  const pageSize = createMemo(() => {
+    const h = dimensions().height
+    return Math.max(3, Math.min(8, Math.floor((h - 22) / 3)))
+  })
 
   const currentTaskVersion = (): number | undefined =>
     typeof props.taskVersion === "function" ? props.taskVersion() : props.taskVersion
@@ -91,8 +101,40 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
     }
   })
 
+  const content = createMemo(() => {
+    return watchRecoveryContent({ state: props.state(), sessionID: props.sessionID })
+  })
+
+  const totalChildPages = createMemo(() => {
+    const count = content().rows.length
+    return Math.max(1, Math.ceil(count / pageSize()))
+  })
+
+  const totalSourcePages = createMemo(() => {
+    const count = content().sourceRows.length
+    return Math.max(1, Math.ceil(count / pageSize()))
+  })
+
+  const pagedChildRows = createMemo(() => {
+    const rows = content().rows
+    const size = pageSize()
+    const start = childPage() * size
+    return rows.slice(start, start + size)
+  })
+
+  const pagedSourceRows = createMemo(() => {
+    const rows = content().sourceRows
+    const size = pageSize()
+    const start = sourcePage() * size
+    return rows.slice(start, start + size)
+  })
+
+  const canPrepare = createMemo(() => {
+    return !content().unavailable && content().missingEvidence === null
+  })
+
   const actPrepare = async (): Promise<void> => {
-    if (props.onPrepare === undefined) return
+    if (!canPrepare() || props.onPrepare === undefined) return
     setBusy(true)
     const versionAtPrepare = currentTaskVersion()
     try {
@@ -140,6 +182,16 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
       }
       if (key.name === "enter" || key.name === "return" || key.name === "r") {
         setStage("review")
+        return
+      }
+      if (key.name === "left" || key.name === "pageup" || key.name === "h") {
+        setChildPage((p) => Math.max(0, p - 1))
+        setSourcePage((p) => Math.max(0, p - 1))
+        return
+      }
+      if (key.name === "right" || key.name === "pagedown" || key.name === "l") {
+        setChildPage((p) => Math.min(totalChildPages() - 1, p + 1))
+        setSourcePage((p) => Math.min(totalSourcePages() - 1, p + 1))
         return
       }
       return
@@ -195,6 +247,16 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
         props.onCancel?.()
         return
       }
+      if (key.name === "left" || key.name === "pageup" || key.name === "h") {
+        setChildPage((p) => Math.max(0, p - 1))
+        setSourcePage((p) => Math.max(0, p - 1))
+        return
+      }
+      if (key.name === "right" || key.name === "pagedown" || key.name === "l") {
+        setChildPage((p) => Math.min(totalChildPages() - 1, p + 1))
+        setSourcePage((p) => Math.min(totalSourcePages() - 1, p + 1))
+        return
+      }
       return
     }
 
@@ -211,10 +273,6 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
       }
       return
     }
-  })
-
-  const content = createMemo(() => {
-    return watchRecoveryContent({ state: props.state(), sessionID: props.sessionID })
   })
 
   const reviewTerms = createMemo(() => {
@@ -236,11 +294,14 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
     lines.push(`Task ID: ${props.taskID ?? "unknown"}`)
     if (branch() === "child-rebind") {
       lines.push(`Parent task: ${props.parentTaskID ?? "unknown"}`)
+      lines.push(`Child task: ${props.childTaskID ?? "unknown"}`)
+    } else if (branch() === "parent-cascade") {
+      lines.push(`Parent task: ${props.parentTaskID ?? props.taskID ?? "unknown"}`)
     }
     lines.push(
       intent() === "transfer-only"
-        ? "Intent: 移交监护责任但保持暂停 (transfer-only: preserves paused state)"
-        : "Intent: 恢复监护（当前缺基线不支持） (resume-monitoring: unsupported without baseline)",
+        ? "Intent: transfer-only (preserves current watch state and 3 cumulative attempts budget)"
+        : "Intent: resume-monitoring (unsupported in this build: missing observation baseline)",
     )
     lines.push(`Mode: ${mode()}`)
     lines.push("")
@@ -256,12 +317,12 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
     if (intent() === "resume-monitoring") {
       lines.push("")
       lines.push(
-        "WARNING: Resume-monitoring is unsupported in this build; prepare may be refused by the service.",
+        "WARNING: Resume-monitoring is unsupported in this build; prepare will be refused by the service.",
       )
     }
     lines.push("")
     lines.push(
-      "Responsibility transfer keeps the same task and 3 cumulative attempts. No force or quota reset path exists.",
+      "Responsibility transfer keeps the same task and 3 cumulative attempts. No force, budget reset or model consent path exists.",
     )
     return lines
   })
@@ -269,17 +330,30 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
   const confirmLines = createMemo(() => {
     const prep = preparedView()
     if (prep === undefined) return ["Challenge prepared."]
-    return [
+    const lines: string[] = [
       `Challenge prepared for task: ${prep.taskID} (${prep.targetSessionID})`,
       `Branch: ${prep.branch}`,
       `Mode: ${prep.mode}`,
-      `Intent: ${prep.intent === "transfer-only" ? "移交监护责任但保持暂停" : "恢复监护"}`,
+      `Intent: ${prep.intent}`,
+      `Owner transfer: ${prep.oldOwnerActivation} (gen ${prep.oldGeneration}) → ${prep.newOwnerActivation}`,
+      prep.resultingWatchState === "active"
+        ? "Resulting watch state: active (supervision continues; business work is not resumed)"
+        : "Resulting watch state: paused (watch remains paused; business work is not resumed)",
+    ]
+    if (prep.branch === "parent-cascade") {
+      lines.push(`Cascade children: ${prep.childrenCount} · Source grants: ${prep.sourceGrantsCount}`)
+    }
+    if (prep.branch === "child-rebind" && prep.expectedParentVersion !== null) {
+      lines.push(`Expected parent version: v${prep.expectedParentVersion}`)
+    }
+    lines.push(
       `Terms Digest: ${prep.termsDigest}`,
-      `Review Summary: ${prep.reviewSummary.slice(0, 80)}…`,
+      `Review Summary: ${prep.reviewSummary}`,
       `Expires: ${formatWatchTime(prep.expiresAt)}`,
       "",
       "Notice: Transfer of watchdog responsibility only; does not resume business work or reset attempts.",
-    ]
+    )
+    return lines
   })
 
   return (
@@ -300,14 +374,29 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
         <>
           <text fg={colour("muted")}>{content().contextLines.join("\n")}</text>
           {content().columns.length > 0 && (
-            <text_table
-              style={tableStyle(content().columns, content().rows, props.palette())}
-            />
+            <>
+              <text fg={colour("muted")}>
+                Cascade Children (Page {childPage() + 1} of {totalChildPages()}, total {content().rows.length}):
+              </text>
+              <text_table
+                style={tableStyle(content().columns, pagedChildRows(), props.palette())}
+              />
+            </>
+          )}
+          {content().sourceColumns.length > 0 && (
+            <>
+              <text fg={colour("muted")}>
+                Source Grants (Page {sourcePage() + 1} of {totalSourcePages()}, total {content().sourceRows.length}):
+              </text>
+              <text_table
+                style={tableStyle(content().sourceColumns, pagedSourceRows(), props.palette())}
+              />
+            </>
           )}
           <text fg={colour("muted")}>
             {busy()
               ? "Working…"
-              : "c: configure · enter/r: review · esc: close"}
+              : "c: configure · enter/r: review · ←/→: page tables · esc: close"}
           </text>
           <text fg={colour(content().noteTone)}>{content().notes.join("\n")}</text>
         </>
@@ -316,10 +405,18 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
       {stage() === "configure" && (
         <>
           <text fg={colour("base")}>
+            Target identifiers:{" "}
+            {branch() === "ordinary"
+              ? `Task ID: ${props.taskID ?? "unknown"}`
+              : branch() === "parent-cascade"
+                ? `Parent Task ID: ${props.parentTaskID ?? props.taskID ?? "unknown"}`
+                : `Parent Task ID: ${props.parentTaskID ?? "unknown"} · Child Task ID: ${props.childTaskID ?? "unknown"}`}
+          </text>
+          <text fg={colour("base")}>
             Selected branch: <b>{branch()}</b> (press b to cycle: ordinary / child-rebind / parent-cascade)
           </text>
           <text fg={colour("base")}>
-            Selected mode: <b>{mode()}</b> (press tab to toggle: alert / limited-correction)
+            Selected mode: <b>{mode()}</b> (press tab/m to toggle: alert / limited-correction)
           </text>
           {mode() === "limited-correction" && (
             <text fg={colour("error")}>
@@ -330,14 +427,14 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
             Selected intent:{" "}
             <b>
               {intent() === "transfer-only"
-                ? "移交监护责任但保持暂停 (transfer-only)"
-                : "恢复监护（当前缺基线不支持） (resume-monitoring)"}
+                ? "transfer-only (preserves current watch state and attempt budget)"
+                : "resume-monitoring (unsupported in this build: missing observation baseline)"}
             </b>{" "}
-            (press i to toggle)
+            (press i/space to toggle)
           </text>
           {intent() === "resume-monitoring" && (
             <text fg={colour("error")}>
-              Notice: Resume-monitoring requires new observation baseline; this build does not support it.
+              Notice: Resume-monitoring requires verified observation baseline; this build does not support it.
             </text>
           )}
           <text fg={colour("muted")}>
@@ -349,9 +446,37 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
       {stage() === "review" && (
         <>
           <text fg={colour("base")}>{reviewLines().join("\n")}</text>
-          <text fg={colour("base")}>
-            {busy() ? "Working…" : "y: declare + prepare challenge · e: reconfigure · n: cancel"}
-          </text>
+          {content().columns.length > 0 && (
+            <>
+              <text fg={colour("muted")}>
+                Cascade Children (Page {childPage() + 1} of {totalChildPages()}, total {content().rows.length}):
+              </text>
+              <text_table
+                style={tableStyle(content().columns, pagedChildRows(), props.palette())}
+              />
+            </>
+          )}
+          {content().sourceColumns.length > 0 && (
+            <>
+              <text fg={colour("muted")}>
+                Source Grants (Page {sourcePage() + 1} of {totalSourcePages()}, total {content().sourceRows.length}):
+              </text>
+              <text_table
+                style={tableStyle(content().sourceColumns, pagedSourceRows(), props.palette())}
+              />
+            </>
+          )}
+          {!canPrepare() ? (
+            <text fg={colour("error")}>
+              Prepare is unavailable: {content().missingEvidence ?? "missing required quiescence proof or evidence"}. View is read-only. Press escape or e to return.
+            </text>
+          ) : (
+            <text fg={colour("base")}>
+              {busy()
+                ? "Working…"
+                : "y: declare + prepare challenge · e: reconfigure · ←/→: page tables · n: cancel"}
+            </text>
+          )}
         </>
       )}
 

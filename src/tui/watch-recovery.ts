@@ -14,6 +14,7 @@ import { foldSessionID } from "./view.ts"
 import { cell, formatWatchTime } from "./watch-format.ts"
 import {
   type RecoveryCascadeChildView,
+  type RecoverySourceGrantView,
   type WatchRecoveryPayload,
   WATCH_RECOVERY_UNAVAILABLE_REASON,
 } from "../watch/recovery-contract.ts"
@@ -33,6 +34,8 @@ export interface WatchRecoveryContent {
   readonly contextLines: readonly string[]
   readonly columns: readonly TableCell[]
   readonly rows: readonly (readonly TableCell[])[]
+  readonly sourceColumns: readonly TableCell[]
+  readonly sourceRows: readonly (readonly TableCell[])[]
   readonly notes: readonly string[]
   readonly noteTone: Tone
   readonly missingEvidence: string | null
@@ -49,6 +52,13 @@ export const RECOVERY_CASCADE_COLUMNS: readonly TableCell[] = [
   cell("Derived Grant", "muted"),
 ]
 
+export const RECOVERY_SOURCE_GRANT_COLUMNS: readonly TableCell[] = [
+  cell("Grant ID", "muted"),
+  cell("Version", "muted"),
+  cell("Target Session", "muted"),
+  cell("Mode", "muted"),
+]
+
 export function watchRecoveryContent(input: WatchRecoveryInput): WatchRecoveryContent {
   switch (input.state.kind) {
     case "loading":
@@ -57,6 +67,8 @@ export function watchRecoveryContent(input: WatchRecoveryInput): WatchRecoveryCo
         contextLines: ["reading the recovery view…"],
         columns: [],
         rows: [],
+        sourceColumns: [],
+        sourceRows: [],
         notes: [],
         noteTone: "muted",
         missingEvidence: null,
@@ -68,6 +80,8 @@ export function watchRecoveryContent(input: WatchRecoveryInput): WatchRecoveryCo
         contextLines: [],
         columns: [],
         rows: [],
+        sourceColumns: [],
+        sourceRows: [],
         notes: [input.state.reason],
         noteTone: "error",
         missingEvidence: null,
@@ -93,6 +107,8 @@ function payloadContent(payload: WatchRecoveryPayload, sessionID: string): Watch
       contextLines: [],
       columns: [],
       rows: [],
+      sourceColumns: [],
+      sourceRows: [],
       notes,
       noteTone: "error",
       missingEvidence: payload.missingEvidence,
@@ -114,10 +130,12 @@ function payloadContent(payload: WatchRecoveryPayload, sessionID: string): Watch
       contextLines: [`session: ${foldSessionID(sessionID)}`],
       columns: [],
       rows: [],
+      sourceColumns: [],
+      sourceRows: [],
       notes,
       noteTone: "muted",
       missingEvidence: payload.missingEvidence,
-      unavailable: false,
+      unavailable: payload.missingEvidence !== null,
     }
   }
 
@@ -130,8 +148,10 @@ function payloadContent(payload: WatchRecoveryPayload, sessionID: string): Watch
 
   const intentText =
     review.intent === "transfer-only"
-      ? "移交监护责任但保持暂停 (transfer-only)"
-      : "恢复监护（当前缺基线不支持） (resume-monitoring)"
+      ? review.resultingWatchState === "active"
+        ? "transfer-only (watch remains active for supervision; 3 cumulative attempts preserved)"
+        : "transfer-only (watch remains paused; 3 cumulative attempts preserved)"
+      : "resume-monitoring (unsupported in this build: missing observation baseline)"
 
   const contextLines: string[] = [
     `branch: ${branchTitle}`,
@@ -161,6 +181,12 @@ function payloadContent(payload: WatchRecoveryPayload, sessionID: string): Watch
     notes.push(`Missing evidence: ${payload.missingEvidence}`)
   }
 
+  if (review.resultingWatchState === "paused") {
+    notes.push("Resulting watch state: paused. Watchdog responsibility transfers; business work remains in its current state.")
+  } else if (review.resultingWatchState === "active") {
+    notes.push("Resulting watch state: active. Watchdog supervision continues under the new owner; business work is not resumed.")
+  }
+
   if (review.intent === "resume-monitoring") {
     notes.push("Resume-monitoring requires a verified new observation baseline that this build does not have.")
   }
@@ -177,14 +203,20 @@ function payloadContent(payload: WatchRecoveryPayload, sessionID: string): Watch
 
   let columns: readonly TableCell[] = []
   let rows: readonly (readonly TableCell[])[] = []
+  let sourceColumns: readonly TableCell[] = []
+  let sourceRows: readonly (readonly TableCell[])[] = []
 
   if (review.branch === "parent-cascade") {
     columns = RECOVERY_CASCADE_COLUMNS
     rows = review.children.map((child) => childRow(child))
+    if (review.sourceGrants.length > 0) {
+      sourceColumns = RECOVERY_SOURCE_GRANT_COLUMNS
+      sourceRows = review.sourceGrants.map((grant) => sourceGrantRow(grant))
+    }
     for (const child of review.children) {
       if (child.goal === null) {
         notes.push(
-          `Child ${child.taskID} goal is not readable (unauthorized or not provided). No transcript was fetched.`,
+          `Child ${child.taskID} goal is not available / hidden (not provided or not authorized). No transcript was fetched.`,
         )
       }
     }
@@ -195,21 +227,23 @@ function payloadContent(payload: WatchRecoveryPayload, sessionID: string): Watch
     contextLines,
     columns,
     rows,
+    sourceColumns,
+    sourceRows,
     notes,
     noteTone: payload.missingEvidence !== null ? "error" : "muted",
     missingEvidence: payload.missingEvidence,
-    unavailable: false,
+    unavailable: payload.missingEvidence !== null || !payload.ok,
   }
 }
 
-function childRow(child: RecoveryCascadeChildView): readonly TableCell[] {
+export function childRow(child: RecoveryCascadeChildView): readonly TableCell[] {
   const goalCell =
     child.goal === null
-      ? cell("(unauthorized / hidden)", "muted")
+      ? cell("(not available / hidden)", "muted")
       : cell(child.goal, "base")
 
   const quiescence =
-    child.stopClosedAt > 0
+    child.stopClosedAt >= 0
       ? `closed ${formatWatchTime(child.stopClosedAt)}`
       : "not closed"
 
@@ -228,3 +262,13 @@ function childRow(child: RecoveryCascadeChildView): readonly TableCell[] {
     cell(derived, "muted"),
   ]
 }
+
+export function sourceGrantRow(grant: RecoverySourceGrantView): readonly TableCell[] {
+  return [
+    cell(grant.grantID, "base"),
+    cell(`v${grant.version}`, "muted"),
+    cell(foldSessionID(grant.targetSessionID), "base"),
+    cell(grant.mode, "muted"),
+  ]
+}
+

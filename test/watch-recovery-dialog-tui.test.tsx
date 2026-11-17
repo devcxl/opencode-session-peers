@@ -144,6 +144,7 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
       missingEvidence: "executor stop proof missing",
       review: mockReview({
         intent: "transfer-only",
+        resultingWatchState: "paused",
         mode: "alert",
       }),
     })
@@ -152,7 +153,7 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
     const frame = text()
 
     expect(frame).toContain("Session watch — responsibility recovery")
-    expect(frame).toContain("移交监护责任但保持暂停")
+    expect(frame).toContain("transfer-only")
     expect(frame).toContain("Missing evidence: executor stop proof missing")
     expect(frame).toContain("c: configure")
   })
@@ -172,8 +173,7 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
     const frame = text()
 
     expect(frame).toContain("parent cascade transfer")
-    expect(frame).toContain("unauthorized")
-    expect(frame).toContain("hidden")
+    expect(frame).toContain("not available / hidden")
     expect(frame).toContain("Authorized child")
     expect(frame).toContain("task")
   })
@@ -197,6 +197,9 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
       termsDigest: "digest-terms-999",
       reviewSummary: WATCH_RECOVERY_TERMS,
       expiresAt: 5_000,
+      resultingWatchState: "paused",
+      children: [],
+      sourceGrants: [],
       childrenCount: 0,
       sourceGrantsCount: 0,
     }
@@ -220,7 +223,7 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
 
     let frame = text()
     expect(frame).toContain("configure recovery parameters")
-    expect(frame).toContain("移交监护责任但保持暂停")
+    expect(frame).toContain("transfer-only")
 
     // Press Enter to enter review stage
     setup.mockInput.pressEnter()
@@ -276,5 +279,88 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
     // Stage must have been reset to undefined / inspect
     expect(text()).not.toContain("configure recovery parameters")
     expect(text()).toContain("Session watch — responsibility recovery")
+  })
+
+  test("small terminal paginates children and source grants with keyboard arrows", async () => {
+    // Generate 12 children (more than small page size of 3-4)
+    const children: RecoveryCascadeChildView[] = []
+    for (let i = 1; i <= 12; i++) {
+      children.push(
+        mockChild({
+          taskID: `task_child_${i.toString().padStart(2, "0")}`,
+          targetSessionID: `ses_child_${i.toString().padStart(2, "0")}`,
+          goal: `Child work item ${i}`,
+        }),
+      )
+    }
+
+    const payload = mockPayload({
+      review: mockReview({
+        branch: "parent-cascade",
+        children,
+        sourceGrants: [
+          { grantID: "grant_01", version: 1, targetSessionID: "ses_child_01", mode: "alert" },
+          { grantID: "grant_02", version: 1, targetSessionID: "ses_child_02", mode: "alert" },
+        ],
+      }),
+    })
+
+    // Height 50 terminal
+    const { setup, text } = await renderRecoveryDialog(
+      { kind: "payload", payload },
+      { height: 50 },
+    )
+
+    let frame = text()
+    expect(frame).toContain("Cascade Children (Page 1 of")
+    expect(frame).toContain("Source Grants (Page 1 of")
+    expect(frame).toContain("Child work item")
+
+    // Press right arrow to page to page 2
+    setup.mockInput.pressArrow("right")
+    await setup.flush()
+
+    frame = text()
+    expect(frame).toContain("Cascade Children (Page 2 of")
+
+    // Press left arrow to page back to page 1
+    setup.mockInput.pressArrow("left")
+    await setup.flush()
+
+    frame = text()
+    expect(frame).toContain("Cascade Children (Page 1 of")
+    expect(frame).toContain("Child work item")
+  })
+
+  test("missing evidence disables prepare in review stage", async () => {
+    let prepareCalls = 0
+    const payload = mockPayload({
+      missingEvidence: "executor stop proof missing on disk",
+    })
+
+    const { setup, text } = await renderRecoveryDialog(
+      { kind: "payload", payload },
+      {
+        onPrepare: async () => {
+          prepareCalls += 1
+          return undefined
+        },
+      },
+    )
+
+    // Enter review stage via 'r'
+    setup.mockInput.pressKey("r")
+    await setup.flush()
+
+    const frame = text()
+    expect(frame).toContain("recovery review")
+    expect(frame).toContain("Prepare is unavailable")
+    expect(frame).toContain("executor stop proof missing on disk")
+
+    // Pressing 'y' must NOT trigger prepare
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+
+    expect(prepareCalls).toBe(0)
   })
 })

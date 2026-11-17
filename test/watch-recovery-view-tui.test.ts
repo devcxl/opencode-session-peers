@@ -137,9 +137,27 @@ describe("watchRecoveryContent view generation", () => {
     })
     expect(content.title).toBe("Session watch — responsibility recovery")
     expect(content.contextLines.some((l) => l.includes("branch: ordinary transfer"))).toBe(true)
-    expect(content.contextLines.some((l) => l.includes("移交监护责任但保持暂停 (transfer-only)"))).toBe(true)
+    expect(content.contextLines.some((l) => l.includes("transfer-only (watch remains paused"))).toBe(true)
     expect(content.contextLines.some((l) => l.includes("mode: alert"))).toBe(true)
     expect(content.notes.some((n) => n.includes("3 cumulative attempts"))).toBe(true)
+    expect(content.notes.some((n) => n.includes("Resulting watch state: paused"))).toBe(true)
+  })
+
+  test("ordinary branch with active task clearly reflects watch remains active for supervision", () => {
+    const payload = mockPayload({
+      review: mockReview({
+        branch: "ordinary",
+        intent: "transfer-only",
+        resultingWatchState: "active",
+        mode: "alert",
+      }),
+    })
+    const content = watchRecoveryContent({
+      state: { kind: "payload", payload },
+      sessionID: SELF,
+    })
+    expect(content.contextLines.some((l) => l.includes("transfer-only (watch remains active for supervision"))).toBe(true)
+    expect(content.notes.some((n) => n.includes("Resulting watch state: active"))).toBe(true)
   })
 
   test("resume-monitoring shows clear notice that it is unsupported due to missing baseline", () => {
@@ -154,7 +172,7 @@ describe("watchRecoveryContent view generation", () => {
       state: { kind: "payload", payload },
       sessionID: SELF,
     })
-    expect(content.contextLines.some((l) => l.includes("恢复监护（当前缺基线不支持）"))).toBe(true)
+    expect(content.contextLines.some((l) => l.includes("resume-monitoring (unsupported in this build"))).toBe(true)
   })
 
   test("parent-cascade shows children table and never guesses or leaks goal when goal is null", () => {
@@ -177,9 +195,9 @@ describe("watchRecoveryContent view generation", () => {
     expect(content.columns).toEqual(RECOVERY_CASCADE_COLUMNS)
     expect(content.rows).toHaveLength(2)
 
-    // First child: goal is null -> must be explicitly "(unauthorized / hidden)", not empty string
+    // First child: goal is null -> must be explicitly "(not available / hidden)", not empty string
     const row1 = content.rows[0]!
-    expect(row1[1]!.text).toBe("(unauthorized / hidden)")
+    expect(row1[1]!.text).toBe("(not available / hidden)")
     expect(row1[1]!.text).not.toBe("")
 
     // Second child: goal is present
@@ -188,7 +206,7 @@ describe("watchRecoveryContent view generation", () => {
 
     // Context lines note cascade count
     expect(content.contextLines.some((l) => l.includes("children: 2"))).toBe(true)
-    expect(content.notes.some((n) => n.includes("Child task_c1 goal is not readable"))).toBe(true)
+    expect(content.notes.some((n) => n.includes("Child task_c1 goal is not available / hidden"))).toBe(true)
   })
 
   test("child-rebind shows parent and child relationship and derived grant details", () => {
