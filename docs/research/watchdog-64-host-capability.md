@@ -1,7 +1,8 @@
 # #64 host capability: minimal session observation journal
 
 Status: host-source candidate only. No production plugin whitelist, live service,
-or default persistence change is included.
+or default persistence change is included. A read-only probe harness is
+prepared but **not run**; see “Read-only observation probe” below.
 
 ## Decision
 
@@ -103,6 +104,139 @@ observation-only payload union member:
 This is not a fabricated `session.inbox.enqueued` payload. Backend typed
 adapters must recognize `Event.Payload | JournalEvent`; snapshot `coverage.inbox`
 is `"exact"` only under the writer/version/head checks above, otherwise `"live"`.
+
+## Candidate artifact (parent build evidence)
+
+The parent built this source at `cf75a9a` and ran the root canonical check
+(`lint` 510 warnings / 0 errors, `typecheck` 35/35, 12 files, 458 pass / 0 fail
+/ 2010 expects). The probe is pinned to that one artifact:
+
+- path:
+  `.host-source/packages/cli/dist-watchdog-lifecycle-cf75a9a/cli-linux-x64/bin/opencode`
+  (absolute under the `watchdog-64-host-verification` worktree)
+- version: `opencode v2.3.0-watchdog-lifecycle.1`
+- channel: `watchdog-lifecycle` (database filename `opencode-watchdog-lifecycle.db`)
+- SHA-256: `2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`
+
+The custom `dist-watchdog-lifecycle-cf75a9a` outdir was deliberate; the default
+`dist/` and the older `location.1` artifact/source are untouched. **A successful
+build is not tuple support**: no production whitelist, resume or limited wire is
+implied.
+
+## Read-only observation probe
+
+`scripts/research/watchdog-64/run-probe.ts` is a guarded plan asset that loads a
+controlled project plugin through the real `ctx.session.observe` of that artifact.
+It does not send a model prompt. The default `core` run prepares no model
+request; the optional `journal` run admits one real user input with
+`resume:false` and never wakes execution.
+
+Run only after the parent reads this checkpoint and authorizes a serve:
+
+```sh
+TMPDIR=/tmp WATCH64_PROBE_CONFIRM=1 bun scripts/research/watchdog-64/run-probe.ts
+# optional inbox rows (still no model request):
+TMPDIR=/tmp WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=all \
+  bun scripts/research/watchdog-64/run-probe.ts
+```
+
+`WATCH64_PROBE_CONFIRM=1` is the only switch that can start a service.
+`WATCH64_OPENCODE_BIN` may override the path only with an absolute path whose
+SHA-256 still matches; `WATCH64_KEEP_SCRATCH=1` keeps the scratch tree.
+
+The probe checks the artifact path, SHA-256 and `--version` before boot. It then
+starts a plain `opencode serve` with a fresh scratch root under
+`$TMPDIR/opencode/watchdog-64-observation-*`, fresh HOME/TMPDIR and all four XDG
+directories, a random loopback port and a random throwaway password. The child
+environment is an allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ`
+plus the probe log path): no `OPENCODE_*`, provider credentials, watch-state
+override or user config. It never reads `auth.json`, never discovers or restarts
+the live service, and hashes the live `service.json` before and after.
+
+Expected resources:
+
+- scratch root: `$TMPDIR/opencode/watchdog-64-observation-XXXX/`
+- database: `<scratch>/session-peers-harness-observation/data/opencode/opencode-watchdog-lifecycle.db`
+- probe log: `<scratch>/session-peers-harness-observation/probe.jsonl`
+- server log: `<scratch>/session-peers-harness-observation/server.log`
+
+Every started server is stopped in `finally` (SIGTERM, then SIGKILL, then a port
+check). On success the scratch tree is removed unless `WATCH64_KEEP_SCRATCH=1`;
+on failure it is retained for diagnosis and its path is printed. The harness DB
+sentinel is read-only (`query_only`) and is used only to verify journal columns,
+rows, head and post-delete survival; the in-host probe plugin never opens the
+database.
+
+### Covered by `core` (zero prompt)
+
+- contract 1, boot and incarnation, read-only location, idle execution, empty
+  forms, null retry, empty inbox;
+- `snapshot.inbox.cursor` equals `event_sequence latest + 1` and
+  `snapshot.inbox.ordinal` equals the journal head + 1;
+- `coverage.inbox = exact` under the stock `events.persist=false` configuration;
+- journal tables have exactly the metadata column allowlist (any payload column
+  fails the probe);
+- real `session.execution.started` / `succeeded` transition events from the
+  immediate move wake (no eligible input, so no model request is prepared);
+- `session-missing` and `cross-location` fail closed, while the same Session is
+  available at its owning location;
+- `session.moved` and `session.deleted` barriers plus their journal rows; deleting
+  a Session leaves its journal history intact and a new observe reports
+  `session-missing`;
+- close before iteration, idempotent close, abort after start, and
+  iterator `return()` after the first real event;
+- location eviction disposes the plugin and a reload reports a new incarnation;
+  a process restart reports a new boot and a cold existing idle Session still
+  baselines exactly;
+- the live service registry digest is unchanged.
+
+### Covered by `journal` (opt-in, `resume:false`)
+
+- one real user admission; enqueue, delivery-change (steer -> queue) and cancel
+  journal rows are ordered and metadata-exact;
+- the observed journal event, persisted row and head agree; inbox is empty after
+  cancel; a later snapshot reports the advanced ordinal and cursor;
+- no prompt/input sentinel appears in observed events, journal rows or the probe
+  log.
+
+### Not covered
+
+- form pending/clear: this probe has no public host entry that creates a form
+  without a tool turn;
+- the `deliver` journal operation, model-work transitions, execution
+  `starting`/`running`/`suspended`, and retry: require a real turn, a provider
+  failure or the deterministic stub;
+- permission asks: no public probe entry;
+- the full session-peers plugin closed loop, #61/#63 integration and UI;
+- production whitelist, tuple support, the live/default service and a stable
+  release channel;
+- power-loss/exactly-once, GC/retention and multi-process concurrency;
+- an internal transition-subscriber count: the plugin context exposes none, so
+  close/abort/return leak-freedom is behavioural plus location-disposal
+  evidence, not a counter;
+- aborting while host initialization is blocked: only the public adapter's
+  pre-aborted and post-start abort paths are observed.
+
+### Checkpoint status and residual risk
+
+This checkpoint contains the harness, the controlled plugin and pure tests only.
+**The harness has not been run; no serve has been started.** The parent must
+read the isolation plan and authorize the run. Independent advisor review was
+not available (quota 429), so no independent-review pass is claimed.
+
+Residual risks to check on the first authorized run: `debug.location.evict`
+must exist in this artifact and must actually dispose the location; removing the
+disposable source project for the immediate move path may race a location
+watcher; plugin cleanup must run on SIGTERM for the stop checks; and the
+move wake legitimately starts an input-free drain (no model request), which the
+report distinguishes from a prompt.
+
+Targeted checks:
+
+```sh
+bun test test/watchdog-64-observation-probe.test.ts
+bunx tsc --noEmit
+```
 
 ## Known limits
 
