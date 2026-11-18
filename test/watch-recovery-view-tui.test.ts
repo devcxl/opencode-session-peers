@@ -229,4 +229,36 @@ describe("watchRecoveryContent view generation", () => {
     expect(content.contextLines.some((l) => l.includes("parent task: task_p01 (v5)"))).toBe(true)
     expect(content.contextLines.some((l) => l.includes("child task: task_c01 (v3)"))).toBe(true)
   })
+
+  test("quiescence distinguishes stopClosedAt null (no closure proof) from 0 (valid epoch)", () => {
+    const childNullStop = mockChild({ taskID: "c_null_stop", stopClosedAt: null })
+    const childZeroStop = mockChild({ taskID: "c_zero_stop", stopClosedAt: 0 })
+    const payload = mockPayload({
+      review: mockReview({
+        branch: "parent-cascade",
+        children: [childNullStop, childZeroStop],
+      }),
+    })
+    const content = watchRecoveryContent({
+      state: { kind: "payload", payload },
+      sessionID: SELF,
+    })
+    const rowNull = content.rows[0]!
+    const rowZero = content.rows[1]!
+    expect(rowNull[4]!.text).toBe("no closure proof")
+    expect(rowZero[4]!.text).toContain("closed 1970-01-01")
+  })
+
+  test("review with goal === null renders goal as (not available / hidden)", () => {
+    const payload = mockPayload({
+      review: mockReview({
+        goal: null,
+      }),
+    })
+    const content = watchRecoveryContent({
+      state: { kind: "payload", payload },
+      sessionID: SELF,
+    })
+    expect(content.contextLines.some((l) => l.includes("goal: (not available / hidden)"))).toBe(true)
+  })
 })

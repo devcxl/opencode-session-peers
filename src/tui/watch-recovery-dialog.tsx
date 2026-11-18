@@ -29,6 +29,7 @@ import {
   WATCH_PARENT_CASCADE_TERMS,
 } from "../watch/delegation-recovery.ts"
 import { colourFor, tableStyle } from "./table.ts"
+import { foldSessionID } from "./view.ts"
 import {
   childRow,
   sourceGrantRow,
@@ -48,6 +49,7 @@ export interface WatchRecoveryDialogProps {
   readonly childTaskID?: string | undefined
   readonly taskVersion: number | undefined | (() => number | undefined)
   readonly parentVersion?: number | undefined | (() => number | undefined)
+  readonly feedRevision?: () => number
   readonly initialBranch?: RecoveryBranch
   readonly initialMode?: WatchMode
   readonly initialIntent?: RecoveryIntent
@@ -65,7 +67,7 @@ type RecoveryStage = "inspect" | "configure" | "review" | "confirm"
 
 export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Element {
   const [stage, setStage] = createSignal<RecoveryStage>("inspect")
-  const [branch, setBranch] = createSignal<RecoveryBranch>(props.initialBranch ?? "ordinary")
+  const branch = () => props.initialBranch ?? "ordinary"
   const [mode, setMode] = createSignal<WatchMode>(props.initialMode ?? "alert")
   const [intent, setIntent] = createSignal<RecoveryIntent>(props.initialIntent ?? "transfer-only")
   const [preparedView, setPreparedView] = createSignal<PreparedRecoveryChallengeSafeView | undefined>()
@@ -90,14 +92,17 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
 
   let observedTaskVersion = currentTaskVersion()
   let observedParentVersion = currentParentVersion()
+  let observedRevision = props.feedRevision ? props.feedRevision() : 0
 
-  // Version drift: if task or parent version changes, invalidate active stage and cancel
+  // Feed revision, task or parent version changes invalidate active stage and cancel
   createEffect(() => {
     const tv = currentTaskVersion()
     const pv = currentParentVersion()
-    const changed = tv !== observedTaskVersion || pv !== observedParentVersion
+    const rev = props.feedRevision ? props.feedRevision() : 0
+    const changed = tv !== observedTaskVersion || pv !== observedParentVersion || rev !== observedRevision
     observedTaskVersion = tv
     observedParentVersion = pv
+    observedRevision = rev
 
     if (changed && stage() !== "inspect") {
       setStage("inspect")
@@ -250,17 +255,6 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
         return
       }
       if (key.name === "b") {
-        const hasCascadeTarget = Boolean(props.parentTaskID ?? props.taskID)
-        const hasRebindTarget = Boolean(props.parentTaskID && props.childTaskID)
-
-        const candidates: RecoveryBranch[] = ["ordinary"]
-        if (hasCascadeTarget) candidates.push("parent-cascade")
-        if (hasRebindTarget) candidates.push("child-rebind")
-
-        const idx = candidates.indexOf(branch())
-        const nextBranch = candidates[(idx + 1) % candidates.length] ?? "ordinary"
-        setBranch(nextBranch)
-        props.onBranchChange?.(nextBranch)
         return
       }
       if (key.name === "tab" || key.name === "m") {
@@ -297,14 +291,26 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
         props.onCancel?.()
         return
       }
+      if (key.name === "tab") {
+        if (content().sourceColumns.length > 0) {
+          setTableTab((t) => (t === "children" ? "sources" : "children"))
+        }
+        return
+      }
       if (key.name === "left" || key.name === "pageup" || key.name === "h") {
-        setChildPage((p) => Math.max(0, p - 1))
-        setSourcePage((p) => Math.max(0, p - 1))
+        if (tableTab() === "children") {
+          setChildPage((p) => Math.max(0, p - 1))
+        } else {
+          setSourcePage((p) => Math.max(0, p - 1))
+        }
         return
       }
       if (key.name === "right" || key.name === "pagedown" || key.name === "l") {
-        setChildPage((p) => Math.min(totalChildPages() - 1, p + 1))
-        setSourcePage((p) => Math.min(totalSourcePages() - 1, p + 1))
+        if (tableTab() === "children") {
+          setChildPage((p) => Math.min(totalChildPages() - 1, p + 1))
+        } else {
+          setSourcePage((p) => Math.min(totalSourcePages() - 1, p + 1))
+        }
         return
       }
       return
@@ -358,16 +364,24 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
   })
 
   const reviewLines = createMemo(() => {
+    const s = props.state()
+    const rev = s.kind === "payload" ? s.payload.review : null
+    const actualTarget = rev?.targetSessionID ?? props.sessionID
     const lines: string[] = []
     lines.push(`Branch: ${branch()}`)
-    lines.push(`Target session: ${props.sessionID}`)
-    lines.push(`Task ID: ${props.taskID ?? "unknown"}`)
+    lines.push(`Caller session: ${foldSessionID(props.sessionID)} (this session)`)
+    lines.push(`Target session: ${foldSessionID(actualTarget)}`)
     if (branch() === "child-rebind") {
-      lines.push(`Parent task: ${props.parentTaskID ?? "unknown"}`)
-      lines.push(`Child task: ${props.childTaskID ?? "unknown"}`)
+      lines.push(`Parent task: ${rev?.parentTaskID ?? props.parentTaskID ?? "unknown"}`)
+      lines.push(`Child task (main): ${rev?.childTaskID ?? props.childTaskID ?? "unknown"}`)
     } else if (branch() === "parent-cascade") {
-      lines.push(`Parent task: ${props.parentTaskID ?? props.taskID ?? "unknown"}`)
+      lines.push(`Parent task (main): ${rev?.parentTaskID ?? props.parentTaskID ?? props.taskID ?? "unknown"}`)
+    } else {
+      lines.push(`Task ID (main): ${props.taskID ?? (rev?.targetSessionID ? props.taskID : "unknown") ?? "unknown"}`)
     }
+    const freshGoal =
+      rev?.goal !== null && rev?.goal !== undefined ? rev.goal : "(not available / hidden)"
+    lines.push(`Goal: ${freshGoal}`)
     lines.push(
       intent() === "transfer-only"
         ? "Intent: transfer-only (preserves current watch state and 3 cumulative attempts budget)"
@@ -400,15 +414,14 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
   const confirmLines = createMemo(() => {
     const prep = preparedView()
     if (prep === undefined) return ["Challenge prepared."]
+    const isSmall = dimensions().height <= 38
     const lines: string[] = [
-      `Challenge prepared for task: ${prep.taskID} (${prep.targetSessionID})`,
-      `Branch: ${prep.branch}`,
-      `Mode: ${prep.mode}`,
-      `Intent: ${prep.intent}`,
+      `Challenge prepared for task: ${prep.taskID} (${foldSessionID(prep.targetSessionID)})`,
+      `Branch: ${prep.branch} · Mode: ${prep.mode} · Intent: ${prep.intent}`,
       `Owner transfer: ${prep.oldOwnerActivation} (gen ${prep.oldGeneration}) → ${prep.newOwnerActivation}`,
       prep.resultingWatchState === "active"
-        ? "Resulting watch state: active (supervision continues; business work is not resumed)"
-        : "Resulting watch state: paused (watch remains paused; business work is not resumed)",
+        ? "State: active (supervision continues; business work not resumed)"
+        : "State: paused (watch remains paused; business work not resumed)",
     ]
     if (prep.branch === "parent-cascade") {
       lines.push(`Cascade children: ${prep.childrenCount} · Source grants: ${prep.sourceGrantsCount}`)
@@ -416,13 +429,17 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
     if (prep.branch === "child-rebind" && prep.expectedParentVersion !== null) {
       lines.push(`Expected parent version: v${prep.expectedParentVersion}`)
     }
+    if (!isSmall) {
+      lines.push(`Review Summary: ${prep.reviewSummary}`)
+    }
     lines.push(
-      `Terms Digest: ${prep.termsDigest}`,
-      `Review Summary: ${prep.reviewSummary}`,
-      `Expires: ${formatWatchTime(prep.expiresAt)}`,
-      "",
-      "Notice: Transfer of watchdog responsibility only; does not resume business work or reset attempts.",
+      `Terms Digest: ${prep.termsDigest} · Expires: ${formatWatchTime(prep.expiresAt)}`,
     )
+    if (!isSmall) {
+      lines.push(
+        "Notice: Transfer of watchdog responsibility only; does not resume business work or reset attempts.",
+      )
+    }
     return lines
   })
 
@@ -483,18 +500,11 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
                 : `Parent Task ID: ${props.parentTaskID ?? "unknown"} · Child Task ID: ${props.childTaskID ?? "unknown"}`}
           </text>
           <text fg={colour("base")}>
-            Selected branch: <b>{branch()}</b> (press b to cycle allowed branches)
+            Selected branch: <b>{branch()}</b>
           </text>
-          {(!props.parentTaskID && !props.taskID) && (
-            <text fg={colour("muted")}>
-              Parent cascade requires parentTaskID. Run: /peers-watch recovery cascade &lt;parentTaskID&gt;
-            </text>
-          )}
-          {(!props.parentTaskID || !props.childTaskID) && (
-            <text fg={colour("muted")}>
-              Child rebind requires parent and child IDs. Run: /peers-watch recovery child-rebind &lt;parentTaskID&gt; &lt;childTaskID&gt;
-            </text>
-          )}
+          <text fg={colour("muted")}>
+            Branch is locked to current targets. To switch branch, close and use slash command: /peers-watch recovery &lt;ordinary | cascade | child-rebind&gt;
+          </text>
           <text fg={colour("base")}>
             Selected mode: <b>{mode()}</b> (press tab/m to toggle: alert / limited-correction)
           </text>

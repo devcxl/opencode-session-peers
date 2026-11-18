@@ -173,7 +173,10 @@ function payloadContent(payload: WatchRecoveryPayload, sessionID: string): Watch
       `source grants: ${review.sourceGrants.length}`,
     )
   } else {
-    contextLines.push(`task: v${review.expectedTaskVersion}`)
+    contextLines.push(
+      `task: v${review.expectedTaskVersion}`,
+      `goal: ${review.goal !== null ? review.goal : "(not available / hidden)"}`,
+    )
   }
 
   const notes: string[] = []
@@ -243,9 +246,9 @@ export function childRow(child: RecoveryCascadeChildView): readonly TableCell[] 
       : cell(child.goal, "base")
 
   const quiescence =
-    child.stopClosedAt >= 0
-      ? `closed ${formatWatchTime(child.stopClosedAt)}`
-      : "not closed"
+    child.stopClosedAt === null
+      ? "no closure proof"
+      : `closed ${formatWatchTime(child.stopClosedAt)}`
 
   const derived =
     child.derivedGrantID !== null

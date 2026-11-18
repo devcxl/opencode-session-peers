@@ -104,6 +104,7 @@ async function renderRecoveryDialog(
     readonly childTaskID?: string
     readonly taskVersion?: number | (() => number | undefined)
     readonly parentVersion?: number | (() => number | undefined)
+    readonly feedRevision?: () => number
     readonly initialBranch?: "ordinary" | "child-rebind" | "parent-cascade"
     readonly initialMode?: "alert" | "limited-correction"
     readonly initialIntent?: "transfer-only" | "resume-monitoring"
@@ -124,6 +125,7 @@ async function renderRecoveryDialog(
         childTaskID={options.childTaskID}
         taskVersion={options.taskVersion ?? 3}
         parentVersion={options.parentVersion}
+        feedRevision={options.feedRevision}
         palette={() => palette}
         initialBranch={options.initialBranch}
         initialMode={options.initialMode}
@@ -237,6 +239,9 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
 
     frame = text()
     expect(frame).toContain("recovery review")
+    expect(frame).toContain("Caller session:")
+    expect(frame).toContain("Target session:")
+    expect(frame).toContain("Goal:")
     expect(frame).toContain(WATCH_RECOVERY_TERMS.slice(0, 40))
 
     // Press 'y' to prepare challenge
@@ -426,7 +431,9 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
 
     let frame = text()
     expect(frame).toContain("configure recovery parameters")
-    expect(frame).toContain("/peers-watch recovery child-rebind")
+    expect(frame).toContain("/peers-watch recovery")
+    expect(frame).toContain("child-")
+    expect(frame).toContain("rebind")
 
     // Press 'b' to cycle branch
     setup.mockInput.pressKey("b")
@@ -491,7 +498,7 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
     const { setup, text } = await renderRecoveryDialog(
       { kind: "payload", payload },
       {
-        height: 45,
+        height: 35,
         initialBranch: "parent-cascade",
         parentTaskID: "task_parent_01",
         onPrepare: async () => safePrepared,
@@ -506,9 +513,12 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
     expect(frame).toContain("total 64")
 
     // Page right arrow in inspect stage to the last page of children
-    for (let p = 0; p < 15; p++) setup.mockInput.pressArrow("right")
+    for (let p = 0; p < 20; p++) setup.mockInput.pressArrow("right")
     await setup.flush()
-    expect(text()).toContain("Page 10 of 10")
+    frame = text()
+    expect(frame).toContain("total 64")
+    expect(frame).toContain("Page 16 of 16")
+    expect(frame).toContain("…c_64")
 
     // Enter review stage
     setup.mockInput.pressKey("r")
@@ -534,16 +544,46 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
     expect(frame).toContain("total 64")
 
     // Page right arrow in confirm stage to last page of sources
-    for (let p = 0; p < 15; p++) setup.mockInput.pressArrow("right")
+    for (let p = 0; p < 20; p++) setup.mockInput.pressArrow("right")
     await setup.flush()
 
     frame = text()
-    expect(frame).toContain("Page 10 of 10")
+    expect(frame).toContain("grant_64")
 
-    // Confirm button is accessible and works on last page
+    // Confirm button is visible on screen in height 35 terminal and works
+    expect(frame).toContain("y: confirm transfer")
     setup.mockInput.pressKey("y")
     await setup.flush()
 
     expect(confirmCalls).toBe(1)
+  })
+
+  test("feed revision change resets review stage to inspect and clears prepared challenge", async () => {
+    let cancelCalls = 0
+    const [rev, setRev] = createSignal(1)
+
+    const { setup, text } = await renderRecoveryDialog(
+      { kind: "payload", payload: mockPayload() },
+      {
+        feedRevision: () => rev(),
+        onCancel: () => {
+          cancelCalls += 1
+        },
+      },
+    )
+
+    // Enter review stage via 'r'
+    setup.mockInput.pressKey("r")
+    await setup.flush()
+
+    expect(text()).toContain("recovery review")
+
+    // Feed revision updates (e.g. source grant version changed on server or watchChanged fired)
+    setRev(2)
+    await setup.flush()
+
+    expect(cancelCalls).toBeGreaterThanOrEqual(1)
+    expect(text()).not.toContain("recovery review")
+    expect(text()).toContain("Session watch — responsibility recovery")
   })
 })
