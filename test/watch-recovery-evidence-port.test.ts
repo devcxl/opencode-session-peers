@@ -53,7 +53,7 @@ function harness(permissionsPending = false) {
   if (host.sessionObservation === undefined) throw new Error("missing fake observation port")
   return {
     options: {
-      runtime: { ...host.runtime, platform: "linux", arch: "x64" },
+      runtime: { ...host.runtime, appName: "cli", platform: "linux", arch: "x64" },
       source: {
         observation: host.sessionObservation,
         permissions: host.permissions,
@@ -81,9 +81,10 @@ describe("recovery evidence runtime gate", () => {
 
   test("the source-level candidate factory requires exact runtime and a real port", () => {
     const h = harness()
-    const candidate = recoveryEvidencePortWithVerifiedTuples([`${CANDIDATE}/linux/x64`])
+    const candidate = recoveryEvidencePortWithVerifiedTuples([`cli/${CANDIDATE}/linux/x64`])
     for (const runtime of [
       { ...h.options.runtime, appName: "other" },
+      { ...h.options.runtime, appName: "opencode" },
       { ...h.options.runtime, appVersion: `${CANDIDATE}-other` },
       { ...h.options.runtime, platform: "darwin" },
       { ...h.options.runtime, arch: "arm64" },
@@ -91,12 +92,14 @@ describe("recovery evidence runtime gate", () => {
       expect(candidate({ ...h.options, runtime })).toBeUndefined()
     }
     expect(candidate({ ...h.options, source: undefined })).toBeUndefined()
+    expect(recoveryEvidencePortWithVerifiedTuples([`${CANDIDATE}/linux/x64`])(h.options))
+      .toBeUndefined()
     expect(h.counts()).toEqual({ opens: 0, closes: 0 })
   })
 
   test("an isolated candidate uses the real adapter and fresh collector on every call", async () => {
     const h = harness()
-    const candidate = recoveryEvidencePortWithVerifiedTuples([`${CANDIDATE}/linux/x64`])
+    const candidate = recoveryEvidencePortWithVerifiedTuples([`cli/${CANDIDATE}/linux/x64`])
     const port = candidate(h.options)
     if (port === undefined) throw new Error("candidate port missing")
     for (let call = 0; call < 2; call += 1) {

@@ -9,7 +9,8 @@ import {
   type RecoveryEvidenceSource,
 } from "./recovery-evidence.ts"
 
-// Empty until the complete isolated recovery observation protocol is accepted.
+// Exact appName/version/platform/architecture identities. Empty until the
+// complete isolated recovery observation protocol is accepted.
 const VERIFIED_OBSERVATION_TUPLES: readonly string[] = []
 
 interface EvidencePortOptions {
@@ -42,8 +43,7 @@ function build(options: EvidencePortOptions, verified: readonly string[]): Evide
   const { runtime, source } = options
   if (
     source === undefined ||
-    runtime.appName !== "opencode" ||
-    !verified.includes(`${runtime.appVersion}/${runtime.platform}/${runtime.arch}`)
+    !verified.includes(`${runtime.appName}/${runtime.appVersion}/${runtime.platform}/${runtime.arch}`)
   ) return undefined
 
   return ({ sessionID }) => collectRecoveryEvidence(
