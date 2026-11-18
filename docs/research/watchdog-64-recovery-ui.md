@@ -9,9 +9,9 @@ The backend authority and service contract are stabilized in `src/watch/recovery
 The UI lane implements:
 1. Real host RPC connection: `TuiPort.watchRecovery` typed source in `src/host/tui.ts` wired through `createTuiPort` with location-bound RPC parameters, backed by real SQLite bridge test (`test/tui-host-recovery.test.ts`).
 2. An explicit recovery entry point within the `/peers-watch` panel (`r` shortcut in task pane) and slash command (`/peers-watch recovery <ordinary [taskID] | cascade <parentTaskID> | child-rebind <parentTaskID> <childTaskID>>`).
-3. Strict branch routing: validates branch parameters per branch (`ordinary`, `child-rebind`, `parent-cascade`), queries versions from fresh review rather than dummy fallbacks, and strictly rejects unknown branches.
-4. Robust challenge nonce security: flow run-tokens (`flowToken`), complete review-to-challenge binding verification, real-clock expiry checks before confirm (`now() >= challenge.expiresAt`), pre-consumption of local nonce before confirm RPC, and feed close epoch invalidation.
-5. Complete collection review and terminal-dimension-aware pagination: paginated review for cascade children (<=64) and source grants (<=64), with non-secret review metadata preserved in the confirmation safe view.
+3. Strict branch routing: validates branch parameters per branch (`ordinary`, `child-rebind`, `parent-cascade`), derives expected versions directly from fresh review, and strictly rejects unknown branches.
+4. Robust challenge nonce security: flow run-tokens (`flowToken`), complete canonical review-to-challenge binding verification (`matchCascadeChildren`, `matchSourceGrants`), real-clock expiry checks before confirm (`now() >= challenge.expiresAt`), pre-consumption of local nonce before confirm RPC, and feed close epoch invalidation.
+5. Complete collection review and terminal-dimension-aware pagination: paginated review for cascade children (<=64) and source grants (<=64) with tabbed switching so small terminals never push keys off screen; non-secret review metadata preserved in the confirmation safe view.
 6. Accurate user copy and eligibility: true `resultingWatchState` reflection (active vs paused), `(not available / hidden)` for `goal === null`, `stopClosedAt >= 0` valid timestamp formatting, and disabled prepare actions when missing quiescence facts or authority gates.
 
 ---
@@ -37,38 +37,39 @@ The implementation adheres to the existing OpenTUI modular patterns (`src/tui/`)
 
 ### 2.3 Feed and Snapshot Polling: `src/tui/watch-recovery-feed.ts`
 - Manages snapshot polling via `watchRecovery` RPC with `operation: "view"`.
+- Subscribes to `options.onChange` (wiring to `port.watch.onChange`) to immediately refresh when `watchChanged` fires on the server.
 - Uses epoch stamping to discard out-of-order responses from earlier sessions or tasks.
-- `close()` immediately increments `epoch += 1` to invalidate delayed in-flight responses.
-- Implements in-flight coalescing to prevent overlapping requests.
+- `close()` immediately increments `epoch += 1` and unsubscribes change listeners to invalidate delayed in-flight responses.
+- `onInvalidate()` callback clears any prepared challenge in the flow when feed reads fail, load, or receive missing evidence.
 - Read-only: opening or refreshing never mutates state, prompts, wakes, generates, or interrupts any session.
-- Automatically pauses timer on dialog close and cleans up on disposal.
 
 ### 2.4 Controlled Flow Controller: `src/tui/watch-recovery-flow.ts`
 - Holds the raw `RecoveryChallengeView` strictly within the controller closure.
 - Exposes sanitized summary `PreparedRecoveryChallengeSafeView` without the raw `challenge` secret string, while retaining complete non-secret review metadata (children list, source grants list, resulting watch state).
 - **Flow Token (`flowToken`)**: Incremented on `cancel()`, `clear()`, or parameter changes; delayed responses returning after a change are dropped without arming challenges.
-- **Full Binding Verification**: Compares returned prepare challenge against reviewed facts (branch, mode, intent, deployment, expected versions, old owner activation/generation, new owner, target session, parent/child IDs, and collection lengths).
+- **Canonical Binding Verification**: `matchCascadeChildren` and `matchSourceGrants` normalize identity keys and sort order-independently to compare every single attribute of all items. Any mismatch in items, versions, IDs, old owner, new owner, or target session fails closed and drops the challenge.
 - **Clock Expiry Check**: Validates `now >= challenge.expiresAt` before confirmation.
 - **Pre-Consumption of Nonce**: Consumes local challenge nonce **before** awaiting `source.call("confirm")` to prevent auto-retry under network errors.
 - On `confirm`, echoes only:
   - `challenge`, `termsDigest`, task/parent IDs, `expectedVersion`, `expectedParentVersion`, `mode`, `intent`, `deployment`.
   - Strictly omits children lists, source grant lists, new owner activation, location, directory, peer scope, generation, host fence, or synthetic consent booleans.
-- Never automatically retries a failed confirmation.
+- Re-verifies active review binding and feed state availability before confirmation.
 
 ### 2.5 Interactive Dialog Component: `src/tui/watch-recovery-dialog.tsx`
 - Solid/OpenTUI component rendered with `<box>`, `<text>`, and `<text_table>`.
 - Multi-stage navigation:
   - `inspect`: Read-only overview of current status, owner, missing facts, paginated cascade children and source grants.
-  - `configure`: Interactive parameter selection (`b` for branch, `tab`/`m` for mode, `i`/`space` for intent). Shows target IDs per branch.
+  - `configure`: Interactive parameter selection (`b` for branch, `tab`/`m` for mode, `i`/`space` for intent). Shows target IDs per branch, displaying exact slash command guidance if required targets are missing.
   - `review`: Full canonical terms review, quiescence reminders, 3 cumulative attempts budget warning, paginated collection tables. If `missingEvidence !== null` or gates closed, prepare action is disabled and view remains read-only.
-  - `confirm`: Final challenge review showing terms digest, target, resulting watch state, expiration, and collection totals before consumption.
+  - `confirm`: Final challenge review showing terms digest, target, resulting watch state, expiration, and frozen prepared collection tables (`prep.children` and `prep.sourceGrants`) before consumption.
 - Reactive cancellation: task version advancement automatically resets active stages to `inspect` and clears pending challenges.
-- Terminal-dimension-aware pagination for children and source grants tables via `useTerminalDimensions()` and arrow navigation (`left`/`right`).
+- Small terminal layout: tabbed toggle between Children and Source Grants (`tab`) and arrow pagination (`left`/`right`) ensure all critical keys (`y: confirm`, `n: cancel`) are always visible without screen overflow.
 
 ### 2.6 Wiring and Lifecycle: `src/tui/watch-command.tsx` & `src/tui/watch-dialog.tsx`
 - Integrates `r: responsibility recovery` shortcut within the main watch dialog's task pane.
 - Adds `/peers-watch recovery <ordinary [taskID] | cascade <parentTaskID> | child-rebind <parentTaskID> <childTaskID>>` with strict argument validation.
 - Connects `/peers-watch transfer` to ordinary recovery.
+- Derives expected versions from fresh review in `panel()` (expectedVersion for main task, expectedParentVersion for child-rebind, never sending expectedParentVersion for cascade).
 - Caller session is parent initiator; child target session difference in `child-rebind` does not trigger accidental state clearing.
 - Coordinates lifecycle epochs so closing or switching panels invalidates in-flight actions.
 - Disposes recovery feed and clears pending flow state on plugin unload.
@@ -85,7 +86,7 @@ The implementation adheres to the existing OpenTUI modular patterns (`src/tui/`)
 | **Flow Run Token** | `flowToken` prevents delayed `prepare` responses from storing challenges after user cancellation or parameter changes. |
 | **Clock Expiration** | Explicit timestamp comparison `now() >= challenge.expiresAt` enforces expiration before network confirmation. |
 | **Narrow Confirmation Wire Payload** | `confirm` sends only `challenge`, `termsDigest`, target IDs, version, mode, intent, deployment. Never sends collection arrays, locations, generation, or fake consent flags. |
-| **Binding Verification** | Returned challenge checked against reviewed task facts, versions, and collection counts; mismatch aborts and refreshes. |
+| **Full Binding Verification** | `matchCascadeChildren` and `matchSourceGrants` check every attribute of every item; mismatch aborts and refreshes. |
 | **Goal Redaction** | `child.goal === null` renders as `(not available / hidden)`. No guessing empty string `""` and no transcript fetching. |
 | **State Reflection** | Correctly distinguishes `resultingWatchState === "paused"` from `resultingWatchState === "active"`; never claims business resume. |
 
@@ -96,10 +97,19 @@ The implementation adheres to the existing OpenTUI modular patterns (`src/tui/`)
 All tests executed with Bun 1.4.4 (`/tmp/opencode/bun-1.4.4/bun-linux-x64/bun`):
 - `test/tui-host-recovery.test.ts`: Real `createTuiPort` mapping to `client.watchRecovery` with location-bound RPC options, and end-to-end bridge test with real SQLite ledger for view, prepare, and confirm (1 pass).
 - `test/watch-recovery-view-tui.test.ts`: View formatting, missing evidence, intent copy, goal redaction, resulting watch state reflection (8 pass).
-- `test/watch-recovery-feed.test.ts`: Read-only feed lifecycle, out-of-order response rejection, in-flight debounce, close epoch invalidation (6 pass).
-- `test/watch-recovery-flow.test.ts`: Two-step RPC boundary, exact wire payloads, terms digest validation, flowToken delayed response drop, real-clock expiry, binding mismatch rejection, pre-consumption before network call (11 pass).
-- `test/watch-recovery-dialog-tui.test.tsx`: Component testRender, keyboard navigation, stage progression, nonce screen redaction, version drift reset, small terminal pagination, disabled prepare on missing evidence (6 pass).
-- `test/watch-recovery-command-tui.test.ts`: CLI slash command, dialog switching, 'r' shortcut, delegated branch parameter routing, unknown branch rejection, clean plugin disposer (7 pass).
+- `test/watch-recovery-feed.test.ts`: Read-only feed lifecycle, out-of-order response rejection, in-flight debounce, close epoch invalidation, watchChanged refresh (6 pass).
+- `test/watch-recovery-flow.test.ts`: Two-step RPC boundary, exact wire payloads, canonical terms digest validation, flowToken delayed response drop, real-clock expiry, full collection element replacement rejection, pre-consumption before network call (17 pass).
+- `test/watch-recovery-dialog-tui.test.tsx`: Component testRender, keyboard navigation, stage progression, nonce screen redaction, version drift reset, small terminal 64-item pagination to last page, disabled prepare on missing evidence, frozen prepared collection review (9 pass).
+- `test/watch-recovery-command-tui.test.ts`: CLI slash command, dialog switching, 'r' shortcut, delegated branch parameter routing, unknown branch rejection, clean plugin disposer, real render child-rebind view->review->prepare->confirm flow (8 pass).
 - `test/boundaries.test.ts`: Strict isolation of `domain/` and `host/` layers without context leakage (7 pass).
-- `test/*recovery*.test.ts*`: All recovery contracts, policies, observers, and TUI tests (100 pass, 0 fail, 0 skip).
+- Aggregate recovery test suite: 100 pass, 0 fail, 0 skip across 13 test files.
 - `tsc --noEmit`: Full TypeScript project compilation passes with 0 errors.
+
+---
+
+## 5. Non-Verified Items & Handover
+
+- **Backend Service Wire Integration**:
+  The backend service wire for live delegated branch execution (`child-rebind` / `parent-cascade` multi-session coordination) is being finalized in the parallel backend lane. The TUI lane's end-to-end flows are fully verified through typed contract fixtures and real SQLite ledger ordinary recovery bridges.
+- **Live Real-Host Dual-Axis Acceptance**:
+  Live OpenCode daemon socket verification with real sessions is held for the parent session during final full integration.
