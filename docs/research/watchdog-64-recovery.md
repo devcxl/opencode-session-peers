@@ -414,6 +414,12 @@ EXISTS`; a legitimately absent schema-13 guard is recreated by the rebuild,
 while a missing cold schema-14 guard is corrupt and never self-healed.
 Task/grant/attempt/stop and ordinary recovery tables are untouched.
 
+The parent also reproduced and fixed a predicate-normalization edge case:
+SQLite accepts `WHERE "consumed_at IS NULL"` as a quoted string expression,
+not the required column predicate. Normalization now removes quoting only
+around the exact `consumed_at` identifier, and cold-open regression checks
+reject this expression for both canonical guards.
+
 Child rebind resume reuses the ordinary gate. A same-owner child resume needs
 `paused`; same-owner active resume/transfer and a wider source mode are refused.
 A cross-owner active/paused resume keeps the full baseline. The parent must be
@@ -460,6 +466,14 @@ all table contents except the schema-version metadata were unchanged, and
 This tests concurrent openers with ordinary W1 history, not delegated-history
 coverage, traced lock overlap or crash/power-loss recovery; delegated history
 is covered by the separate migration fixtures above.
+
+After integrating W2 and the canonical-index fixes, all write lanes were frozen
+and the parent ran the complete suite once: **1,094 pass / 0 fail / 5,430
+expectations across 93 files**, followed by a clean `tsc --noEmit` and
+`git diff --check`. The existing OpenTUI `TerminalConsoleCache` listener warning
+was still emitted; it is not a real-host acceptance result. W2 separately passed
+178 real-host checks (see the host-capability document). Parent-cascade resume
+remains unsupported and the production observation tuple list remains empty.
 
 ## Fresh recovery evidence (S2)
 

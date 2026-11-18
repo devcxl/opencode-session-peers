@@ -2207,6 +2207,11 @@ describeLedger("delegated recovery ledger", () => {
         sql: (guard) =>
           `CREATE UNIQUE INDEX ${guard.name} ON ${guard.table}(${guard.column}) WHERE consumed_at IS NOT NULL`,
       },
+      {
+        label: "quoted-predicate-string",
+        sql: (guard) =>
+          `CREATE UNIQUE INDEX ${guard.name} ON ${guard.table}(${guard.column}) WHERE "consumed_at IS NULL"`,
+      },
     ]
     for (const guard of GUARD_INDEXES) {
       for (const variant of variants) {

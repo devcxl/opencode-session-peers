@@ -1846,7 +1846,12 @@ function assertRecoveryGuardIndex(
   }
   const predicate = row.sql === null ? undefined : /\bwhere\b([\s\S]*)$/i.exec(row.sql)?.[1]
   const normalized =
-    predicate === undefined ? null : predicate.toLowerCase().replace(/["`\[\]]/g, "").replace(/[()\s]/g, "")
+    predicate === undefined
+      ? null
+      : predicate
+          .toLowerCase()
+          .replace(/"consumed_at"|`consumed_at`|\[consumed_at\]/g, "consumed_at")
+          .replace(/[()\s]/g, "")
   if (normalized !== "consumed_atisnull") {
     throw new LedgerFailure(code, `${where}: the guard index ${guard.name} has the wrong predicate`)
   }
