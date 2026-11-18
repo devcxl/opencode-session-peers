@@ -75,16 +75,26 @@ export interface RecoveryEvidenceOptions {
   readonly signal?: AbortSignal
 }
 
-interface PermissionRound {
-  readonly ok: boolean
-  readonly pending: number
+type PermissionRound =
+  | { readonly ok: true; readonly pending: number }
+  | { readonly ok: false }
+
+interface AskState {
+  readonly id: string
+  readonly targetSessionID: string
+  readonly askerInstanceID: string
+  readonly createdAt: number
+  readonly expiresAt: number
+  readonly status: "pending" | "replied"
+  readonly replyFrom: string | null
 }
 
-interface AskRound {
-  readonly ok: boolean
-  readonly pending: number
-  readonly ids: readonly string[]
-}
+type AskRound =
+  | { readonly ok: true; readonly records: readonly AskState[] }
+  | { readonly ok: false }
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
 
 const exact = (coverage: ObservationCoverage): boolean =>
   coverage.execution === "exact" &&
@@ -108,7 +118,11 @@ export async function collectRecoveryEvidence(
   options: RecoveryEvidenceOptions = {},
 ): Promise<RecoveryEvidence> {
   const now = options.now ?? Date.now
-  const timeoutMs = Math.max(1, Math.trunc(options.timeoutMs ?? 2_000))
+  const requestedTimeout = options.timeoutMs ?? 2_000
+  const timeoutMs =
+    Number.isFinite(requestedTimeout) && requestedTimeout > 0
+      ? Math.min(Math.max(1, Math.trunc(requestedTimeout)), 30_000)
+      : 2_000
   const missing = (reason: RecoveryEvidenceReason, detail: string | null = null): RecoveryEvidenceMissing => ({
     kind: "missing",
     reason,
@@ -116,37 +130,44 @@ export async function collectRecoveryEvidence(
   })
   if (options.signal?.aborted === true) return missing("aborted")
 
-  const bounded = async <T>(run: () => Promise<T>): Promise<BoundedResult<T>> => {
+  const bounded = async <T>(run: (signal: AbortSignal) => Promise<T>): Promise<BoundedResult<T>> => {
     if (options.signal?.aborted === true) return ABORTED
     const controller = new AbortController()
-    const abortFromOuter = () => controller.abort()
-    options.signal?.addEventListener("abort", abortFromOuter, { once: true })
     let timer: ReturnType<typeof setTimeout> | undefined
+    let settled = false
+    let resolveResult!: (value: BoundedResult<T>) => void
+    const result = new Promise<BoundedResult<T>>((resolve) => {
+      resolveResult = resolve
+    })
+    const finish = (value: BoundedResult<T>) => {
+      if (settled) return
+      settled = true
+      resolveResult(value)
+    }
+    const abortFromOuter = () => {
+      finish(ABORTED)
+      controller.abort()
+    }
+    options.signal?.addEventListener("abort", abortFromOuter, { once: true })
+    timer = setTimeout(() => {
+      // Resolve the timeout before aborting: the internal abort listener must
+      // not turn a timeout into an outer-abort report.
+      finish(TIMEOUT)
+      controller.abort()
+    }, timeoutMs)
     try {
-      const timeout = new Promise<typeof TIMEOUT>((resolve) => {
-        timer = setTimeout(() => {
-          controller.abort()
-          resolve(TIMEOUT)
-        }, timeoutMs)
-      })
-      const aborted = new Promise<typeof ABORTED>((resolve) => {
-        controller.signal.addEventListener("abort", () => resolve(ABORTED), { once: true })
-      })
-      return (await Promise.race([run(), timeout, aborted])) as BoundedResult<T>
-    } catch {
-      return FAILED
+      run(controller.signal).then(
+        (value) => finish(value),
+        () => finish(FAILED),
+      )
+      return await result
     } finally {
       if (timer !== undefined) clearTimeout(timer)
       options.signal?.removeEventListener("abort", abortFromOuter)
     }
   }
-
   const readSnapshot = async (): Promise<SessionObservationEvidence | RecoveryEvidenceMissing> => {
-    const result = await bounded(() =>
-      source.observation.read(sessionID, {
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-      }),
-    )
+    const result = await bounded((signal) => source.observation.read(sessionID, { signal }))
     if (result === TIMEOUT) return missing("timeout", "the host observation read timed out")
     if (result === ABORTED) return missing("aborted")
     if (result === FAILED) return missing("snapshot-unknown", "the host observation read failed")
@@ -157,7 +178,7 @@ export async function collectRecoveryEvidence(
     const result = await bounded(() => source.permissions.list(sessionID))
     if (result === TIMEOUT) return missing("timeout", "the permission read timed out")
     if (result === ABORTED) return missing("aborted")
-    if (result === FAILED) return { ok: false, pending: 0 }
+    if (result === FAILED || !Array.isArray(result)) return { ok: false }
     return { ok: true, pending: result.length }
   }
 
@@ -165,19 +186,77 @@ export async function collectRecoveryEvidence(
     const result = await bounded(() => source.asks.list())
     if (result === TIMEOUT) return missing("timeout", "the ask list read timed out")
     if (result === ABORTED) return missing("aborted")
-    if (result === FAILED) return { ok: false, pending: 0, ids: [] }
-    const records = result.filter((record) => record.value.askerSessionID === sessionID)
-    const ids: string[] = []
-    let pending = 0
-    for (const record of records) {
-      ids.push(record.id)
-      const reply = await bounded(() => source.replies.read(record.id))
+    if (result === FAILED || !Array.isArray(result)) return { ok: false }
+    const records: AskState[] = []
+    const seen = new Set<string>()
+    for (const record of result) {
+      if (!isRecord(record) || !isRecord(record.value)) return { ok: false }
+      const id = record.id
+      const value = record.value
+      const askID = value.askID
+      const askerSessionID = value.askerSessionID
+      const targetSessionID = value.targetSessionID
+      const askerInstanceID = value.askerInstanceID
+      const createdAt = value.createdAt
+      const expiresAt = value.expiresAt
+      if (
+        typeof id !== "string" ||
+        id.length === 0 ||
+        typeof askID !== "string" ||
+        askID !== id ||
+        typeof askerSessionID !== "string" ||
+        askerSessionID.length === 0 ||
+        typeof targetSessionID !== "string" ||
+        targetSessionID.length === 0 ||
+        typeof askerInstanceID !== "string" ||
+        askerInstanceID.length === 0 ||
+        typeof createdAt !== "number" ||
+        !Number.isFinite(createdAt) ||
+        typeof expiresAt !== "number" ||
+        !Number.isFinite(expiresAt)
+      ) {
+        // Missing metadata cannot be proven foreign; it is not silently empty.
+        return { ok: false }
+      }
+      if (askerSessionID !== sessionID) continue
+      if (seen.has(id)) return { ok: false }
+      seen.add(id)
+      const reply = await bounded(() => source.replies.read(id))
       if (reply === TIMEOUT) return missing("timeout", "a peer reply read timed out")
       if (reply === ABORTED) return missing("aborted")
-      if (reply === FAILED) return missing("ask-unknown", `the reply for ${record.id} could not be read`)
-      if (reply === undefined) pending += 1
+      if (reply === FAILED) return missing("ask-unknown", `the reply for ${id} could not be read`)
+      if (reply === undefined) {
+        records.push({
+          id,
+          targetSessionID,
+          askerInstanceID,
+          createdAt,
+          expiresAt,
+          status: "pending",
+          replyFrom: null,
+        })
+        continue
+      }
+      if (
+        !isRecord(reply) ||
+        reply.askID !== id ||
+        reply.fromSessionID !== targetSessionID ||
+        typeof reply.fromTitle !== "string" ||
+        typeof reply.text !== "string"
+      ) {
+        return missing("ask-unknown", `the reply identity for ${id} is invalid`)
+      }
+      records.push({
+        id,
+        targetSessionID,
+        askerInstanceID,
+        createdAt,
+        expiresAt,
+        status: "replied",
+        replyFrom: targetSessionID,
+      })
     }
-    return { ok: true, pending, ids: ids.sort() }
+    return { ok: true, records }
   }
 
   const snapshotA = await readSnapshot()
@@ -193,13 +272,28 @@ export async function collectRecoveryEvidence(
   const snapshotB = await readSnapshot()
   if (isMissing(snapshotB)) return snapshotB
 
-  if (permissionsA.ok !== permissionsB.ok) return missing("permission-unknown")
   if (!permissionsA.ok || !permissionsB.ok) return missing("permission-unknown")
   if (permissionsA.pending > 0 || permissionsB.pending > 0) return missing("permission-pending")
   if (!asksA.ok || !asksB.ok) return missing("ask-unknown")
-  if (asksA.ids.join("\0") !== asksB.ids.join("\0")) return missing("ask-set-changed")
-  if (asksA.pending !== asksB.pending) return missing("ask-pending", "the ask state changed between reads")
-  if (asksA.pending > 0) return missing("ask-pending")
+  const askIds = (round: { readonly records: readonly AskState[] }): string =>
+    round.records.map((record) => record.id).sort().join("\0")
+  if (askIds(asksA) !== askIds(asksB)) return missing("ask-set-changed")
+  const asksBByID = new Map(asksB.records.map((record) => [record.id, record]))
+  for (const recordA of asksA.records) {
+    const recordB = asksBByID.get(recordA.id)
+    if (
+      recordB === undefined ||
+      recordA.targetSessionID !== recordB.targetSessionID ||
+      recordA.askerInstanceID !== recordB.askerInstanceID ||
+      recordA.createdAt !== recordB.createdAt ||
+      recordA.expiresAt !== recordB.expiresAt ||
+      recordA.status !== recordB.status ||
+      recordA.replyFrom !== recordB.replyFrom
+    ) {
+      return missing("ask-pending", "the ask identity or state changed between reads")
+    }
+    if (recordA.status === "pending") return missing("ask-pending")
+  }
 
   for (const snapshot of [snapshotA, snapshotB]) {
     if (snapshot.kind === "unavailable") return missing("snapshot-unavailable", snapshot.reason)

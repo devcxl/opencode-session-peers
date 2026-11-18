@@ -257,4 +257,171 @@ describe("recovery evidence", () => {
       reason: "execution-not-idle",
     })
   })
+
+  test("timeout aborts the internal observation signal and ignores late settlement", async () => {
+    let signal: AbortSignal | undefined
+    let resolveRead!: (value: SessionObservationEvidence) => void
+    let permissionCalls = 0
+    const observation: SessionObservationPort = {
+      async read(_sessionID, options) {
+        signal = options?.signal
+        return await new Promise<SessionObservationEvidence>((resolve) => {
+          resolveRead = resolve
+        })
+      },
+      diagnostics: () => ({ pending: 0, active: 0, opens: 1, closes: 0, quarantined: null }),
+    }
+    const source = {
+      observation,
+      permissions: {
+        async list() {
+          permissionCalls += 1
+          return []
+        },
+      },
+      asks: { async list() { return [] }, async read() { return undefined }, async write() {}, async remove() {} },
+      replies: { async read() { return undefined }, async list() { return [] }, async write() {}, async remove() {} },
+    }
+    const result = await collectRecoveryEvidence(source, SESSION, { timeoutMs: 20, now: () => 1_100 })
+    expect(result).toMatchObject({ kind: "missing", reason: "timeout" })
+    expect(signal?.aborted).toBe(true)
+    expect(permissionCalls).toBe(0)
+    resolveRead(snapshot())
+    await Promise.resolve()
+    expect(result).toMatchObject({ kind: "missing", reason: "timeout" })
+
+    let rejectLate!: (error: Error) => void
+    const rejecting: SessionObservationPort = {
+      async read(_sessionID, options) {
+        return await new Promise<SessionObservationEvidence>((_resolve, reject) => {
+          rejectLate = reject
+          void options
+        })
+      },
+      diagnostics: () => ({ pending: 0, active: 0, opens: 1, closes: 0, quarantined: null }),
+    }
+    const rejectedSource = { ...source, observation: rejecting }
+    const rejected = await collectRecoveryEvidence(rejectedSource, SESSION, { timeoutMs: 20, now: () => 1_100 })
+    expect(rejected).toMatchObject({ kind: "missing", reason: "timeout" })
+    rejectLate(new Error("late provider failure"))
+    await Promise.resolve()
+  })
+
+  test("outer abort and preabort never start or continue a read", async () => {
+    const controller = new AbortController()
+    let started = 0
+    const observation: SessionObservationPort = {
+      async read() {
+        started += 1
+        return await new Promise<SessionObservationEvidence>(() => {})
+      },
+      diagnostics: () => ({ pending: 0, active: 0, opens: started, closes: 0, quarantined: null }),
+    }
+    const source = {
+      observation,
+      permissions: { async list() { return [] } },
+      asks: { async list() { return [] }, async read() { return undefined }, async write() {}, async remove() {} },
+      replies: { async read() { return undefined }, async list() { return [] }, async write() {}, async remove() {} },
+    }
+    const pending = collectRecoveryEvidence(source, SESSION, { signal: controller.signal, timeoutMs: 1_000 })
+    await Promise.resolve()
+    controller.abort()
+    expect(await pending).toMatchObject({ kind: "missing", reason: "aborted" })
+    expect(started).toBe(1)
+
+    const preaborted = new AbortController()
+    preaborted.abort()
+    const never = await collectRecoveryEvidence(source, SESSION, {
+      signal: preaborted.signal,
+      timeoutMs: 1_000,
+    })
+    expect(never).toMatchObject({ kind: "missing", reason: "aborted" })
+    expect(started).toBe(1)
+  })
+
+  test("malformed ask list, identity, reply and non-array permissions are unknown", async () => {
+    const malformedList = harness({ asks: [[{}] as never, [] as never] })
+    expect(await collectRecoveryEvidence(malformedList.source, SESSION, { now: () => 1_100 })).toMatchObject({
+      kind: "missing",
+      reason: "ask-unknown",
+    })
+
+    const missingAsker = harness({
+      asks: [
+        [{ id: "ask-1", value: { ...ask("ask-1").value, askerSessionID: undefined } } as never],
+        [ask("ask-1")],
+      ],
+    })
+    expect(await collectRecoveryEvidence(missingAsker.source, SESSION, { now: () => 1_100 })).toMatchObject({
+      kind: "missing",
+      reason: "ask-unknown",
+    })
+
+    const idMismatch = harness({
+      asks: [
+        [{ id: "key-1", value: ask("ask-1").value }],
+        [{ id: "key-1", value: ask("ask-1").value }],
+      ],
+    })
+    expect(await collectRecoveryEvidence(idMismatch.source, SESSION, { now: () => 1_100 })).toMatchObject({
+      kind: "missing",
+      reason: "ask-unknown",
+    })
+
+    for (const reply of [null, {}, { askID: "wrong", fromSessionID: "ses_peer", fromTitle: "peer", text: "x" }, { askID: "ask-1", fromSessionID: "wrong", fromTitle: "peer", text: "x" }]) {
+      const badReply = harness({
+        asks: [[ask("ask-1")], [ask("ask-1")]],
+        replies: new Map([["ask-1", reply as never]]),
+      })
+      expect(await collectRecoveryEvidence(badReply.source, SESSION, { now: () => 1_100 })).toMatchObject({
+        kind: "missing",
+        reason: "ask-unknown",
+      })
+    }
+
+    const nonArrayPermissions = harness({ permissions: [{} as never, [] as never] })
+    expect(await collectRecoveryEvidence(nonArrayPermissions.source, SESSION, { now: () => 1_100 })).toMatchObject({
+      kind: "missing",
+      reason: "permission-unknown",
+    })
+  })
+
+  test("foreign valid asks are ignored; ask identity changes and expiry stay pending", async () => {
+    const foreign = harness({
+      asks: [
+        [{ id: "ask-f", value: { ...ask("ask-f").value, askerSessionID: "ses_foreign" } }],
+        [{ id: "ask-f", value: { ...ask("ask-f").value, askerSessionID: "ses_foreign" } }],
+      ],
+    })
+    expect(await collectRecoveryEvidence(foreign.source, SESSION, { now: () => 1_100 })).toMatchObject({
+      kind: "stable",
+    })
+
+    const changedTarget = harness({
+      asks: [[ask("ask-1")], [{ id: "ask-1", value: { ...ask("ask-1").value, targetSessionID: "ses_other" } }]],
+    })
+    expect(await collectRecoveryEvidence(changedTarget.source, SESSION, { now: () => 1_100 })).toMatchObject({
+      kind: "missing",
+      reason: "ask-pending",
+    })
+
+    const expired = harness({
+      asks: [
+        [{ id: "ask-1", value: { ...ask("ask-1").value, expiresAt: 500 } }],
+        [{ id: "ask-1", value: { ...ask("ask-1").value, expiresAt: 500 } }],
+      ],
+    })
+    expect(await collectRecoveryEvidence(expired.source, SESSION, { now: () => 1_100 })).toMatchObject({
+      kind: "missing",
+      reason: "ask-pending",
+    })
+
+    const repliedBoth = harness({
+      asks: [[ask("ask-1")], [ask("ask-1")]],
+      replies: new Map([["ask-1", { askID: "ask-1", fromSessionID: "ses_peer", fromTitle: "peer", text: "reply" }]]),
+    })
+    expect(await collectRecoveryEvidence(repliedBoth.source, SESSION, { now: () => 1_100 })).toMatchObject({
+      kind: "stable",
+    })
+  })
 })

@@ -338,10 +338,12 @@ Bun 1.4.4, real SQLite:
   attempt/session unresolved; new owner/target/location/scope; limited
   deployment/host continuity/trust/gap/strict-fence/exact-coverage;
   intent/host-fence/terms digest; no force mode.
-- `test/watch-recovery-evidence.test.ts`: 6 pass — two snapshots/two permission
+- `test/watch-recovery-evidence.test.ts`: 10 pass — two snapshots/two permission
   and ask reads, stable fence with cursor+ordinal+real location, permission/ask
-  pending/unknown/state changes, forms/retry/inbox changes, boot/cursor/ordinal/
-  location/time mismatches, live coverage and non-idle execution.
+  pending/unknown/state changes, malformed ask/reply identity, foreign asks,
+  expired unanswered asks, forms/retry/inbox changes, boot/cursor/ordinal/
+  location/time mismatches, live coverage, non-idle execution, bounded
+  timeout/internal signal abort and outer/preabort rejection.
 - `test/watch-recovery-contract.test.ts`: 6 pass — branch shape, legacy
   ordinary defaults, bounded child/source sets, explicit unknown branch and
   inconsistent parent/child/expectedParentVersion rejection, paired derived
