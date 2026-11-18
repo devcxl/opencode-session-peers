@@ -697,15 +697,45 @@ TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
   bun scripts/research/watchdog-64/run-wait-probe.ts
 ```
 
-This checkpoint is offline-prepared: the payload/path tests and actual-module
-composition tests use the fake host transport, and **no real W2 pass exists
-yet**. The real permission/form HTTP matrix is parent-run; the coverage claims
-separate the permission-confirm and form-confirm proofs rather than using a
-generic confirm claim. The report's matrix records planned/executed/completed
-scenarios; `realHostHttpWaits=true` describes the runner's design and is not
-proof that every planned check ran. W2 does not cover a running session, peer ask/reply
-actions, the full field-type matrix, permission `save`/`always`, scope/boot
-negatives, retry/execution/blocked-init/subscriber or production support.
+The parent integrated the W2 runner and fixes, then verified 98 targeted tests
+(646 expectations), typecheck and diff checks before the real candidate run.
+The payload/path and offline composition tests use the fake host transport;
+the following separate run uses the actual frozen host's public HTTP routes.
+
+### Passing W2 pending/clear candidate run
+
+- report: `/tmp/opencode/watch64-W2-report.GRSilb.json`;
+- scratch: `/tmp/opencode/opencode/watchdog-64-wait-vpRuEy` (retained);
+- source checkpoint: `4a5d3de`, including schema 14 and child-resume modules;
+- runtime: `cli/2.3.0-watchdog-lifecycle.1/linux/x64`;
+- `ok=true`, exit 0, **178 checks / 0 failed / 6 verified claims**;
+- all five planned scenarios executed and completed, with zero stale retries;
+- PID 3875086 / port 45393 stopped after SIGTERM, port closed;
+- live registry digest remained `fe79ebf3151c4a3fdb132d6b3193fca2`.
+
+Permission pending blocked prepare, and form pending blocked prepare on both
+reply-clear and cancel-clear paths. Read-only ledger inspection found no
+challenge after each refused prepare. Separate permission-before-confirm and
+form-before-confirm cases refused without consuming the prepared challenge or
+changing the paused binding/budget. Clearing the public wait and performing a
+new prepare/confirm consumed the new review and advanced generation 1→2 and
+version 2→3. All five tasks remained not-started with zero attempts.
+
+Every one of the 20 recovery calls read two available snapshots, two permission
+rounds and two ask rounds. Snapshot inboxes were empty, delivery count was zero,
+and nonce literal scans passed for probe log, server log and report. The observed
+form reply/cancel cases reached revision 2; permission-clear cases remained at
+revision 0 with inbox cursor 2 and ordinal 1. These are observations of this run,
+not general claims about which event types always advance a journal field.
+
+The coverage claims separate permission-confirm and form-confirm proofs.
+`realHostHttpWaits=true` alone is not completion evidence; the executed matrix
+and checks above provide that evidence. This remains an actual-host/actual-module
+**private composition**, not production-entry or tuple acceptance. W2 does not
+cover running-session stop, peer ask/reply actions, the full field-type matrix,
+permission `save`/`always`, scope/boot negatives, retry/execution/blocked-init/
+subscriber counts or production support. Production observation whitelist
+remains empty.
 
 ## Known limits
 
