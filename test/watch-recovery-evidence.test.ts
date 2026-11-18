@@ -424,4 +424,47 @@ describe("recovery evidence", () => {
       kind: "stable",
     })
   })
+
+  test("both-replied ask identity changes are pending; sync read throw is snapshot-unknown", async () => {
+    const legalReply = {
+      askID: "ask-1",
+      fromSessionID: "ses_peer",
+      fromTitle: "peer",
+      text: "reply",
+    }
+    const cases: Array<[string, StoredRecord<AskRecord>]> = [
+      ["expiresAt", { id: "ask-1", value: { ...ask("ask-1").value, expiresAt: 2_100 } }],
+      ["createdAt", { id: "ask-1", value: { ...ask("ask-1").value, createdAt: 800 } }],
+      ["askerInstanceID", { id: "ask-1", value: { ...ask("ask-1").value, askerInstanceID: "instance-b" } }],
+    ]
+    for (const [field, changed] of cases) {
+      const h = harness({
+        asks: [[ask("ask-1")], [changed]],
+        replies: new Map([["ask-1", legalReply]]),
+      })
+      const result = await collectRecoveryEvidence(h.source, SESSION, { now: () => 1_100 })
+      expect(result, field).toMatchObject({ kind: "missing", reason: "ask-pending" })
+    }
+
+    const nonArray = harness({ asks: [{} as never, [] as never] })
+    expect(await collectRecoveryEvidence(nonArray.source, SESSION, { now: () => 1_100 })).toMatchObject({
+      kind: "missing",
+      reason: "ask-unknown",
+    })
+
+    const throwing: SessionObservationPort = {
+      read() {
+        throw new Error("synchronous observation failure")
+      },
+      diagnostics: () => ({ pending: 0, active: 0, opens: 0, closes: 0, quarantined: null }),
+    }
+    const syncSource = {
+      observation: throwing,
+      permissions: { async list() { return [] } },
+      asks: { async list() { return [] }, async read() { return undefined }, async write() {}, async remove() {} },
+      replies: { async read() { return undefined }, async list() { return [] }, async write() {}, async remove() {} },
+    }
+    const syncResult = await collectRecoveryEvidence(syncSource, SESSION, { now: () => 1_100, timeoutMs: 1_000 })
+    expect(syncResult).toMatchObject({ kind: "missing", reason: "snapshot-unknown" })
+  })
 })
