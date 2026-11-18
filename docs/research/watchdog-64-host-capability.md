@@ -355,6 +355,51 @@ bun test test/watchdog-64-observation-probe.test.ts test/watchdog-64-journal-sen
 bunx tsc --noEmit
 ```
 
+## Host typed observation adapter (S1)
+
+`src/host/observation.ts` adds one optional `Host.sessionObservation` port. It is
+present only when the running host exposes `session.observe`; the installed
+plugin 2.0.16 types do not declare that method, so the host boundary uses a
+local narrow interface and runtime detection. The package is not upgraded.
+
+`read(sessionID, { signal })` opens a fresh observation handle for every call,
+strictly decodes only metadata from its snapshot, and closes the handle before
+returning. It does not cache a handle or snapshot, does not consume the event
+stream, and never calls prompt, generate, interrupt, steer or a tool. The
+snapshot's real `location.directory` is preserved; the adapter has no scope
+location to inject or compare against.
+
+The evidence is a typed union:
+
+- `available`: contract 1, boot/incarnation/observedAt, real location and
+  session id, execution (state, claimed, busy/idle times, outcome), pending
+  forms (id/session/status), retry (attempt/at/errorType), inbox
+  (cursor/ordinal/items), cursor revision/inbox and coverage;
+- `unavailable`: contract 1 fence plus `session-missing`, `cross-location` or
+  `unsupported`;
+- `unknown`: an explicit reason such as `aborted`, `open-failed`, `timeout`,
+  `invalid-shape`, `session-mismatch`, `empty-fence`, `coverage-unknown`,
+  `close-failed`, `close-timeout`, `busy` or `quarantined`.
+
+It does not return raw payloads, error bodies, context, nonces or credentials.
+`coverage.inbox = "live"` is returned as reported, not rewritten to exact. The
+adapter exports no `trusted`/`gap` boolean; the watch evidence layer must decide
+from these raw typed facts.
+
+Open and close are bounded by a caller signal and timers. A pre-aborted signal
+does not open. An abort during a blocked open returns `aborted` and closes the
+late handle when it arrives. An open timeout keeps the real pending operation,
+closes the late handle on completion, and quarantines the port. A close failure
+or close timeout also quarantines. Exceeding the active-handle margin (default
+one) quarantines instead of accumulating subscriptions. Subsequent reads return
+`quarantined`; `diagnostics()` exposes only counts, active/pending handles and a
+typed quarantine reason for tests, never the host context or original error.
+
+This is S1 adapter/lifetime/decoder evidence only. It does not add production
+recovery wiring, a whitelist or tuple support. Returning a snapshot's forms or
+retry metadata is not proof of form clear/retry transitions, and permission asks
+or execution `starting`/`running`/`suspended` recovery remain unknown.
+
 ## Known limits
 
 - No exactly-once or power-loss claim; the journal shares the Bus durable

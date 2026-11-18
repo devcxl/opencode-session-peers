@@ -15,6 +15,7 @@ import { contextInjector, type ContextInjector } from "./context.ts"
 import type { EventSource } from "./events.ts"
 import { sessionGeneration, type Generation } from "./generation.ts"
 import { permissionLookup, type PermissionLookup } from "./permission.ts"
+import { sessionObservation, type SessionObservationPort } from "./observation.ts"
 import { hostRuntime, type HostRuntime } from "./runtime.ts"
 import { rpcRegistrar, type RpcRegistrar } from "./rpc.ts"
 import { systemScheduler, type Scheduler } from "./scheduler.ts"
@@ -38,6 +39,11 @@ export interface Host {
   readonly runtime: HostRuntime
   readonly location: InstanceLocation
   readonly sessions: SessionLookup
+  /**
+   * A fresh typed observation evidence read, when the host exposes
+   * `session.observe`. Absent on a host without the method; never synthesized.
+   */
+  readonly sessionObservation?: SessionObservationPort
   /** Correction-only queue delivery: admission id, definite refusal, or unknown. */
   readonly correctionDelivery: CorrectionDeliveryPort
   /** Same-location permission snapshots; a failure is unknown, not empty. */
@@ -70,6 +76,7 @@ export function createHost(context: Plugin.Context): Host {
       projectID: context.location.project?.id,
     },
     sessions: sessionLookup(context.session),
+    sessionObservation: sessionObservation(context.session),
     correctionDelivery: correctionDelivery(context.session),
     permissions: permissionLookup(context.permission),
     // The fake host installs a deterministic scheduler on its context; a real

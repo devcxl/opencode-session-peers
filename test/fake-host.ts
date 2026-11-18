@@ -96,6 +96,18 @@ export interface FakePrompt {
   readonly delivery: string
 }
 
+/** One host observation handle, as the fake observe method returns it. */
+export interface FakeObservationHandle {
+  readonly snapshot: unknown
+  close(): Promise<void>
+}
+
+/** One typed host observation hook; the test owns open/close counting and timing. */
+export type FakeObservationHook = (input: {
+  readonly sessionID: string
+  readonly signal?: AbortSignal
+}) => Promise<FakeObservationHandle>
+
 /** One generation the plugin asked this session's own model to write. */
 export interface FakeGeneration {
   readonly sessionID: string
@@ -126,6 +138,8 @@ export interface FakeHostOptions {
   readonly contextRefuses?: readonly string[]
   /** What this session's own model answers with; a throwable answer stands in for the host failing the request. */
   readonly generate?: string | Error
+  /** The host's optional `session.observe`; absent means the typed port stays absent. */
+  readonly observation?: FakeObservationHook
   /** The branch this host knows for a directory; a lookup for anything else is a directory with no repository. */
   readonly vcsBranch?: Readonly<Record<string, string>>
   /** Pending permission requests per session; a session with no entry has an empty snapshot. */
@@ -359,6 +373,7 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
           text: options.generate ?? "",
         }
       },
+      ...(options.observation === undefined ? {} : { observe: options.observation }),
       hook: async (_name: string, callback: ContextHook) => {
         contextHooks.push(callback)
         return {
