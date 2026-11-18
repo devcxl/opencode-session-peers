@@ -26,15 +26,31 @@ import { alertItems } from "./watch-alerts.ts"
 import { failureText } from "./feed.ts"
 import { WatchDialog } from "./watch-dialog.tsx"
 import { WatchDelegationDialog } from "./watch-delegation-dialog.tsx"
+import { WatchRecoveryDialog } from "./watch-recovery-dialog.tsx"
 import { createGrantFlow } from "./watch-grant-flow.ts"
 import { createWatchDelegationFeed } from "./watch-delegation-feed.ts"
 import { createDelegationFlow } from "./watch-delegation-flow.ts"
+import { createWatchRecoveryFeed } from "./watch-recovery-feed.ts"
+import { createRecoveryFlow } from "./watch-recovery-flow.ts"
+import type { WatchRecoverySource } from "../host/tui.ts"
 import { createWatchFeed } from "./watch-feed.ts"
+import type { RecoveryBranch } from "../watch/recovery-contract.ts"
+import type { RecoveryIntent } from "../watch/recovery.ts"
+import type { WatchMode } from "../domain/watch.ts"
 
 const USAGE =
-  "usage: /peers-watch [enroll <goal> | pause <taskID> <version> | end <taskID> <version> | children [childID] [mode]]"
+  "usage: /peers-watch [enroll <goal> | pause <taskID> <version> | end <taskID> <version> | children [childID] [mode] | recovery <ordinary [taskID] | cascade <parentTaskID> | child-rebind <parentTaskID> <childTaskID>>]"
 
 const NO_SESSION = "Peers watch: no session is open here."
+
+export interface OpenRecoveryOptions {
+  readonly branch: RecoveryBranch
+  readonly taskID?: string
+  readonly parentTaskID?: string
+  readonly childTaskID?: string
+  readonly mode?: WatchMode
+  readonly intent?: RecoveryIntent
+}
 
 /**
  * Registers the command and returns the disposer that ends the feed's
@@ -46,6 +62,8 @@ export interface WatchCommandOptions {
   readonly now?: () => number
   /** Polling interval override for controlled tests. */
   readonly refreshMs?: number
+  /** Controlled recovery RPC caller override for tests or modular ports. */
+  readonly recovery?: WatchRecoverySource
 }
 
 export function installWatch(port: TuiPort, options: WatchCommandOptions = {}): () => void {
@@ -161,6 +179,32 @@ export function installWatch(port: TuiPort, options: WatchCommandOptions = {}): 
         }
       }
     }
+    if (recoveryPanelOpen) {
+      if (recoveryBranch() === "ordinary" && recoveryTaskID !== undefined) {
+        if (payload.task === null || payload.task.taskID !== recoveryTaskID) {
+          setRecoveryTaskVersion(undefined)
+          recovery.cancel()
+        } else {
+          const currentV = recoveryTaskVersion()
+          if (currentV === undefined || payload.task.version !== currentV) {
+            setRecoveryTaskVersion(payload.task.version)
+            if (currentV !== undefined) {
+              recovery.cancel()
+            }
+          }
+        }
+      } else if (recoveryParentTaskID !== undefined) {
+        if (payload.task !== null && payload.task.taskID === recoveryParentTaskID) {
+          const currentPV = recoveryParentVersion()
+          if (currentPV === undefined || payload.task.version !== currentPV) {
+            setRecoveryParentVersion(payload.task.version)
+            if (currentPV !== undefined) {
+              recovery.cancel()
+            }
+          }
+        }
+      }
+    }
   })
 
   const delegation = createDelegationFlow({
@@ -174,6 +218,79 @@ export function installWatch(port: TuiPort, options: WatchCommandOptions = {}): 
       open: delegationPanelOpen,
     }),
     epoch: () => lifecycleEpoch,
+  })
+
+  const recoverySource = options.recovery ?? port.watchRecovery
+  const recoveryFeed = createWatchRecoveryFeed(recoverySource, {
+    refreshMs: options.refreshMs,
+    onChange: (listener) => port.watch.onChange(listener),
+    onInvalidate: () => {
+      recovery.cancel()
+    },
+  })
+  let recoveryPanelOpen = false
+  let recoveryTaskID: string | undefined
+  let recoveryParentTaskID: string | undefined
+  let recoveryChildTaskID: string | undefined
+  const [recoveryBranch, setRecoveryBranch] = createSignal<RecoveryBranch>("ordinary")
+  const [recoveryMode, setRecoveryMode] = createSignal<WatchMode>("alert")
+  const [recoveryIntent, setRecoveryIntent] = createSignal<RecoveryIntent>("transfer-only")
+  const [recoveryTaskVersion, setRecoveryTaskVersion] = createSignal<number | undefined>()
+  const [recoveryParentVersion, setRecoveryParentVersion] = createSignal<number | undefined>()
+
+  const recovery = createRecoveryFlow({
+    port,
+    recoverySource,
+    feed: recoveryFeed,
+    isDisposed: () => disposed,
+    panel: () => {
+      const s = recoveryFeed.state()
+      const review = s.kind === "payload" ? s.payload.review : null
+      const currentBranch = recoveryBranch()
+      const matchesBranch = review !== null && review.branch === currentBranch
+
+      let expectedVersion = recoveryTaskVersion()
+      let expectedParentVersion = recoveryParentVersion()
+      let taskID = recoveryTaskID
+      let parentTaskID = recoveryParentTaskID
+      let childTaskID = recoveryChildTaskID
+
+      if (matchesBranch && review !== null) {
+        expectedVersion = review.expectedTaskVersion
+        expectedParentVersion =
+          currentBranch === "child-rebind"
+            ? (review.expectedParentVersion ?? undefined)
+            : undefined // Contract strictly forbids expectedParentVersion on ordinary and cascade!
+        if (currentBranch === "ordinary") {
+          parentTaskID = undefined
+          childTaskID = undefined
+        } else if (currentBranch === "parent-cascade") {
+          parentTaskID = review.parentTaskID ?? parentTaskID
+          taskID = undefined
+          childTaskID = undefined
+        } else if (currentBranch === "child-rebind") {
+          parentTaskID = review.parentTaskID ?? parentTaskID
+          childTaskID = review.childTaskID ?? childTaskID
+          taskID = undefined
+        }
+      }
+
+      return {
+        sessionID: panelSessionID,
+        branch: currentBranch,
+        taskID,
+        parentTaskID,
+        childTaskID,
+        expectedVersion,
+        expectedParentVersion,
+        mode: recoveryMode(),
+        intent: recoveryIntent(),
+        open: recoveryPanelOpen,
+        review,
+      }
+    },
+    epoch: () => lifecycleEpoch,
+    now,
   })
 
   const openDelegation = async (
@@ -353,18 +470,267 @@ export function installWatch(port: TuiPort, options: WatchCommandOptions = {}): 
     port.dialog.set({ size: "xlarge", centered: true })
   }
 
+  const openRecovery = async (
+    optionsOrBranch: RecoveryBranch | OpenRecoveryOptions = "ordinary",
+    initialTaskID?: string,
+  ): Promise<void> => {
+    if (disposed) return
+    const startedEpoch = lifecycleEpoch
+    const { sessionID } = port.currentSession()
+    if (sessionID === undefined) {
+      port.toast(NO_SESSION, "warning")
+      return
+    }
+
+    const options: OpenRecoveryOptions =
+      typeof optionsOrBranch === "string"
+        ? { branch: optionsOrBranch, taskID: initialTaskID }
+        : optionsOrBranch
+
+    const initialBranch = options.branch
+
+    let state = feed.state()
+    const matchesSession =
+      state.kind === "payload" &&
+      state.payload.task !== null &&
+      state.payload.task.targetSessionID === sessionID
+    if (!matchesSession) {
+      try {
+        const answer = await port.watch.read({ sessionID })
+        if (
+          disposed ||
+          lifecycleEpoch !== startedEpoch ||
+          port.currentSession().sessionID !== sessionID
+        ) {
+          return
+        }
+        const payload = readWatchPayload(answer)
+        if (
+          payload !== undefined &&
+          payload.task !== null &&
+          payload.task.targetSessionID === sessionID
+        ) {
+          feed.apply(payload)
+          state = { kind: "payload", payload }
+        }
+      } catch {
+        // handled below
+      }
+    }
+    if (
+      disposed ||
+      lifecycleEpoch !== startedEpoch ||
+      port.currentSession().sessionID !== sessionID
+    ) {
+      return
+    }
+    const task = state.kind === "payload" ? state.payload.task : null
+
+    let targetTaskID: string | undefined
+    let parentTaskID: string | undefined
+    let childTaskID: string | undefined
+
+    if (initialBranch === "ordinary") {
+      targetTaskID = options.taskID ?? task?.taskID
+      if (!targetTaskID) {
+        port.toast("No watched task found for ordinary recovery.", "warning")
+        return
+      }
+    } else if (initialBranch === "parent-cascade") {
+      parentTaskID = options.parentTaskID ?? task?.taskID
+      if (!parentTaskID) {
+        port.toast("No parent task found for cascade recovery.", "warning")
+        return
+      }
+    } else if (initialBranch === "child-rebind") {
+      parentTaskID = options.parentTaskID ?? task?.taskID
+      childTaskID = options.childTaskID
+      if (!parentTaskID || !childTaskID) {
+        port.toast("Child rebind requires parentTaskID and childTaskID.", "warning")
+        return
+      }
+    }
+
+    const openedEpoch = ++lifecycleEpoch
+    panelSessionID = sessionID
+    recoveryPanelOpen = true
+    recoveryTaskID = targetTaskID
+    recoveryParentTaskID = parentTaskID
+    recoveryChildTaskID = childTaskID
+    setRecoveryBranch(initialBranch)
+    setRecoveryMode(options.mode ?? "alert")
+    setRecoveryIntent(options.intent ?? "transfer-only")
+
+    if (initialBranch === "ordinary" && task && task.taskID === targetTaskID) {
+      setRecoveryTaskVersion(task.version)
+      setRecoveryParentVersion(undefined)
+    } else if (initialBranch === "parent-cascade" && task && task.taskID === parentTaskID) {
+      setRecoveryTaskVersion(task.version)
+      setRecoveryParentVersion(undefined)
+    } else if (initialBranch === "child-rebind") {
+      setRecoveryParentVersion(task && task.taskID === parentTaskID ? task.version : undefined)
+      setRecoveryTaskVersion(undefined)
+    } else {
+      setRecoveryTaskVersion(undefined)
+      setRecoveryParentVersion(undefined)
+    }
+
+    panelOpen = false
+    delegationPanelOpen = false
+    grant.clear()
+    delegation.clear()
+    recovery.clear()
+
+    feed.open(sessionID)
+    recoveryFeed.open({
+      sessionID,
+      branch: initialBranch,
+      ...(initialBranch === "ordinary" ? { taskID: targetTaskID } : {}),
+      ...(initialBranch === "parent-cascade" ? { parentTaskID } : {}),
+      ...(initialBranch === "child-rebind" ? { parentTaskID, childTaskID } : {}),
+      mode: recoveryMode(),
+      intent: recoveryIntent(),
+      ...(recoveryMode() === "limited-correction" ? { deployment: "single-host-same-location" } : {}),
+    })
+
+    port.dialog.show(
+      () => (
+        <WatchRecoveryDialog
+          state={recoveryFeed.state}
+          sessionID={sessionID}
+          taskID={recoveryTaskID}
+          parentTaskID={recoveryParentTaskID}
+          childTaskID={recoveryChildTaskID}
+          taskVersion={() => {
+            const s = recoveryFeed.state()
+            const rev = s.kind === "payload" ? s.payload.review : null
+            return rev?.expectedTaskVersion ?? recoveryTaskVersion()
+          }}
+          parentVersion={() => {
+            const s = recoveryFeed.state()
+            const rev = s.kind === "payload" ? s.payload.review : null
+            return rev?.expectedParentVersion ?? recoveryParentVersion()
+          }}
+          feedRevision={() => recoveryFeed.revision()}
+          initialBranch={initialBranch}
+          initialMode={recoveryMode()}
+          initialIntent={recoveryIntent()}
+          palette={port.palette}
+          onPrepare={async () => {
+            if (disposed || openedEpoch !== lifecycleEpoch || panelSessionID !== sessionID) return undefined
+            if (port.currentSession().sessionID !== sessionID) return undefined
+            return recovery.prepare()
+          }}
+          onConfirm={async () => {
+            if (disposed || openedEpoch !== lifecycleEpoch || panelSessionID !== sessionID) return
+            if (port.currentSession().sessionID !== sessionID) return
+            await recovery.confirm()
+          }}
+          onCancel={() => recovery.cancel()}
+          onClose={() => {
+            if (disposed || openedEpoch !== lifecycleEpoch) return
+            if (port.currentSession().sessionID !== sessionID) return
+            recoveryPanelOpen = false
+            recoveryFeed.close()
+            recovery.clear()
+            open(sessionID)
+          }}
+          onBranchChange={(b) => {
+            setRecoveryBranch(b)
+            if (b === "ordinary") {
+              recoveryTaskID = recoveryTaskID ?? task?.taskID
+              recoveryParentTaskID = undefined
+              recoveryChildTaskID = undefined
+            } else if (b === "parent-cascade") {
+              recoveryParentTaskID = recoveryParentTaskID ?? recoveryTaskID ?? task?.taskID
+              recoveryTaskID = undefined
+              recoveryChildTaskID = undefined
+            } else if (b === "child-rebind") {
+              recoveryParentTaskID = recoveryParentTaskID ?? task?.taskID
+              recoveryTaskID = undefined
+            }
+            recovery.cancel()
+            recoveryFeed.open({
+              sessionID,
+              branch: b,
+              ...(b === "ordinary" ? { taskID: recoveryTaskID } : {}),
+              ...(b === "parent-cascade" ? { parentTaskID: recoveryParentTaskID } : {}),
+              ...(b === "child-rebind"
+                ? { parentTaskID: recoveryParentTaskID, childTaskID: recoveryChildTaskID }
+                : {}),
+              mode: recoveryMode(),
+              intent: recoveryIntent(),
+              ...(recoveryMode() === "limited-correction" ? { deployment: "single-host-same-location" } : {}),
+            })
+          }}
+          onModeChange={(m) => {
+            setRecoveryMode(m)
+            recovery.cancel()
+            recoveryFeed.open({
+              sessionID,
+              branch: recoveryBranch(),
+              ...(recoveryBranch() === "ordinary" ? { taskID: recoveryTaskID } : {}),
+              ...(recoveryBranch() === "parent-cascade" ? { parentTaskID: recoveryParentTaskID } : {}),
+              ...(recoveryBranch() === "child-rebind"
+                ? { parentTaskID: recoveryParentTaskID, childTaskID: recoveryChildTaskID }
+                : {}),
+              mode: m,
+              intent: recoveryIntent(),
+              ...(m === "limited-correction" ? { deployment: "single-host-same-location" } : {}),
+            })
+          }}
+          onIntentChange={(i) => {
+            setRecoveryIntent(i)
+            recovery.cancel()
+            recoveryFeed.open({
+              sessionID,
+              branch: recoveryBranch(),
+              ...(recoveryBranch() === "ordinary" ? { taskID: recoveryTaskID } : {}),
+              ...(recoveryBranch() === "parent-cascade" ? { parentTaskID: recoveryParentTaskID } : {}),
+              ...(recoveryBranch() === "child-rebind"
+                ? { parentTaskID: recoveryParentTaskID, childTaskID: recoveryChildTaskID }
+                : {}),
+              mode: recoveryMode(),
+              intent: i,
+              ...(recoveryMode() === "limited-correction" ? { deployment: "single-host-same-location" } : {}),
+            })
+          }}
+        />
+      ),
+      () => {
+        if (disposed || openedEpoch !== lifecycleEpoch) return
+        recoveryPanelOpen = false
+        recoveryTaskID = undefined
+        recoveryParentTaskID = undefined
+        recoveryChildTaskID = undefined
+        setRecoveryTaskVersion(undefined)
+        setRecoveryParentVersion(undefined)
+        recovery.clear()
+        lifecycleEpoch += 1
+        recoveryFeed.close()
+        feed.close()
+      },
+    )
+    port.dialog.set({ size: "xlarge", centered: true })
+  }
+
   const open = (sessionID: string): void => {
     if (disposed) return
     const openedEpoch = ++lifecycleEpoch
     panelSessionID = sessionID
     panelOpen = true
     delegationPanelOpen = false
+    recoveryPanelOpen = false
     delegationParentTaskID = undefined
+    recoveryTaskID = undefined
     setDelegationParentVersion(undefined)
     setDelegationParentPolicy(undefined)
+    setRecoveryTaskVersion(undefined)
     grant.clear()
     delegation.clear()
+    recovery.clear()
     delegationFeed.close()
+    recoveryFeed.close()
     notificationSeeding = true
     notificationReadyAt = undefined
     seenEscalations.clear()
@@ -402,6 +768,7 @@ export function installWatch(port: TuiPort, options: WatchCommandOptions = {}): 
             await grant.downgrade()
           }}
           onDelegation={() => openDelegation()}
+          onRecovery={(taskID) => openRecovery("ordinary", taskID)}
         />
       ),
       // A close from an older panel must not act for the one on screen now.
@@ -679,8 +1046,46 @@ export function installWatch(port: TuiPort, options: WatchCommandOptions = {}): 
           )
           return
         case "transfer":
-          port.toast("Watch ownership transfer is unavailable in this build.", "warning")
+          openRecovery({ branch: "ordinary" })
           return
+        case "recovery": {
+          const branchRaw = rest[0]?.trim()
+          if (!branchRaw) {
+            const s = feed.state()
+            const task = s.kind === "payload" ? s.payload.task : null
+            if (task === null) {
+              port.toast(USAGE, "warning")
+              return
+            }
+            openRecovery({ branch: "ordinary", taskID: task.taskID })
+            return
+          }
+          if (branchRaw === "ordinary") {
+            const taskID = rest[1]?.trim()
+            openRecovery({ branch: "ordinary", taskID })
+            return
+          }
+          if (branchRaw === "parent-cascade" || branchRaw === "cascade") {
+            const parentTaskID = rest[1]?.trim()
+            openRecovery({ branch: "parent-cascade", parentTaskID })
+            return
+          }
+          if (branchRaw === "child-rebind" || branchRaw === "rebind") {
+            const parentTaskID = rest[1]?.trim()
+            const childTaskID = rest[2]?.trim()
+            if (!parentTaskID || !childTaskID) {
+              port.toast("usage: /peers-watch recovery child-rebind <parentTaskID> <childTaskID>", "warning")
+              return
+            }
+            openRecovery({ branch: "child-rebind", parentTaskID, childTaskID })
+            return
+          }
+          port.toast(
+            `Unknown recovery branch "${branchRaw}". Valid branches: ordinary, cascade, child-rebind.`,
+            "warning",
+          )
+          return
+        }
         case "resume":
           port.toast("Resume is unavailable in this build.", "warning")
           return
@@ -695,15 +1100,20 @@ export function installWatch(port: TuiPort, options: WatchCommandOptions = {}): 
     disposed = true
     panelOpen = false
     delegationPanelOpen = false
+    recoveryPanelOpen = false
     panelSessionID = undefined
     delegationParentTaskID = undefined
+    recoveryTaskID = undefined
     setDelegationParentVersion(undefined)
     setDelegationParentPolicy(undefined)
+    setRecoveryTaskVersion(undefined)
     grant.clear()
     delegation.clear()
+    recovery.clear()
     lifecycleEpoch += 1
     feed.dispose()
     delegationFeed.dispose()
+    recoveryFeed.dispose()
   }
 }
 

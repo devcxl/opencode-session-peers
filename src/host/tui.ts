@@ -107,6 +107,28 @@ export interface WatchDelegationSource {
   read(request: WatchDelegationViewRequest): Promise<unknown>
 }
 
+/** The controlled TUI-only responsibility recovery channel; never the model tool. */
+export interface WatchRecoveryCallRequest {
+  readonly operation: "view" | "prepare" | "confirm"
+  readonly sessionID: string
+  readonly branch?: "ordinary" | "child-rebind" | "parent-cascade"
+  readonly taskID?: string
+  readonly parentTaskID?: string
+  readonly childTaskID?: string
+  readonly expectedVersion?: number
+  readonly expectedParentVersion?: number
+  readonly mode: "alert" | "limited-correction"
+  readonly intent: "transfer-only" | "resume-monitoring"
+  readonly deployment?: "single-host-same-location"
+  readonly challenge?: string
+  readonly termsDigest?: string
+}
+
+export interface WatchRecoverySource {
+  /** One explicit view, prepare or confirm call. Resolves with the raw answer. */
+  call(request: WatchRecoveryCallRequest): Promise<unknown>
+}
+
 /** The watch state, as the plugin at this location answers for it. */
 export interface WatchSource {
   /** One read-only snapshot. Resolves with the raw answer. */
@@ -143,6 +165,8 @@ export interface TuiPort {
   readonly watchGrant: WatchGrantSource
   /** The controlled delegation review channel at this TUI's own location. */
   readonly watchDelegation?: WatchDelegationSource
+  /** The controlled responsibility recovery review channel at this TUI's own location. */
+  readonly watchRecovery?: WatchRecoverySource
   /** Moves the session into a scope and reports the applied one. */
   setScope(sessionID: string, scope: string): Promise<unknown>
   /** A short message in the host's toast area, for a command with no dialog. */
@@ -269,6 +293,34 @@ export function createTuiPort(context: Plugin.Context): TuiPort {
           {
             sessionID: request.sessionID,
             parentTaskID: request.parentTaskID,
+          },
+          call(),
+        ),
+    },
+
+    watchRecovery: {
+      call: (request) =>
+        client.watchRecovery(
+          {
+            operation: request.operation,
+            sessionID: request.sessionID,
+            mode: request.mode,
+            intent: request.intent,
+            ...(request.branch !== undefined && request.branch !== "ordinary"
+              ? { branch: request.branch }
+              : {}),
+            ...(request.taskID === undefined ? {} : { taskID: request.taskID }),
+            ...(request.parentTaskID === undefined ? {} : { parentTaskID: request.parentTaskID }),
+            ...(request.childTaskID === undefined ? {} : { childTaskID: request.childTaskID }),
+            ...(request.expectedVersion === undefined
+              ? {}
+              : { expectedVersion: request.expectedVersion }),
+            ...(request.expectedParentVersion === undefined
+              ? {}
+              : { expectedParentVersion: request.expectedParentVersion }),
+            ...(request.deployment === undefined ? {} : { deployment: request.deployment }),
+            ...(request.challenge === undefined ? {} : { challenge: request.challenge }),
+            ...(request.termsDigest === undefined ? {} : { termsDigest: request.termsDigest }),
           },
           call(),
         ),
