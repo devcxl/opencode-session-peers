@@ -1,15 +1,16 @@
 # #64 host capability: minimal session observation journal
 
 Status: host-source candidate only. No production plugin whitelist, live service,
-or default persistence change is included. A read-only probe harness is
-prepared; the parent ran isolated core three times. All three runs failed in the
-harness, not in the host, and are recorded below. Full core still needs a clean
-rerun.
+production adapter, or default persistence change is included. The read-only
+host observation probe now passes isolated `core` and `journal` runs against the
+frozen candidate artifact (see “Final probe evidence”). This is probe evidence
+for the covered scenarios only, not a full #64 recovery claim or tuple support.
 
 ## Decision
 
-The host provides an exact observation baseline for existing Sessions without
-turning on `Bus` event persistence. `EventTable` is not copied, and no prompt,
+In the exercised probe scenarios, the host provides an exact observation baseline
+for existing Sessions without turning on `Bus` event persistence. The source
+contract still lists the untested cases below. `EventTable` is not copied, and no prompt,
 goal, tool argument/result, form answer, retry error body, credential, nonce, or
 complete inbox payload is added to the journal.
 
@@ -109,7 +110,8 @@ is `"exact"` only under the writer/version/head checks above, otherwise `"live"`
 
 ## Candidate artifact (parent build evidence)
 
-The parent built this source at `cf75a9a` and ran the root canonical check
+The parent built this source at `cf75a9a3b7c2e0437f1dc4b4a1153dce5735170f` and
+ran the root canonical check
 (`lint` 510 warnings / 0 errors, `typecheck` 35/35, 12 files, 458 pass / 0 fail
 / 2010 expects). The probe is pinned to that one artifact:
 
@@ -134,14 +136,20 @@ host's internal `move` control item; the runner delivers it and publishes
 `session.moved` before any model select/resolve. The optional `journal` run
 admits one real user input with `resume:false` and does not wake execution.
 
-Run only after the parent reads this checkpoint and authorizes a serve:
+The two evidence runs are independent; neither is an `all` run:
 
 ```sh
-TMPDIR=/tmp WATCH64_PROBE_CONFIRM=1 bun scripts/research/watchdog-64/run-probe.ts
-# optional inbox rows (still no model request):
-TMPDIR=/tmp WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=all \
+# core (fourth run)
+TMPDIR=/tmp WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=core \
+  bun scripts/research/watchdog-64/run-probe.ts
+
+# journal-only (fifth run; reuses core evidence conceptually, not in one process)
+TMPDIR=/tmp WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=journal \
   bun scripts/research/watchdog-64/run-probe.ts
 ```
+
+`WATCH64_PROBE_SCENARIOS=all` remains available for development, but it is not
+the evidence shape: core and journal were separate runs.
 
 `WATCH64_PROBE_CONFIRM=1` is the only switch that can start a service.
 `WATCH64_OPENCODE_BIN` may override the path only with an absolute path whose
@@ -213,19 +221,21 @@ database.
 
 - form pending/clear: this probe has no public host entry that creates a form
   without a tool turn;
-- the `deliver` journal operation, model-work transitions, execution
-  `starting`/`running`/`suspended`, and retry: require a real turn, a provider
-  failure or the deterministic stub;
+- delivery of a real user/compaction input for a turn: the control-only move
+  `deliver` row is covered by core, but a user-input `deliver` is not;
+- model-work transitions, execution `starting`/`running`/`suspended`, and retry:
+  require a real turn, a provider failure or the deterministic stub;
 - permission asks: no public probe entry;
-- the full session-peers plugin closed loop, #61/#63 integration and UI;
-- production whitelist, tuple support, the live/default service and a stable
-  release channel;
-- power-loss/exactly-once, GC/retention and multi-process concurrency;
+- aborting while host initialization is blocked: only the public adapter's
+  pre-aborted and post-start abort paths are observed;
 - an internal transition-subscriber count: the plugin context exposes none, so
   close/abort/return leak-freedom is behavioural plus location-disposal
   evidence, not a counter;
-- aborting while host initialization is blocked: only the public adapter's
-  pre-aborted and post-start abort paths are observed.
+- full session-peers ordinary/cascade -> source -> rebind and no-extra-queue
+  recovery; #61/#63 integration and UI;
+- real multi-process concurrency, power-loss/exactly-once, GC/retention;
+- production adapter wiring, whitelist, tuple support, the live/default service
+  and a stable release channel.
 
 ### How the report states coverage
 
@@ -241,12 +251,12 @@ the core move control item is not a user prompt. `modelRequestMeasured` /
 `externalModelEndpointMeasured` stay `false`. The absence of a model prompt is
 by construction, not a measured provider request count.
 
-### Probe run history (harness bugs, not host conclusions)
+### Probe run history (three harness bugs, then clean runs)
 
-Three isolated core runs by the parent were stopped cleanly (SIGTERM, port
-closed; live service digest unchanged at `fe79ebf3151c4a3fdb132d6b3193fca2`).
-All three failures were in this probe harness, so none is evidence for or
-against the host journal contract:
+Three earlier isolated core runs by the parent were stopped cleanly (SIGTERM,
+port closed; live service digest unchanged at
+`fe79ebf3151c4a3fdb132d6b3193fca2`). All three failures were in this probe
+harness, so none is evidence for or against the host journal contract:
 
 1. The read-only sentinel used SQL `PRAGMA busy_timeout = 2_000`, which SQLite
    rejects. The parent fixed it to `2000` in integration (`5973bf4`), with a
@@ -275,29 +285,73 @@ against the host journal contract:
    stayed `fe79ebf3151c4a3fdb132d6b3193fca2`; none of that is host protocol
    evidence.
 
-Those runs did prove only the real `ctx.session.observe` path and the untouched
-live registry, not the full core or journal protocol. The report's
-`coverage.verified` reflects exactly that; it is not a host support claim.
+The first three runs did not prove the full protocol. The fourth core and fifth
+journal runs below do so for the covered scenarios only.
+
+### Final probe evidence
+
+Artifact for both runs: the frozen path above, `opencode
+v2.3.0-watchdog-lifecycle.1`, SHA-256
+`2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`, source
+`cf75a9a3b7c2e0437f1dc4b4a1153dce5735170f`. Both runs used the fresh-scratch
+isolation and the minimal environment described above.
+
+**Core (fourth run)** — `WATCH64_PROBE_SCENARIOS=core`:
+
+- report: `/tmp/opencode/watch64-core-report.hWYR19.json`
+- scratch: `/tmp/opencode/opencode/watchdog-64-observation-hCLasV`
+- `ok=true`, exit 0, **166 checks / 0 failed**, **13 verified claims**
+- servers: phase-1 PID 3493727 / port 43759; phase-2 PID 3493807 / port 37365;
+  both `stopped after SIGTERM`, port closed
+- live service digest before/after: `fe79ebf3151c4a3fdb132d6b3193fca2`
+- verified: idle baseline; contract 1/boot+incarnation/read-only location;
+  cursor/ordinal and exact inbox; metadata-only journal; session-missing;
+  cross-location; control-only move transitions and journal rows; delete
+  barrier/history survival; close/abort/return; eviction incarnation; restart
+  boot plus cold baseline; live registry untouched
+- the control-only move journal contains `enqueue` (`inboxType=move`,
+  `delivery=steer`), `deliver` (`inboxType=move`) and the `moved` barrier; no
+  user prompt was admitted. `manifest.promptAdmission="none"`,
+  `controlOnlyMoveObserved=true`.
+
+**Journal-only (fifth run)** — `WATCH64_PROBE_SCENARIOS=journal`:
+
+- report: `/tmp/opencode/watchdog-64-journal-report.gIHWeu.json`
+- scratch: `/tmp/opencode/opencode/watchdog-64-observation-xEVi5U`
+- `ok=true`, exit 0, **50 checks / 0 failed**, **3 verified claims**
+- server: PID 3494824 / port 40959, `stopped after SIGTERM`, port closed
+- same live service digest before/after
+- one fresh session admitted a `resume:false` sentinel input; enqueue ->
+  delivery change (steer -> queue) -> cancel produced ordered metadata; persisted
+  rows/head agreed; inbox was empty and execution stayed idle; no prompt/input
+  sentinel appeared in events, journal rows or the probe log
+- `manifest.promptAdmission="resume:false-only-observed"`;
+  `controlOnlyMoveObserved=false` because this run has no move control item.
+
+These are two independent runs, not one `all` run. Reports and retained scratch
+trees are parent-owned; retention and cleanup are the parent's responsibility.
+`modelRequestMeasured` and `externalModelEndpointMeasured` remain `false`; no
+provider-call counter is claimed.
 
 ### Checkpoint status and residual risk
 
-This checkpoint contains the harness, the controlled plugin and pure tests. The
-parent must rerun isolated core; this worktree did not start a serve. Independent
-advisor review was not available (quota 429), so no independent-review pass is
-claimed. The known untested facts remain the core move/delete/eviction/restart
-checks, the opt-in journal rows, and every item in “Not covered”.
+The probe harness is complete for the covered core/journal scenarios; this
+worktree did not start a serve. The evidence is the parent's fourth/fifth runs
+above. It does **not** add a typed production adapter, whitelist or tuple
+support, and it does not claim full #64 recovery or a full session-peers protocol
+run. Independent advisor review was not available (quota 429), so no
+independent-review pass is claimed.
 
-Residual risks to check on the first authorized rerun: `debug.location.evict`
-must exist in this artifact and must actually dispose the location; plugin
-cleanup must run on SIGTERM for the stop checks; and the move check deliberately
-consumes a host `move` control item. That item is not a user prompt, model
-request or steer correction, but the journal will show its enqueue/deliver/moved
-metadata.
+The previously listed eviction/cleanup checks passed in core. Remaining work is
+the “Not covered” list: forms, user-input `deliver`/model transitions/retry,
+permissions, blocked-init abort, leak counter, ordinary/cascade -> source ->
+rebind, no-extra-queue recovery, real multi-process, power-loss and production
+wiring.
 
 Targeted checks:
 
 ```sh
-bun test test/watchdog-64-observation-probe.test.ts
+bun test test/watchdog-64-observation-probe.test.ts test/watchdog-64-journal-sentinel.test.ts
 bunx tsc --noEmit
 ```
 
