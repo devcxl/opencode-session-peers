@@ -17,7 +17,7 @@ import {
   type WatchApplication,
   type WatchRecoveryPort,
 } from "../src/watch/service.ts"
-import type { RecoveryObservation } from "../src/watch/recovery.ts"
+import type { RecoveryEvidence, RecoveryEvidenceStable } from "../src/watch/recovery-evidence.ts"
 
 const runtimeVersion = (() => {
   const db = new Database(":memory:")
@@ -48,17 +48,20 @@ const NEW_OWNER = "act-new"
 const DIRECTORY = "/tmp/opencode/recovery-service"
 const SCOPE = "project-a"
 
-function observation(overrides: Partial<RecoveryObservation> = {}): RecoveryObservation {
+function evidence(overrides: Partial<RecoveryEvidenceStable> = {}): RecoveryEvidence {
   return {
+    kind: "stable",
+    sessionID: TARGET,
+    observedAt: 999,
+    directory: DIRECTORY,
     contractVersion: 1,
-    bootID: "boot-1",
+    boot: "boot-1",
     incarnation: "inc-1",
     revision: 1,
-    inboxFrontier: 1,
-    inboxCoverage: "exact",
-    trusted: true,
-    gap: false,
-    reason: null,
+    inboxCursor: 1,
+    inboxOrdinal: 1,
+    coverage: { execution: "exact", forms: "exact", retry: "exact", inbox: "exact" },
+    execution: { state: "idle", claimed: false, lastBusyAt: 900, lastIdleAt: 950, outcome: "succeeded" },
     ...overrides,
   }
 }
@@ -68,11 +71,12 @@ interface Harness {
   readonly app: WatchApplication
   readonly clock: { value: number }
   readonly changes: { value: number }
+  readonly evidenceCalls: { value: number }
   readonly close: () => void
 }
 
 interface HarnessOptions {
-  readonly observe?: RecoveryObservation
+  readonly evidence?: RecoveryEvidence
   readonly scopeVersion?: string
   readonly scopeAfterObserve?: { readonly directory: string; readonly peerScope: string; readonly version?: string } | null
   readonly onScope?: (call: number) => Promise<void>
@@ -88,6 +92,7 @@ function harness(options: HarnessOptions = {}): Harness {
   const opened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
   if (!opened.ok) throw new Error(`${opened.code}: ${opened.detail}`)
   let scopeCalls = 0
+  const evidenceCalls = { value: 0 }
   const port: WatchRecoveryPort = {
     async scope(sessionID) {
       scopeCalls += 1
@@ -102,12 +107,13 @@ function harness(options: HarnessOptions = {}): Harness {
         ...(options.scopeVersion === undefined ? {} : { version: options.scopeVersion }),
       }
     },
-    ...(options.observe === undefined
+    ...(options.evidence === undefined
       ? {}
       : {
-          async observe(input) {
+          async evidence() {
+            evidenceCalls.value += 1
             await options.onObserve?.()
-            return input.sessionID === TARGET ? options.observe! : null
+            return options.evidence!
           },
         }),
   }
@@ -126,6 +132,7 @@ function harness(options: HarnessOptions = {}): Harness {
     app,
     clock,
     changes,
+    evidenceCalls,
     close() {
       app.dispose()
       opened.ledger.close()
@@ -299,7 +306,7 @@ describeService("recovery service", () => {
   })
 
   test("transfer-only preserves paused and resume-monitoring stays unavailable", async () => {
-    const h = harness({ observe: observation() })
+    const h = harness({ evidence: evidence() })
     try {
       let task = seed(h.ledger)
       const paused = h.ledger.control({
@@ -381,12 +388,12 @@ describeService("recovery service", () => {
         ok: false,
         failure: { code: "E_WATCH_UNSUPPORTED" },
       })
-      expect(unavailable.missingEvidence).toContain("host observation")
+      expect(unavailable.missingEvidence).toContain("fresh typed evidence")
     } finally {
       noObservation.close()
     }
 
-    const live = harness({ observe: observation({ inboxCoverage: "live" }) })
+    const live = harness({ evidence: evidence({ coverage: { execution: "exact", forms: "exact", retry: "exact", inbox: "live" } }) })
     try {
       const task = seed(live.ledger)
       quiesce(live.ledger, task, live.clock)
@@ -404,7 +411,7 @@ describeService("recovery service", () => {
       live.close()
     }
 
-    const exact = harness({ observe: observation() })
+    const exact = harness({ evidence: evidence() })
     try {
       const task = seed(exact.ledger)
       quiesce(exact.ledger, task, exact.clock)
@@ -460,7 +467,7 @@ describeService("recovery service", () => {
 
   test("a scope change during observe refuses prepare without issuing a challenge", async () => {
     const h = harness({
-      observe: observation(),
+      evidence: evidence(),
       scopeVersion: "v1",
       scopeAfterObserve: { directory: DIRECTORY, peerScope: SCOPE, version: "v2" },
     })
@@ -549,8 +556,7 @@ describeService("recovery service", () => {
       entered = resolve
     })
     const h = harness({
-      observe: observation(),
-      onObserve: async () => {
+      onScope: async () => {
         entered()
         await gate
       },
@@ -612,8 +618,7 @@ describeService("recovery service", () => {
       entered = resolve
     })
     const h = harness({
-      observe: observation(),
-      onObserve: async () => {
+      onScope: async () => {
         entered()
         await gate
       },
@@ -646,7 +651,7 @@ describeService("recovery service", () => {
 
   test("a disappearing scope version token is stale, not a value-only match", async () => {
     const h = harness({
-      observe: observation(),
+      evidence: evidence(),
       scopeVersion: "v1",
       scopeAfterObserve: { directory: DIRECTORY, peerScope: SCOPE },
     })
@@ -667,6 +672,63 @@ describeService("recovery service", () => {
       })
     } finally {
       h.close()
+    }
+  })
+
+  test("alert transfer-only never opens fresh evidence, while limited reports wait facts", async () => {
+    const alertHarness = harness({ evidence: evidence() })
+    try {
+      const task = seed(alertHarness.ledger)
+      quiesce(alertHarness.ledger, task, alertHarness.clock)
+      const prepared = await alertHarness.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(prepared.ok).toBe(true)
+      expect(alertHarness.evidenceCalls.value).toBe(0)
+    } finally {
+      alertHarness.close()
+    }
+
+    const pending = harness({ evidence: { kind: "missing", reason: "permission-pending", detail: null } })
+    try {
+      const task = seed(pending.ledger)
+      quiesce(pending.ledger, task, pending.clock)
+      const prepared = await pending.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+      })
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        missingEvidence: "permission-pending",
+      })
+    } finally {
+      pending.close()
+    }
+
+    const wrongLocation = harness({ evidence: evidence({ directory: "/tmp/opencode/other" }) })
+    try {
+      const task = seed(wrongLocation.ledger)
+      quiesce(wrongLocation.ledger, task, wrongLocation.clock)
+      const prepared = await wrongLocation.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+      })
+      expect(prepared).toMatchObject({ ok: false, challenge: null })
+    } finally {
+      wrongLocation.close()
     }
   })
 })

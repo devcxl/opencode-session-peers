@@ -62,7 +62,6 @@ import {
   type RecoveryGateResult,
   type RecoveryHostFacts,
   type RecoveryIntent,
-  type RecoveryObservation,
   type RecoveryScopeFacts,
   type RecoveryStopReason,
 } from "./recovery.ts"
@@ -73,6 +72,7 @@ import {
   type RecoveryReviewView,
   type RecoverySourceGrantView,
 } from "./recovery-contract.ts"
+import type { RecoveryEvidence } from "./recovery-evidence.ts"
 import { WATCH_DELEGATED_RECOVERY_TERMS, WATCH_PARENT_CASCADE_TERMS } from "./delegation-recovery.ts"
 import { watchAlertView, watchCapability, watchControls, watchTaskView } from "./view.ts"
 
@@ -150,14 +150,13 @@ export interface WatchRecoveryPort {
     readonly directory: string
   } | null>
   /**
-   * Present only when this build has a verified observation runtime tuple.
-   * A production port is wired deliberately; no environment/model flag makes
-   * one appear. Tests inject a factory to exercise the seam.
+   * Fresh typed evidence from the host observation + permission/ask reads.
+   * Production has no verified runtime tuple until the host lane is wired.
    */
-  readonly observe?: (input: {
+  readonly evidence?: (input: {
     readonly sessionID: string
     readonly taskID: string
-  }) => Promise<RecoveryObservation | null>
+  }) => Promise<RecoveryEvidence>
 }
 
 /** The independent controlled delegation review; no model tool can reach it. */
@@ -768,12 +767,39 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     sourceGrants: [],
   })
 
+  const recoveryHostFromEvidence = (
+    evidence: RecoveryEvidence | null,
+    scope: RecoveryScopeFacts | null,
+    requireHost: boolean,
+  ): RecoveryHostFacts => {
+    const stable = evidence?.kind === "stable" ? evidence : null
+    return {
+      contractVersion: stable?.contractVersion ?? null,
+      location: stable?.directory ?? (requireHost ? null : (scope?.directory ?? null)),
+      peerScope: scope?.peerScope ?? null,
+      bootID: stable?.boot ?? null,
+      incarnation: stable?.incarnation ?? null,
+      revision: stable?.revision ?? null,
+      inboxFrontier: stable?.inboxCursor ?? null,
+      inboxCoverage: stable?.coverage.inbox ?? null,
+      trusted: stable !== null,
+      gap: evidence !== null && stable === null,
+      reason:
+        evidence === null
+          ? "fresh typed recovery evidence is unavailable"
+          : evidence.kind === "stable"
+            ? null
+            : evidence.reason,
+    }
+  }
+
   interface RecoveryRead {
     readonly ledger: WatchLedger
     readonly task: WatchTaskRecord
     readonly facts: RecoveryFacts
     readonly scope: RecoveryScopeFacts | null
-    readonly observation: RecoveryObservation | null
+    readonly evidence: RecoveryEvidence | null
+    readonly evidenceMissing: string | null
     readonly host: RecoveryHostFacts
     readonly gate: RecoveryGateResult
   }
@@ -859,15 +885,18 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     const checkedBefore = readBound()
     if (!checkedBefore.ok) return checkedBefore
 
-    let observation: RecoveryObservation | null = null
-    if (port?.observe !== undefined) {
+    let evidence: RecoveryEvidence | null = null
+    if (
+      (input.mode === "limited-correction" || input.intent === "resume-monitoring") &&
+      port?.evidence !== undefined
+    ) {
       try {
-        observation = await port.observe({
+        evidence = await port.evidence({
           sessionID: firstTask.targetSessionID,
           taskID: firstTask.taskID,
         })
       } catch {
-        observation = null
+        evidence = null
       }
     }
     if (closing) return { ok: false, failure: closingFailure() }
@@ -891,19 +920,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
 
     const task = checkedAfterScope.facts.task
     const scope = scopeFinal
-    const host: RecoveryHostFacts = {
-      contractVersion: observation?.contractVersion ?? null,
-      location: scope?.directory ?? null,
-      peerScope: scope?.peerScope ?? null,
-      bootID: observation?.bootID ?? null,
-      incarnation: observation?.incarnation ?? null,
-      revision: observation?.revision ?? null,
-      inboxFrontier: observation?.inboxFrontier ?? null,
-      inboxCoverage: observation?.inboxCoverage ?? null,
-      trusted: observation?.trusted ?? false,
-      gap: observation?.gap ?? false,
-      reason: observation?.reason ?? null,
-    }
+    const requireHost = input.mode === "limited-correction" || input.intent === "resume-monitoring"
+    const host = recoveryHostFromEvidence(evidence, scope, requireHost)
     const gate = recoveryGate({
       task,
       oldOwnerActivation: task.ownerActivation,
@@ -930,7 +948,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         task,
         facts: checkedAfterScope.facts,
         scope,
-        observation,
+        evidence,
+        evidenceMissing: evidence?.kind === "missing" ? evidence.reason : null,
         host,
         gate,
       },
@@ -974,7 +993,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     readonly parentScope: RecoveryScopeFacts | null
     readonly parentSession: { readonly parentID: string | null; readonly directory: string } | null
     readonly childSession: { readonly parentID: string | null; readonly directory: string } | null
-    readonly observation: RecoveryObservation | null
+    readonly evidence: RecoveryEvidence | null
     readonly host: RecoveryHostFacts
     readonly gate: RecoveryGateResult
     readonly missingEvidence: string | null
@@ -1077,21 +1096,21 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     const first = load()
     if (!first.ok) return first
     const port = recoveryPortFor()
-    const readObservation = async (): Promise<RecoveryObservation | null> => {
-      if (port?.observe === undefined) return null
+    const readEvidence = async (): Promise<RecoveryEvidence | null> => {
+      if (port?.evidence === undefined) return null
       try {
-        return await port.observe({ sessionID: first.child.targetSessionID, taskID: first.child.taskID })
+        return await port.evidence({ sessionID: first.child.targetSessionID, taskID: first.child.taskID })
       } catch {
         return null
       }
     }
-    const [parentScopeA, childScopeA, parentSessionA, childSessionA, observation] = await Promise.all([
+    const [parentScopeA, childScopeA, parentSessionA, childSessionA, evidence] = await Promise.all([
       recoveryScopeRead(first.parent.targetSessionID),
       recoveryScopeRead(first.child.targetSessionID),
       recoverySessionRead(first.parent.targetSessionID),
       recoverySessionRead(first.child.targetSessionID),
       input.mode === "limited-correction" || input.intent === "resume-monitoring"
-        ? readObservation()
+        ? readEvidence()
         : Promise.resolve(null),
     ])
     if (closing) return { ok: false, failure: closingFailure() }
@@ -1147,19 +1166,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     const source = third.source
     const parentScope = parentScopeB
     const childScope = childScopeB
-    const host: RecoveryHostFacts = {
-      contractVersion: observation?.contractVersion ?? null,
-      location: childScope?.directory ?? null,
-      peerScope: childScope?.peerScope ?? null,
-      bootID: observation?.bootID ?? null,
-      incarnation: observation?.incarnation ?? null,
-      revision: observation?.revision ?? null,
-      inboxFrontier: observation?.inboxFrontier ?? null,
-      inboxCoverage: observation?.inboxCoverage ?? null,
-      trusted: observation?.trusted ?? false,
-      gap: observation?.gap ?? false,
-      reason: observation?.reason ?? null,
-    }
+    const requireHost = input.mode === "limited-correction" || input.intent === "resume-monitoring"
+    const host = recoveryHostFromEvidence(evidence, childScope, requireHost)
     const gate = recoveryGate({
       task: child,
       oldOwnerActivation: child.ownerActivation,
@@ -1249,6 +1257,9 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     ) {
       missing.push("the current location or plugin scope differs from the delegated link")
     }
+    if (input.mode === "limited-correction" && evidence?.kind === "missing") {
+      missing.push(`fresh recovery evidence: ${evidence.reason}`)
+    }
     if (!gate.allowed) missing.push(gate.missingEvidence ?? "the child recovery gate is closed")
     const authorized = missing.length === 0
     const baseReview = delegatedReviewFor(
@@ -1276,7 +1287,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         parentScope,
         parentSession: parentSessionB,
         childSession: childSessionB,
-        observation,
+        evidence,
         host,
         gate,
         missingEvidence: missing[0] ?? null,
@@ -1301,7 +1312,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     readonly parentSession: { readonly parentID: string | null; readonly directory: string } | null
     readonly children: readonly CascadeChildRead[]
     readonly grants: readonly DelegationGrantRecord[]
-    readonly observation: RecoveryObservation | null
+    readonly evidence: RecoveryEvidence | null
     readonly host: RecoveryHostFacts
     readonly gate: RecoveryGateResult
     readonly missingEvidence: string | null
@@ -1367,16 +1378,16 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       }
     }
     const port = recoveryPortFor()
-    const readObservation = async (): Promise<RecoveryObservation | null> => {
-      if (port?.observe === undefined) return null
+    const readEvidence = async (): Promise<RecoveryEvidence | null> => {
+      if (port?.evidence === undefined) return null
       try {
-        return await port.observe({ sessionID: first.parent.targetSessionID, taskID: first.parent.taskID })
+        return await port.evidence({ sessionID: first.parent.targetSessionID, taskID: first.parent.taskID })
       } catch {
         return null
       }
     }
     const childSessions = [...first.children.map((child) => child.task.targetSessionID)]
-    const [parentScopeA, parentSessionA, childFactsA, observation] = await Promise.all([
+    const [parentScopeA, parentSessionA, childFactsA, evidence] = await Promise.all([
       recoveryScopeRead(first.parent.targetSessionID),
       recoverySessionRead(first.parent.targetSessionID),
       Promise.all(
@@ -1386,7 +1397,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         })),
       ),
       input.mode === "limited-correction" || input.intent === "resume-monitoring"
-        ? readObservation()
+        ? readEvidence()
         : Promise.resolve(null),
     ])
     if (closing) return { ok: false, failure: closingFailure() }
@@ -1475,19 +1486,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         sourceGrantState: linkGrant?.state === "granted" ? "granted" : "revoked",
       }
     })
-    const host: RecoveryHostFacts = {
-      contractVersion: observation?.contractVersion ?? null,
-      location: parentScope?.directory ?? null,
-      peerScope: parentScope?.peerScope ?? null,
-      bootID: observation?.bootID ?? null,
-      incarnation: observation?.incarnation ?? null,
-      revision: observation?.revision ?? null,
-      inboxFrontier: observation?.inboxFrontier ?? null,
-      inboxCoverage: observation?.inboxCoverage ?? null,
-      trusted: observation?.trusted ?? false,
-      gap: observation?.gap ?? false,
-      reason: observation?.reason ?? null,
-    }
+    const requireHost = input.mode === "limited-correction" || input.intent === "resume-monitoring"
+    const host = recoveryHostFromEvidence(evidence, parentScope, requireHost)
     const gate = recoveryGate({
       task: parent,
       oldOwnerActivation: parent.ownerActivation,
@@ -1564,6 +1564,9 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         missing.push("an active source grant is at another location or scope")
       }
     }
+    if (input.mode === "limited-correction" && evidence?.kind === "missing") {
+      missing.push(`fresh recovery evidence: ${evidence.reason}`)
+    }
     if (!gate.allowed) missing.push(gate.missingEvidence ?? "the parent recovery gate is closed")
     const authorized = missing.length === 0
     const review = cascadeReviewFor(
@@ -1585,7 +1588,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         parentSession: parentSessionB,
         children: childReads,
         grants,
-        observation,
+        evidence,
         host,
         gate,
         missingEvidence: missing[0] ?? null,
@@ -2595,7 +2598,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
       })
       if (!read.ok) return recoveryFailure(read.failure)
-      const { task, facts, gate, observation, scope } = read.value
+      const { task, facts, gate, evidence, scope } = read.value
       const review = recoveryReviewFor(
         task,
         input.mode,
@@ -2614,15 +2617,16 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           delegated,
         )
       }
+      if (input.mode === "limited-correction" && evidence?.kind !== "stable") {
+        const reason = evidence?.kind === "missing" ? evidence.reason : "fresh typed evidence is unavailable"
+        return recoveryFailure(
+          unsupported(`Limited correction needs verified fresh evidence; ${reason}.`),
+          review,
+          reason,
+        )
+      }
       if (!gate.allowed) {
         return recoveryFailure(recoveryGateFailure(gate.stopReason), review, gate.missingEvidence)
-      }
-      if (input.mode === "limited-correction" && observation === null) {
-        return recoveryFailure(
-          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
-          review,
-          "a verified host observation adapter",
-        )
       }
       if (scope === null) {
         return recoveryFailure(
@@ -2644,15 +2648,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         mode: input.mode,
         intent: input.intent,
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
-        ...(observation === null || input.mode !== "limited-correction"
+        ...(evidence?.kind !== "stable" || input.mode !== "limited-correction"
           ? {}
           : {
-              hostContractVersion: observation.contractVersion ?? undefined,
-              hostBootID: observation.bootID ?? undefined,
-              hostIncarnation: observation.incarnation ?? undefined,
-              hostRevision: observation.revision ?? undefined,
-              hostInboxFrontier: observation.inboxFrontier ?? undefined,
-              hostInboxCoverage: observation.inboxCoverage,
+              hostContractVersion: evidence.contractVersion ?? undefined,
+              hostBootID: evidence.boot ?? undefined,
+              hostIncarnation: evidence.incarnation ?? undefined,
+              hostRevision: evidence.revision ?? undefined,
+              hostInboxFrontier: evidence.inboxCursor ?? undefined,
+              hostInboxCoverage: evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
       })
@@ -2702,7 +2706,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
       })
       if (!read.ok) return recoveryFailure(read.failure)
-      const { task, facts, gate, observation, scope } = read.value
+      const { task, facts, gate, evidence, scope } = read.value
       const review = recoveryReviewFor(
         task,
         input.mode,
@@ -2721,15 +2725,16 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           delegated,
         )
       }
+      if (input.mode === "limited-correction" && evidence?.kind !== "stable") {
+        const reason = evidence?.kind === "missing" ? evidence.reason : "fresh typed evidence is unavailable"
+        return recoveryFailure(
+          unsupported(`Limited correction needs verified fresh evidence; ${reason}.`),
+          review,
+          reason,
+        )
+      }
       if (!gate.allowed) {
         return recoveryFailure(recoveryGateFailure(gate.stopReason), review, gate.missingEvidence)
-      }
-      if (input.mode === "limited-correction" && observation === null) {
-        return recoveryFailure(
-          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
-          review,
-          "a verified host observation adapter",
-        )
       }
       if (scope === null || facts.stop.closedAt === null) {
         return recoveryFailure(
@@ -2752,15 +2757,24 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         deployment: input.deployment ?? null,
         stopClosedAt: facts.stop.closedAt,
         hostContractVersion:
-          input.mode === "limited-correction" ? (observation?.contractVersion ?? null) : null,
-        hostBootID: input.mode === "limited-correction" ? (observation?.bootID ?? null) : null,
+          input.mode === "limited-correction" && evidence?.kind === "stable"
+            ? evidence.contractVersion
+            : null,
+        hostBootID: input.mode === "limited-correction" && evidence?.kind === "stable" ? evidence.boot : null,
         hostIncarnation:
-          input.mode === "limited-correction" ? (observation?.incarnation ?? null) : null,
-        hostRevision: input.mode === "limited-correction" ? (observation?.revision ?? null) : null,
+          input.mode === "limited-correction" && evidence?.kind === "stable"
+            ? evidence.incarnation
+            : null,
+        hostRevision:
+          input.mode === "limited-correction" && evidence?.kind === "stable" ? evidence.revision : null,
         hostInboxFrontier:
-          input.mode === "limited-correction" ? (observation?.inboxFrontier ?? null) : null,
+          input.mode === "limited-correction" && evidence?.kind === "stable"
+            ? evidence.inboxCursor
+            : null,
         hostInboxCoverage:
-          input.mode === "limited-correction" ? (observation?.inboxCoverage ?? null) : null,
+          input.mode === "limited-correction" && evidence?.kind === "stable"
+            ? evidence.coverage.inbox
+            : null,
       })
       if (termsDigest.value !== currentTerms) {
         return recoveryFailure(
@@ -2788,15 +2802,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         intent: input.intent,
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
         termsDigest: termsDigest.value,
-        ...(observation === null || input.mode !== "limited-correction"
+        ...(evidence?.kind !== "stable" || input.mode !== "limited-correction"
           ? {}
           : {
-              hostContractVersion: observation.contractVersion ?? undefined,
-              hostBootID: observation.bootID ?? undefined,
-              hostIncarnation: observation.incarnation ?? undefined,
-              hostRevision: observation.revision ?? undefined,
-              hostInboxFrontier: observation.inboxFrontier ?? undefined,
-              hostInboxCoverage: observation.inboxCoverage,
+              hostContractVersion: evidence.contractVersion ?? undefined,
+              hostBootID: evidence.boot ?? undefined,
+              hostIncarnation: evidence.incarnation ?? undefined,
+              hostRevision: evidence.revision ?? undefined,
+              hostInboxFrontier: evidence.inboxCursor ?? undefined,
+              hostInboxCoverage: evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
       })
@@ -2891,11 +2905,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           recoveryContext.missingEvidence,
         )
       }
-      if (input.mode === "limited-correction" && recoveryContext.observation === null) {
+      if (input.mode === "limited-correction" && recoveryContext.evidence?.kind !== "stable") {
+        const reason =
+          recoveryContext.evidence?.kind === "missing"
+            ? recoveryContext.evidence.reason
+            : "fresh typed evidence is unavailable"
         return recoveryFailure(
-          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
+          unsupported(`Limited correction needs verified fresh evidence; ${reason}.`),
           recoveryContext.review,
-          "a verified host observation adapter",
+          reason,
         )
       }
       const prepared = recoveryContext.ledger.prepareDelegatedRecovery({
@@ -2912,15 +2930,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         mode: input.mode,
         intent: input.intent,
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
-        ...(recoveryContext.observation === null
+        ...(recoveryContext.evidence?.kind !== "stable"
           ? {}
           : {
-              hostContractVersion: recoveryContext.observation.contractVersion ?? undefined,
-              hostBootID: recoveryContext.observation.bootID ?? undefined,
-              hostIncarnation: recoveryContext.observation.incarnation ?? undefined,
-              hostRevision: recoveryContext.observation.revision ?? undefined,
-              hostInboxFrontier: recoveryContext.observation.inboxFrontier ?? undefined,
-              hostInboxCoverage: recoveryContext.observation.inboxCoverage,
+              hostContractVersion: recoveryContext.evidence.contractVersion ?? undefined,
+              hostBootID: recoveryContext.evidence.boot ?? undefined,
+              hostIncarnation: recoveryContext.evidence.incarnation ?? undefined,
+              hostRevision: recoveryContext.evidence.revision ?? undefined,
+              hostInboxFrontier: recoveryContext.evidence.inboxCursor ?? undefined,
+              hostInboxCoverage: recoveryContext.evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
       })
@@ -3000,11 +3018,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           recoveryContext.missingEvidence,
         )
       }
-      if (input.mode === "limited-correction" && recoveryContext.observation === null) {
+      if (input.mode === "limited-correction" && recoveryContext.evidence?.kind !== "stable") {
+        const reason =
+          recoveryContext.evidence?.kind === "missing"
+            ? recoveryContext.evidence.reason
+            : "fresh typed evidence is unavailable"
         return recoveryFailure(
-          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
+          unsupported(`Limited correction needs verified fresh evidence; ${reason}.`),
           recoveryContext.review,
-          "a verified host observation adapter",
+          reason,
         )
       }
       const confirmed = recoveryContext.ledger.confirmDelegatedRecovery({
@@ -3023,15 +3045,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
         challenge: challenge.value,
         termsDigest: termsDigest.value,
-        ...(recoveryContext.observation === null
+        ...(recoveryContext.evidence?.kind !== "stable"
           ? {}
           : {
-              hostContractVersion: recoveryContext.observation.contractVersion ?? undefined,
-              hostBootID: recoveryContext.observation.bootID ?? undefined,
-              hostIncarnation: recoveryContext.observation.incarnation ?? undefined,
-              hostRevision: recoveryContext.observation.revision ?? undefined,
-              hostInboxFrontier: recoveryContext.observation.inboxFrontier ?? undefined,
-              hostInboxCoverage: recoveryContext.observation.inboxCoverage,
+              hostContractVersion: recoveryContext.evidence.contractVersion ?? undefined,
+              hostBootID: recoveryContext.evidence.boot ?? undefined,
+              hostIncarnation: recoveryContext.evidence.incarnation ?? undefined,
+              hostRevision: recoveryContext.evidence.revision ?? undefined,
+              hostInboxFrontier: recoveryContext.evidence.inboxCursor ?? undefined,
+              hostInboxCoverage: recoveryContext.evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
       })
@@ -3122,11 +3144,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           recoveryContext.missingEvidence,
         )
       }
-      if (input.mode === "limited-correction" && recoveryContext.observation === null) {
+      if (input.mode === "limited-correction" && recoveryContext.evidence?.kind !== "stable") {
+        const reason =
+          recoveryContext.evidence?.kind === "missing"
+            ? recoveryContext.evidence.reason
+            : "fresh typed evidence is unavailable"
         return recoveryFailure(
-          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
+          unsupported(`Limited correction needs verified fresh evidence; ${reason}.`),
           recoveryContext.review,
-          "a verified host observation adapter",
+          reason,
         )
       }
       const prepared = recoveryContext.ledger.prepareParentCascade({
@@ -3142,15 +3168,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         mode: input.mode,
         intent: input.intent,
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
-        ...(recoveryContext.observation === null
+        ...(recoveryContext.evidence?.kind !== "stable"
           ? {}
           : {
-              hostContractVersion: recoveryContext.observation.contractVersion ?? undefined,
-              hostBootID: recoveryContext.observation.bootID ?? undefined,
-              hostIncarnation: recoveryContext.observation.incarnation ?? undefined,
-              hostRevision: recoveryContext.observation.revision ?? undefined,
-              hostInboxFrontier: recoveryContext.observation.inboxFrontier ?? undefined,
-              hostInboxCoverage: recoveryContext.observation.inboxCoverage,
+              hostContractVersion: recoveryContext.evidence.contractVersion ?? undefined,
+              hostBootID: recoveryContext.evidence.boot ?? undefined,
+              hostIncarnation: recoveryContext.evidence.incarnation ?? undefined,
+              hostRevision: recoveryContext.evidence.revision ?? undefined,
+              hostInboxFrontier: recoveryContext.evidence.inboxCursor ?? undefined,
+              hostInboxCoverage: recoveryContext.evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
       })
@@ -3223,11 +3249,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           recoveryContext.missingEvidence,
         )
       }
-      if (input.mode === "limited-correction" && recoveryContext.observation === null) {
+      if (input.mode === "limited-correction" && recoveryContext.evidence?.kind !== "stable") {
+        const reason =
+          recoveryContext.evidence?.kind === "missing"
+            ? recoveryContext.evidence.reason
+            : "fresh typed evidence is unavailable"
         return recoveryFailure(
-          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
+          unsupported(`Limited correction needs verified fresh evidence; ${reason}.`),
           recoveryContext.review,
-          "a verified host observation adapter",
+          reason,
         )
       }
       const confirmed = recoveryContext.ledger.confirmParentCascade({
@@ -3245,15 +3275,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
         challenge: challenge.value,
         termsDigest: termsDigest.value,
-        ...(recoveryContext.observation === null
+        ...(recoveryContext.evidence?.kind !== "stable"
           ? {}
           : {
-              hostContractVersion: recoveryContext.observation.contractVersion ?? undefined,
-              hostBootID: recoveryContext.observation.bootID ?? undefined,
-              hostIncarnation: recoveryContext.observation.incarnation ?? undefined,
-              hostRevision: recoveryContext.observation.revision ?? undefined,
-              hostInboxFrontier: recoveryContext.observation.inboxFrontier ?? undefined,
-              hostInboxCoverage: recoveryContext.observation.inboxCoverage,
+              hostContractVersion: recoveryContext.evidence.contractVersion ?? undefined,
+              hostBootID: recoveryContext.evidence.boot ?? undefined,
+              hostIncarnation: recoveryContext.evidence.incarnation ?? undefined,
+              hostRevision: recoveryContext.evidence.revision ?? undefined,
+              hostInboxFrontier: recoveryContext.evidence.inboxCursor ?? undefined,
+              hostInboxCoverage: recoveryContext.evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
       })

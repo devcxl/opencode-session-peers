@@ -1,9 +1,10 @@
 # #64 responsibility recovery: policy and ledger slice
 
 Status: the controlled ordinary, delegated child-rebind and parent-cascade
-service/private `watchRecovery` branches are implemented for transfer-only.
-A production verified host observation adapter, the same-activation manual
-resume, UI and real-host acceptance are not implemented. The model-facing
+service/private `watchRecovery` branches are implemented for transfer-only,
+and the S2 fresh evidence collector/gate exists. Production has no verified
+host observation adapter wired; the same-activation manual resume, UI and
+real-host acceptance are not implemented. The model-facing
 `resume`/`transfer` operations remain explicitly unavailable. `resume-monitoring` is accepted by the pure gate but
 the service and ledger refuse it until a verified new observation baseline
 exists, so a paused task is not silently resumed by a changed owner.
@@ -297,6 +298,35 @@ back. The planned controlled flow is:
 The per-task executor stop isolation and the host baseline adapter are the
 missing seams; the global shutdown path is not reused for this intent.
 
+## Fresh recovery evidence (S2)
+
+`src/watch/recovery-evidence.ts` is a read-only collector. One call reads a
+fresh host snapshot A, permissions and asks/replies, permissions and asks/replies
+again, then snapshot B. It never uses `observer.refresh`, a cached view or a
+caller `trusted`/`gap` flag, and never opens an event stream or writes.
+
+Stable evidence requires both snapshots available with contractVersion 1, exact
+execution/forms/retry/inbox coverage, the same session and real host location,
+identical boot/incarnation/cursor revision/inbox cursor + journal ordinal,
+non-future/non-regressing observedAt, identical idle unclaimed execution, empty
+forms/retry/inbox, and both permission rounds empty with both ask rounds clear.
+A permission/ask error, pending wait, ask set or state change, live-only inbox,
+unknown/unavailable snapshot, timeout or abort is a typed missing reason. The
+collector does not treat empty forms as empty permissions or a failed reply read
+as an empty ask. The host `location.directory` is preserved, not filled from the
+plugin scope. A stable result includes the real directory and ordinal; the
+ordinal is **not yet persisted** in the recovery ledger, which is a S3 decision
+before any resume transaction.
+
+The service port exposes this via internal `evidence`, not the old
+`observe`/self-reported flags. Limited or resume-monitoring requires stable
+fresh evidence; alert transfer-only never opens the host handle or waits. The
+service still compares fresh scope location to the evidence directory, retains
+the scope version two-read check, rechecks owner/generation/task/source/child
+sets and closing after awaits, and keeps the nonce private to prepare. Without a
+production evidence port, limited/resume stay `E_WATCH_UNSUPPORTED`; this slice
+does not open resume.
+
 ## Tests
 
 Bun 1.4.4, real SQLite:
@@ -308,6 +338,10 @@ Bun 1.4.4, real SQLite:
   attempt/session unresolved; new owner/target/location/scope; limited
   deployment/host continuity/trust/gap/strict-fence/exact-coverage;
   intent/host-fence/terms digest; no force mode.
+- `test/watch-recovery-evidence.test.ts`: 6 pass — two snapshots/two permission
+  and ask reads, stable fence with cursor+ordinal+real location, permission/ask
+  pending/unknown/state changes, forms/retry/inbox changes, boot/cursor/ordinal/
+  location/time mismatches, live coverage and non-idle execution.
 - `test/watch-recovery-contract.test.ts`: 6 pass — branch shape, legacy
   ordinary defaults, bounded child/source sets, explicit unknown branch and
   inconsistent parent/child/expectedParentVersion rejection, paired derived
