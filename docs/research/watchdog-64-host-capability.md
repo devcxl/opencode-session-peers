@@ -144,8 +144,11 @@ TMPDIR=/tmp WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=all \
 `WATCH64_OPENCODE_BIN` may override the path only with an absolute path whose
 SHA-256 still matches; `WATCH64_KEEP_SCRATCH=1` keeps the scratch tree.
 
-The probe checks the artifact path, SHA-256 and `--version` before boot. It then
-starts a plain `opencode serve` with a fresh scratch root under
+The probe checks the artifact path, SHA-256 and `--version` before boot. The
+`--version` child receives a minimal environment (`PATH`, `LANG`, `LC_ALL`,
+`TZ`) with no `OPENCODE_*` or provider credentials, so a host config branch is
+not selected before isolation. It then starts a plain `opencode serve` with a
+fresh scratch root under
 `$TMPDIR/opencode/watchdog-64-observation-*`, fresh HOME/TMPDIR and all four XDG
 directories, a random loopback port and a random throwaway password. The child
 environment is an allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ`
@@ -216,6 +219,20 @@ database.
   evidence, not a counter;
 - aborting while host initialization is blocked: only the public adapter's
   pre-aborted and post-start abort paths are observed.
+
+### How the report states coverage
+
+`coverage.planned` is the intended claim list. `coverage.verified` is computed
+from the run: a claim appears only when its scenario group finished, no check
+with one of its prefixes failed, and every required check is present and green.
+A journal-only run or a mid-scenario abort therefore cannot present the core
+claims as verified.
+
+The report does not claim a model-call counter. `manifest.promptAdmission`
+records only what was admitted (`none` or `resume:false-only-observed`), and
+`modelRequestMeasured` / `externalModelEndpointMeasured` stay `false`. The
+absence of a model prompt is by construction, not a measured provider request
+count.
 
 ### Checkpoint status and residual risk
 

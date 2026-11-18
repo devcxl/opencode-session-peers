@@ -25,13 +25,17 @@ import {
   versionIssue,
 } from "../scripts/research/watchdog-64/artifact.ts"
 import { Checks } from "../scripts/research/watchdog-64/checks.ts"
+import { InstanceLedger, stopOrThrow, type StopFacts } from "../scripts/research/watchdog-64/cleanup.ts"
+import { verifiedCoverage, type CoverageClaim } from "../scripts/research/watchdog-64/coverage.ts"
 import {
   KEEP_SCRATCH_ENV,
   PROBE_LOG_ENV,
   probeBaseEnvironment,
   probeEnvironment,
   scenariosFromValue,
+  versionEnvironment,
 } from "../scripts/research/watchdog-64/environment.ts"
+import probePlugin from "../scripts/research/watchdog-64/probe-plugin/index.ts"
 import { parseProbeLog, parseProbeLogEntry } from "../scripts/research/watchdog-64/probe-log.ts"
 import { probeRpcUrl } from "../scripts/research/watchdog-64/rpc.ts"
 import {
@@ -521,6 +525,217 @@ describe("check ledger", () => {
     expect(checks.equal("different", 1, 2)).toBe(false)
     expect(checks.add("ok", true)).toBe(true)
     expect(checks.failed.map((entry) => entry.name)).toEqual(["different"])
+  })
+})
+
+describe("version preflight environment", () => {
+  test("drops host configuration and provider credentials", () => {
+    const env = versionEnvironment({
+      PATH: "/usr/bin",
+      LANG: "en_US.UTF-8",
+      LC_ALL: "en_US.UTF-8",
+      TZ: "UTC",
+      OPENCODE_CONFIG: "/live/config.json",
+      OPENCODE_SERVER_PASSWORD: "live-password",
+      ANTHROPIC_API_KEY: "secret",
+      OPENAI_API_KEY: "secret",
+    })
+    expect(Object.keys(env).sort()).toEqual(["LANG", "LC_ALL", "PATH", "TZ"].sort())
+    expect(JSON.stringify(env)).not.toContain("secret")
+    expect(JSON.stringify(env)).not.toContain("live-password")
+    expect(JSON.stringify(env)).not.toContain("OPENCODE")
+  })
+})
+
+const stopFacts = (stopped: boolean, portClosed: boolean, observed = "test"): StopFacts => ({
+  stopped,
+  portClosed,
+  observed,
+})
+
+describe("stop ledger", () => {
+  test("a failed stop stays tracked and blocks the next phase", async () => {
+    const calls: string[] = []
+    const ledger = new InstanceLedger<{ id: string }>(async (handle) => {
+      calls.push(handle.id)
+      return stopFacts(false, true, "still alive")
+    })
+    const phaseOne = { id: "phase-1" }
+    ledger.add("phase-1", phaseOne)
+    const stopped = await ledger.stop(phaseOne)
+    expect(stopped.confirmed).toBe(false)
+    let phaseTwoStarted = false
+    if (stopped.confirmed) phaseTwoStarted = true
+    expect(phaseTwoStarted).toBe(false)
+    expect(ledger.unconfirmed.map((record) => record.handle.id)).toEqual(["phase-1"])
+    expect(calls).toEqual(["phase-1"])
+  })
+
+  test("a failed phase stop throws before the next phase can start", async () => {
+    const ledger = new InstanceLedger<{ id: string }>(async () => stopFacts(false, true, "still alive"))
+    const handle = { id: "phase-1" }
+    ledger.add("phase-1", handle)
+    let phaseTwoStarted = false
+    let failed = false
+    try {
+      await stopOrThrow(ledger, handle, "phase-1")
+      phaseTwoStarted = true
+    } catch (error) {
+      failed = true
+      expect(error instanceof Error ? error.message : "").toContain("did not stop")
+    }
+    expect(failed).toBe(true)
+    expect(phaseTwoStarted).toBe(false)
+    expect(ledger.unconfirmed.map((record) => record.handle.id)).toEqual(["phase-1"])
+  })
+
+  test("a stop throw is unconfirmed and never marks the handle clean", async () => {
+    const ledger = new InstanceLedger<{ id: string }>(async () => {
+      throw new Error("stop boom")
+    })
+    const handle = { id: "phase-1" }
+    ledger.add("phase-1", handle)
+    const stopped = await ledger.stop(handle)
+    expect(stopped).toMatchObject({ confirmed: false, tracked: true })
+    expect(stopped.facts.observed).toContain("boom")
+    expect(ledger.unconfirmed.map((record) => record.handle.id)).toEqual(["phase-1"])
+  })
+
+  test("a live port is not a confirmed stop", async () => {
+    const ledger = new InstanceLedger<{ id: string }>(async () => stopFacts(true, false, "port open"))
+    const handle = { id: "phase-1" }
+    ledger.add("phase-1", handle)
+    expect((await ledger.stop(handle)).confirmed).toBe(false)
+    expect(ledger.unconfirmed).toHaveLength(1)
+  })
+
+  test("an untracked handle is refused without calling stop", async () => {
+    const calls: string[] = []
+    const ledger = new InstanceLedger<{ id: string }>(async (handle) => {
+      calls.push(handle.id)
+      return stopFacts(true, true)
+    })
+    const result = await ledger.stop({ id: "not-started-by-this-run" })
+    expect(result).toMatchObject({ confirmed: false, tracked: false })
+    expect(calls).toEqual([])
+    expect(ledger.records).toHaveLength(0)
+  })
+
+  test("the final cleanup retries only tracked, unconfirmed handles", async () => {
+    let attempts = 0
+    const ledger = new InstanceLedger<{ id: string }>(async () => {
+      attempts++
+      return attempts === 1 ? stopFacts(false, true, "alive") : stopFacts(true, true, "gone")
+    })
+    const handle = { id: "phase-1" }
+    ledger.add("phase-1", handle)
+    expect((await ledger.stop(handle)).confirmed).toBe(false)
+    const final = await ledger.stopUnconfirmed()
+    expect(final.confirmed).toBe(true)
+    expect(attempts).toBe(2)
+    expect(ledger.unconfirmed).toHaveLength(0)
+  })
+
+  test("a confirmed handle is not stopped twice", async () => {
+    let calls = 0
+    const ledger = new InstanceLedger<{ id: string }>(async () => {
+      calls++
+      return stopFacts(true, true)
+    })
+    const handle = { id: "phase-1" }
+    ledger.add("phase-1", handle)
+    expect((await ledger.stop(handle)).confirmed).toBe(true)
+    expect((await ledger.stop(handle)).confirmed).toBe(true)
+    expect(calls).toBe(1)
+  })
+})
+
+describe("verified coverage", () => {
+  const claims: readonly CoverageClaim[] = [
+    { name: "core claim", group: "core", prefixes: ["core."], requires: ["core.required"] },
+    { name: "journal claim", group: "journal", prefixes: ["journal."] },
+    { name: "isolation claim", group: "isolation", prefixes: ["iso."], requires: ["iso.required"] },
+  ]
+
+  test("requires a completed group, no failed prefix and all required checks", () => {
+    const green = [
+      { name: "core.required", ok: true },
+      { name: "iso.required", ok: true },
+    ]
+    expect(verifiedCoverage(claims, new Set(["core", "isolation"]), green)).toEqual([
+      "core claim",
+      "isolation claim",
+    ])
+    expect(verifiedCoverage(claims, new Set(["isolation"]), green)).toEqual(["isolation claim"])
+    expect(
+      verifiedCoverage(claims, new Set(["core", "isolation"]), [...green, { name: "core.other", ok: false }]),
+    ).toEqual(["isolation claim"])
+    expect(verifiedCoverage(claims, new Set(["core", "isolation"]), [{ name: "iso.required", ok: true }])).toEqual([
+      "isolation claim",
+    ])
+  })
+})
+
+describe("probe plugin per-location identity", () => {
+  test("two setups keep independent hello and cleanup identities", async () => {
+    const logPath = join(scratchDir, "two-setup.jsonl")
+    rmSync(logPath, { force: true })
+    const previous = process.env[PROBE_LOG_ENV]
+    process.env[PROBE_LOG_ENV] = logPath
+    try {
+      interface Registration {
+        readonly directory: string
+        readonly handlers: Readonly<Record<string, (input: unknown) => Promise<unknown>>>
+      }
+      const registrations: Registration[] = []
+      const emptyEvents = (): AsyncIterable<unknown> => ({
+        async *[Symbol.asyncIterator]() {},
+      })
+      const context = (directory: string) => ({
+        app: { version: WATCH64_ARTIFACT.version, channel: WATCH64_ARTIFACT.channel },
+        location: { directory },
+        session: {
+          observe: async () => ({ snapshot: {}, events: emptyEvents(), close: async () => undefined }),
+        },
+        rpc: {
+          register: async (_definition: unknown, handlers: Registration["handlers"]) => {
+            registrations.push({ directory, handlers })
+            return {}
+          },
+        },
+      })
+      const cleanupA = await probePlugin.setup(context("/tmp/probe-a"))
+      const cleanupB = await probePlugin.setup(context("/tmp/probe-b"))
+      expect(registrations.map((registration) => registration.directory)).toEqual([
+        "/tmp/probe-a",
+        "/tmp/probe-b",
+      ])
+      const helloA = projectHello(await registrations[0]!.handlers["hello"]!({}))
+      const helloB = projectHello(await registrations[1]!.handlers["hello"]!({}))
+      expect(helloA.ok).toBe(true)
+      expect(helloB.ok).toBe(true)
+      if (!helloA.ok || !helloB.ok) return
+      expect(helloA.value.directory).toBe("/tmp/probe-a")
+      expect(helloB.value.directory).toBe("/tmp/probe-b")
+      expect(helloA.value.pluginID).not.toBe(helloB.value.pluginID)
+      expect(helloA.value.version).toBe(WATCH64_ARTIFACT.version)
+      expect(helloB.value.channel).toBe(WATCH64_ARTIFACT.channel)
+
+      await cleanupA()
+      const afterA = parseProbeLog(readFileSync(logPath, "utf8"))
+      expect(afterA.find((entry) => entry.kind === "cleanup" && entry.pluginID === helloA.value.pluginID)?.directory).toBe(
+        "/tmp/probe-a",
+      )
+      await cleanupB()
+      const afterB = parseProbeLog(readFileSync(logPath, "utf8"))
+      expect(afterB.find((entry) => entry.kind === "cleanup" && entry.pluginID === helloB.value.pluginID)?.directory).toBe(
+        "/tmp/probe-b",
+      )
+    } finally {
+      if (previous === undefined) delete process.env[PROBE_LOG_ENV]
+      else process.env[PROBE_LOG_ENV] = previous
+      rmSync(logPath, { force: true })
+    }
   })
 })
 

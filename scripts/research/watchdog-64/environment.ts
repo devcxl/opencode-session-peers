@@ -41,6 +41,22 @@ export function probeBaseEnvironment(source: NodeJS.ProcessEnv, scratchRoot: str
   }
 }
 
+/**
+ * The environment for the `--version` preflight.
+ *
+ * `--version` needs no HOME, XDG directory, provider credential or host config.
+ * Keeping the inherited environment out also prevents an `OPENCODE_*` value
+ * from selecting a host config branch before the isolation checks run.
+ */
+export function versionEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return {
+    PATH: source["PATH"] ?? "/usr/bin:/bin",
+    LANG: source["LANG"] ?? "C.UTF-8",
+    LC_ALL: source["LC_ALL"] ?? "C.UTF-8",
+    TZ: source["TZ"] ?? "UTC",
+  }
+}
+
 export function probeEnvironment(
   source: NodeJS.ProcessEnv,
   scratchRoot: string,

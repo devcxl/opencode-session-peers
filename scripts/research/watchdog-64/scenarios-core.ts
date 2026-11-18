@@ -150,6 +150,7 @@ async function runMoveAndDelete(ctx: ScenarioContext): Promise<string> {
   )
   ctx.checks.equal("move.transition.journal", startedTransition.journal, null)
   ctx.checks.equal("move.transition.endJournal", succeededTransition.journal, null)
+  ctx.checks.add("move.wakeObserved", succeededTransition.cursor.kind === "transition")
 
   const settled = await reader.settle(500)
   const barriers = settled.events.filter(

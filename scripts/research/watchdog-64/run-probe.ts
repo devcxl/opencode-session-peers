@@ -25,12 +25,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { join } from "node:path"
 
 import { readLiveService, MISSING } from "../../harness/isolation.ts"
-import {
-  prepareScratch,
-  startInstance,
-  type InstanceHandle,
-  type StopOutcome,
-} from "../../harness/instance.ts"
+import { prepareScratch, startInstance, type InstanceHandle } from "../../harness/instance.ts"
 import { candidateLayout } from "../watchdog-61/candidate-layout.ts"
 import { defaultScratchRoot, projectConfigText, serviceJsonPath } from "../../harness/paths.ts"
 import {
@@ -44,7 +39,9 @@ import {
   versionIssue,
 } from "./artifact.ts"
 import { Checks } from "./checks.ts"
-import { probeEnvironment, scenariosFromValue } from "./environment.ts"
+import { InstanceLedger, stopOrThrow } from "./cleanup.ts"
+import { verifiedCoverage, type CoverageClaim, type CoverageGroup } from "./coverage.ts"
+import { probeEnvironment, scenariosFromValue, versionEnvironment } from "./environment.ts"
 import { createHostApi } from "./host-api.ts"
 import { readProbeLog } from "./probe-log.ts"
 import { createProbeRpc } from "./rpc.ts"
@@ -86,6 +83,8 @@ interface Report {
       stopped: boolean
       portClosed: boolean
       observed: string
+      attempts: number
+      confirmed: boolean
     }[]
   }
   resources: {
@@ -102,14 +101,17 @@ interface Report {
     detail: string | null
   }[]
   failed: readonly string[]
-  covered: readonly string[]
-  notCovered: readonly string[]
-  modelPromptSent: false
+  coverage: {
+    planned: readonly string[]
+    verified: readonly string[]
+    notCovered: readonly string[]
+  }
   manifest: {
     versionHashChecked: true
     runtimeVersionObserved: boolean
-    modelRequestPrepared: false
-    externalModelEndpointUsed: false
+    promptAdmission: "none" | "resume:false-only-observed"
+    modelRequestMeasured: false
+    externalModelEndpointMeasured: false
     productionPluginWhitelisted: false
     inputFreeMoveWakeObserved: boolean
   }
@@ -149,7 +151,11 @@ let artifactVersion = ""
 if (artifactProblems.length === 0) {
   try {
     artifactVersion = normalizeVersionOutput(
-      execFileSync(artifactPath, ["--version"], { encoding: "utf8", timeout: 15_000 }),
+      execFileSync(artifactPath, ["--version"], {
+      encoding: "utf8",
+      timeout: 15_000,
+      env: versionEnvironment(process.env),
+    }),
     )
   } catch (error) {
     artifactProblems.push(`artifact --version failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -183,29 +189,13 @@ const liveBefore = readLiveService(liveServicePath)
 let instance: InstanceHandle | undefined
 let sentinel: JournalSentinel | undefined
 let scenarioError: string | null = null
-interface ServerRecord {
-  phase: string
-  pid: number
-  port: number
-  stopped: boolean
-  portClosed: boolean
-  observed: string
-}
-const servers: ServerRecord[] = []
+const ledger = new InstanceLedger<InstanceHandle>((handle) => handle.stop())
 let coreFacts: CoreFacts | undefined
 let journalSentinel: string | undefined
 let runtimeVersionObserved = false
-
-const stopAndRecord = async (phase: string, handle: InstanceHandle | undefined): Promise<void> => {
-  if (handle === undefined) return
-  let stop: StopOutcome
-  try {
-    stop = await handle.stop()
-  } catch (error) {
-    stop = { stopped: false, portClosed: false, observed: error instanceof Error ? error.message : String(error) }
-  }
-  servers.push({ phase, pid: handle.pid, port: handle.port, ...stop })
-}
+let coreCompleted = false
+let journalCompleted = false
+let restartCompleted = false
 
 try {
   const password = `watch64-${randomUUID()}`
@@ -216,6 +206,7 @@ try {
     bootTimeoutMs: BOOT_TIMEOUT_MS,
     env: baseEnvironment,
   })
+  ledger.add("phase-1", instance)
   sentinel = openJournalSentinel(layout.database)
   const api = createHostApi(instance.url, password)
   const rpcAt = (directory: string) => {
@@ -240,10 +231,16 @@ try {
   const hello = await waitHello(ctx, layout.projectA)
   runtimeVersionObserved = hello.version === WATCH64_ARTIFACT.version
 
-  if (core) coreFacts = await runCoreScenarios(ctx)
-  if (journal) journalSentinel = (await runJournalScenarios(ctx)).sentinel
+  if (core) {
+    coreFacts = await runCoreScenarios(ctx)
+    coreCompleted = true
+  }
+  if (journal) {
+    journalSentinel = (await runJournalScenarios(ctx)).sentinel
+    journalCompleted = true
+  }
 
-  await stopAndRecord("phase-1", instance)
+  await stopOrThrow(ledger, instance, "phase-1")
   instance = undefined
 
   const cleanupsA = readProbeLog(probeLogPath).filter((entry) => entry.kind === "cleanup" && entry.directory === layout.projectA)
@@ -260,6 +257,7 @@ try {
       bootTimeoutMs: BOOT_TIMEOUT_MS,
       env: baseEnvironment,
     })
+    ledger.add("phase-2", instance)
     const restartApi = createHostApi(instance.url, restartPassword)
     const restartRpc = (directory: string) => {
       if (instance === undefined) throw new Error("the restarted instance is not running")
@@ -278,15 +276,30 @@ try {
     }
     await restartApi.loadLocation(layout.projectA)
     await runRestartScenarios(restartContext, coreFacts)
-    await stopAndRecord("phase-2", instance)
+    restartCompleted = true
+    await stopOrThrow(ledger, instance, "phase-2")
     instance = undefined
   }
 } catch (error) {
   scenarioError = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
   checks.add("scenario.completed", false, scenarioError)
 } finally {
-  await stopAndRecord("unexpected", instance)
+  const finalCleanup = await ledger.stopUnconfirmed()
   instance = undefined
+  if (!finalCleanup.confirmed) {
+    const remaining = ledger.unconfirmed.map((record) => ({
+      phase: record.phase,
+      pid: record.handle.pid,
+      attempts: record.attempts,
+      last: record.last,
+    }))
+    scenarioError ??= `server cleanup was not confirmed: ${remaining
+      .map((record) => `${record.phase} pid ${record.pid}`)
+      .join(", ")}`
+    checks.add("isolation.cleanupConfirmed", false, remaining)
+  } else {
+    checks.add("isolation.cleanupConfirmed", true)
+  }
   try {
     sentinel?.close()
   } catch {
@@ -294,10 +307,31 @@ try {
   }
 }
 
+const serverRecords = ledger.records.map((record) => ({
+  phase: record.phase,
+  pid: record.handle.pid,
+  port: record.handle.port,
+  stopped: record.last?.stopped ?? false,
+  portClosed: record.last?.portClosed ?? false,
+  observed: record.last?.observed ?? "not stopped",
+  attempts: record.attempts,
+  confirmed: record.state === "stopped",
+}))
+
 const liveAfter = readLiveService(liveServicePath)
 const liveUntouched = liveBefore.digest === liveAfter.digest
-for (const server of servers)
-  checks.add(`isolation.stop.${server.phase}`, server.stopped && server.portClosed, server.observed)
+for (const server of serverRecords)
+  checks.add(`isolation.stop.${server.phase}`, server.confirmed, {
+    attempts: server.attempts,
+    stopped: server.stopped,
+    portClosed: server.portClosed,
+    observed: server.observed,
+  })
+checks.add(
+  "isolation.allServersStopped",
+  ledger.unconfirmed.length === 0,
+  ledger.unconfirmed.map((record) => ({ phase: record.phase, pid: record.handle.pid, attempts: record.attempts })),
+)
 checks.add("isolation.liveServiceUntouched", liveUntouched, {
   before: liveBefore.digest,
   after: liveAfter.digest,
@@ -318,29 +352,109 @@ const failed = checks.failed
 const ok = failed.length === 0 && scenarioError === null
 const keepScratch = process.env["WATCH64_KEEP_SCRATCH"] === "1"
 const retained = keepScratch || !ok
-const covered = [
-  "real ctx.session.observe through a project plugin inside the candidate artifact",
-  "zero-prompt existing Session baseline: contract 1, boot and incarnation, read-only location",
-  "execution idle baseline, empty forms, null retry, empty inbox",
-  "snapshot inbox.cursor = event_sequence latest + 1; inbox.ordinal = journal head + 1",
-  "coverage.inbox exact with the stock events.persist=false configuration",
-  "journal tables exist with the metadata-only column allowlist (no payload column)",
-  "session-missing fail-closed",
-  "cross-location fail-closed while the same Session is available at its owning location",
-  "execution started/succeeded transition events from the move wake; no eligible input and no model request",
-  "move barrier plus journal moved row; prior rows remain",
-  "delete barrier; the Session is missing afterwards; journal rows survive deletion",
-  "close before iteration, idempotent close, abort after start, iterator return-after-first",
-  "location eviction disposes the plugin; reload reports a new incarnation (baseline invalidated)",
-  "process restart reports a new boot; a cold existing Session still baselines exactly",
-  "the live service registry digest is unchanged",
+const claims: readonly CoverageClaim[] = [
+  {
+    name: "real ctx.session.observe in the candidate artifact",
+    group: "isolation",
+    prefixes: ["hello."],
+    requires: ["hello.a.version"],
+  },
+  {
+    name: "zero-prompt idle baseline: contract 1, boot+incarnation, read-only location",
+    group: "core",
+    prefixes: ["baseline.", "db.baseline.", "db.tables", "db.journalColumns", "db.headColumns"],
+    requires: ["baseline.available", "baseline.inbox.ordinal"],
+  },
+  {
+    name: "snapshot cursor/ordinal and exact inbox coverage",
+    group: "core",
+    prefixes: ["baseline.cursor", "db.baseline.nextSeq", "journal.after.ordinal", "restart.nextOrdinal"],
+    requires: ["baseline.coverage"],
+  },
+  {
+    name: "journal tables are metadata-only",
+    group: "core",
+    prefixes: ["db.journalColumns", "db.headColumns", "journal.rowColumns"],
+    requires: ["db.journalColumns", "db.headColumns"],
+  },
+  {
+    name: "session-missing fails closed",
+    group: "core",
+    prefixes: ["missing."],
+    requires: ["missing.reason"],
+  },
+  {
+    name: "cross-location fails closed",
+    group: "core",
+    prefixes: ["crossLocation.", "movedAtB."],
+    requires: ["crossLocation.reason", "movedAtB.available"],
+  },
+  {
+    name: "started/succeeded transitions from the input-free move wake",
+    group: "core",
+    prefixes: ["move.started", "move.succeeded", "move.wakeObserved"],
+    requires: ["move.wakeObserved"],
+  },
+  {
+    name: "move barrier and journal row",
+    group: "core",
+    prefixes: ["move."],
+    requires: ["move.barrierCount", "move.rowMatches"],
+  },
+  {
+    name: "delete barrier, missing session, journal survival",
+    group: "core",
+    prefixes: ["delete.", "afterDelete."],
+    requires: ["delete.barrierCount", "delete.rowMatches", "afterDelete.reason"],
+  },
+  {
+    name: "close before iteration, abort and iterator return",
+    group: "core",
+    prefixes: ["preAborted.", "abort.", "return.", "neverIterated."],
+    requires: ["abort.ended", "return.returned", "neverIterated.closed"],
+  },
+  {
+    name: "location eviction invalidates the baseline",
+    group: "core",
+    prefixes: ["evict."],
+    requires: ["evict.cleanupLogged", "evict.baselineInvalidated"],
+  },
+  {
+    name: "process restart changes boot and cold baseline is exact",
+    group: "restart",
+    prefixes: ["restart."],
+    requires: ["restart.bootChanged", "restart.available"],
+  },
+  {
+    name: "live service registry untouched",
+    group: "isolation",
+    prefixes: ["isolation."],
+    requires: ["isolation.liveServiceUntouched", "isolation.allServersStopped"],
+  },
+  {
+    name: "real user admission with enqueue/delivery/cancel journal rows",
+    group: "journal",
+    prefixes: [
+      "journal.enqueue",
+      "journal.delivery",
+      "journal.cancel",
+      "journal.ops",
+      "journal.order",
+      "journal.row",
+      "journal.head",
+      "journal.integrity",
+      "journal.inbox",
+      "journal.after",
+    ],
+    requires: ["journal.admitted.id", "journal.head"],
+  },
+  {
+    name: "no prompt/input sentinel in events, rows or probe log",
+    group: "journal",
+    prefixes: ["journal.sentinel", "journal.admitted", "leak."],
+    requires: ["journal.sentinelInEvents", "journal.sentinelInRows", "leak.probeLog"],
+  },
 ]
-if (journal) {
-  covered.push(
-    "real user admission with resume:false; enqueue, delivery-change and cancel journal rows ordered and metadata-exact",
-    "no prompt/input text in observed journal events, journal rows or the probe log",
-  )
-}
 const notCovered = [
   "form pending/clear: this probe has no public host entry that creates a form without a tool turn",
   "transitions caused by model work, retry facts and the deliver journal operation: require a real turn or provider failure",
@@ -351,6 +465,13 @@ const notCovered = [
   "an internal transition-subscriber count: the plugin context exposes no such counter, so close/abort/return leak-freedom is behavioural plus location-disposal evidence, not a counter",
   "aborting while initialization is blocked inside the host: only the public adapter's pre-aborted and post-start abort paths are observed",
 ]
+const completedGroups = new Set<CoverageGroup>(["isolation"])
+if (coreCompleted) completedGroups.add("core")
+if (journalCompleted) completedGroups.add("journal")
+if (restartCompleted) completedGroups.add("restart")
+const verified = verifiedCoverage(claims, completedGroups, checks.entries)
+const inputFreeMoveWakeObserved = checks.entries.some((entry) => entry.name === "move.wakeObserved" && entry.ok)
+const journalAdmissionObserved = checks.entries.some((entry) => entry.name === "journal.admitted.id" && entry.ok)
 
 const report: Report = {
   ok,
@@ -369,7 +490,7 @@ const report: Report = {
     liveServiceDigestAfter: liveAfter.digest,
     liveServiceUntouched: liveUntouched,
     serviceJsonState: liveBefore.digest === MISSING ? "missing" : "present",
-    servers,
+    servers: serverRecords,
   },
   resources: {
     scratchRoot,
@@ -381,16 +502,19 @@ const report: Report = {
   sessions,
   checks: checks.entries,
   failed: failed.map((entry) => entry.name),
-  covered,
-  notCovered,
-  modelPromptSent: false,
+  coverage: {
+    planned: claims.map((claim) => claim.name),
+    verified,
+    notCovered,
+  },
   manifest: {
     versionHashChecked: true,
     runtimeVersionObserved,
-    modelRequestPrepared: false,
-    externalModelEndpointUsed: false,
+    promptAdmission: journalAdmissionObserved ? "resume:false-only-observed" : "none",
+    modelRequestMeasured: false,
+    externalModelEndpointMeasured: false,
     productionPluginWhitelisted: false,
-    inputFreeMoveWakeObserved: core,
+    inputFreeMoveWakeObserved,
   },
   scenarioError,
 }

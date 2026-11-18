@@ -70,12 +70,34 @@ interface Observation {
 
 const MAX_EVENTS = 512
 const MAX_PAGE = 128
-const logPath = process.env["WATCH64_PROBE_LOG"]
 
-let pluginID = "unset"
-let directory = "unset"
-let version = "unset"
-let channel: string | null = null
+interface Identity {
+  readonly pluginID: string
+  readonly directory: string
+  readonly version: string
+  readonly channel: string | null
+  readonly pid: number
+}
+
+type Log = (record: Readonly<Record<string, unknown>>) => void
+
+function appendAt(
+  logPath: string | undefined,
+  identity: Identity,
+  record: Readonly<Record<string, unknown>>,
+): void {
+  if (logPath === undefined || logPath.length === 0) return
+  try {
+    mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 })
+    appendFileSync(
+      logPath,
+      `${JSON.stringify({ at: Date.now(), pluginID: identity.pluginID, directory: identity.directory, ...record })}\n`,
+      { mode: 0o600 },
+    )
+  } catch {
+    // The probe log is evidence, not host state; a failed write must not fail setup.
+  }
+}
 
 function describe(error: unknown): ErrorView {
   if (typeof error === "object" && error !== null) {
@@ -87,20 +109,6 @@ function describe(error: unknown): ErrorView {
       return { tag: record["name"], reason: String(record["message"]).slice(0, 240) }
   }
   return { tag: "Error", reason: String(error).slice(0, 240) }
-}
-
-function append(record: Readonly<Record<string, unknown>>): void {
-  if (logPath === undefined || logPath.length === 0) return
-  try {
-    mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 })
-    appendFileSync(
-      logPath,
-      `${JSON.stringify({ at: Date.now(), pluginID, directory, ...record })}\n`,
-      { mode: 0o600 },
-    )
-  } catch {
-    // The probe log is evidence, not host state; a failed write must not fail setup.
-  }
 }
 
 function recordAt(value: unknown, path: string): Record<string, unknown> {
@@ -135,7 +143,7 @@ function observationField(source: Record<string, unknown>, observations: Map<str
   return observation
 }
 
-async function drain(observation: Observation): Promise<void> {
+async function drain(observation: Observation, log: Log): Promise<void> {
   const iterator = observation.handle.events[Symbol.asyncIterator]()
   try {
     for (;;) {
@@ -168,11 +176,14 @@ async function drain(observation: Observation): Promise<void> {
   } catch (error) {
     observation.error = describe(error)
     observation.done = true
-    append({ kind: "observe-error", observationID: observation.id, error: observation.error })
+    log({ kind: "observe-error", observationID: observation.id, error: observation.error })
   }
 }
 
-async function closeObservation(observation: Observation): Promise<{ closed: boolean; already: boolean; error: ErrorView | null }> {
+async function closeObservation(
+  observation: Observation,
+  log: Log,
+): Promise<{ closed: boolean; already: boolean; error: ErrorView | null }> {
   if (observation.closed) return { closed: true, already: true, error: observation.error }
   observation.closed = true
   observation.closeAttempts++
@@ -184,20 +195,25 @@ async function closeObservation(observation: Observation): Promise<{ closed: boo
     observation.error ??= error
   }
   observation.controller.abort()
-  append({ kind: "observe-close", observationID: observation.id, ok: error === null })
+  log({ kind: "observe-close", observationID: observation.id, ok: error === null })
   return { closed: true, already: false, error }
 }
 
 export default {
   id: "session-peers-watchdog-64-observation-probe",
   async setup(ctx: ProbeContext): Promise<() => Promise<void>> {
-    pluginID = crypto.randomUUID()
-    directory = ctx.location.directory
-    version = ctx.app.version
-    channel = typeof ctx.app.channel === "string" ? ctx.app.channel : null
+    const identity: Identity = {
+      pluginID: crypto.randomUUID(),
+      directory: ctx.location.directory,
+      version: ctx.app.version,
+      channel: typeof ctx.app.channel === "string" ? ctx.app.channel : null,
+      pid: process.pid,
+    }
+    const logPath = process.env["WATCH64_PROBE_LOG"]
+    const log: Log = (record) => appendAt(logPath, identity, record)
     const observations = new Map<string, Observation>()
 
-    append({ kind: "setup", version, channel, pid: process.pid })
+    log({ kind: "setup", version: identity.version, channel: identity.channel, pid: identity.pid })
 
     const definition = {
       id: PROBE_RPC_ID,
@@ -232,7 +248,13 @@ export default {
 
     const handlers = {
       async hello(): Promise<HelloView> {
-        return { pluginID, version, channel, directory, pid: process.pid }
+        return {
+          pluginID: identity.pluginID,
+          version: identity.version,
+          channel: identity.channel,
+          directory: identity.directory,
+          pid: identity.pid,
+        }
       },
 
       async start(input: unknown): Promise<unknown> {
@@ -247,7 +269,7 @@ export default {
           handle = await ctx.session.observe({ sessionID, signal: controller.signal })
         } catch (error) {
           const failure = describe(error)
-          append({ kind: "observe-start-error", observationID: id, mode, error: failure })
+          log({ kind: "observe-start-error", observationID: id, mode, error: failure })
           return { observationID: id, started: false, error: failure }
         }
         const observation: Observation = {
@@ -265,7 +287,7 @@ export default {
         }
         observations.set(id, observation)
         const snapshot: Result<SnapshotView> = projectSnapshot(handle.snapshot)
-        append({
+        log({
           kind: "observe-open",
           observationID: id,
           mode,
@@ -274,7 +296,7 @@ export default {
             ? { available: snapshot.value.available, boot: snapshot.value.boot, incarnation: snapshot.value.incarnation }
             : { projectionIssue: snapshot.issue },
         })
-        if (mode === "iterate" || mode === "return-after-first") void drain(observation)
+        if (mode === "iterate" || mode === "return-after-first") void drain(observation, log)
         return { observationID: id, started: true, snapshot, abortedBefore: mode === "pre-aborted" }
       },
 
@@ -297,22 +319,22 @@ export default {
       async abort(input: unknown): Promise<unknown> {
         const observation = observationField(recordAt(input, "abort"), observations)
         observation.controller.abort()
-        append({ kind: "observe-abort", observationID: observation.id })
+        log({ kind: "observe-abort", observationID: observation.id })
         return { aborted: true, observationID: observation.id }
       },
 
       async close(input: unknown): Promise<unknown> {
         const observation = observationField(recordAt(input, "close"), observations)
-        return await closeObservation(observation)
+        return await closeObservation(observation, log)
       },
 
       async state(): Promise<unknown> {
         return {
-          pluginID,
-          version,
-          channel,
-          directory,
-          pid: process.pid,
+          pluginID: identity.pluginID,
+          version: identity.version,
+          channel: identity.channel,
+          directory: identity.directory,
+          pid: identity.pid,
           observations: [...observations.values()].map((observation) => ({
             id: observation.id,
             mode: observation.mode,
@@ -336,14 +358,14 @@ export default {
       for (const observation of observations.values()) {
         try {
           if (!observation.closed) {
-            await closeObservation(observation)
+            await closeObservation(observation, log)
             closed++
           }
         } catch {
           failed++
         }
       }
-      append({ kind: "cleanup", observations: observations.size, closed, failed })
+      log({ kind: "cleanup", observations: observations.size, closed, failed })
     }
   },
 }
