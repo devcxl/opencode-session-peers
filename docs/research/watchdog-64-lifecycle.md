@@ -291,3 +291,19 @@ processes and databases belong to fresh `/tmp/opencode` directories.
 This does **not** verify concurrent migration, killing a process during a
 transaction/after an unacknowledged commit, power-loss durability, delegated
 cascade concurrency, real-host recovery or exactly-once delivery.
+
+## Integrated checkpoint verification
+
+The parent integrated controlled ordinary/delegated recovery, the recovery TUI,
+and task-local pause/drain through `668aed7`, then verified the mechanical
+recovery-local-variable rename in `f65d126` (the boundary rule was unchanged).
+The first full run found that naming collision; the repeat on Bun 1.4.4 passed:
+**985 tests, 0 failures, 4,659 expectations across 87 files**. Typecheck and
+`git diff --check` also passed. Existing OpenTUI listener warnings and deliberate
+fail-closed fixture warnings remain; they are not real-host protocol evidence.
+
+The frozen host's separate core/journal probe results are recorded in
+`watchdog-64-host-capability.md`. Production observation wiring, fresh
+permission/ask evidence, new-generation resume and complete real-host recovery
+acceptance are still outstanding. This checkpoint is not #64 completion and
+does not change either production runtime whitelist.
