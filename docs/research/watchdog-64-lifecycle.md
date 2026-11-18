@@ -1,8 +1,8 @@
 # #64 lifecycle first pass: stop and real quiescence
 
-Status: first pass only. This is not #64 completion and does not implement
-ownership transfer, delegated-parent rebinding, resume, private recovery RPC or
-UI. The parent owns full-suite, two-axis and real-host acceptance. Schema 11
+Status: stop/quiescence and the one-task pause/drain seam are implemented;
+this is not #64 completion. Ownership transfer, delegated-parent rebinding,
+production manual resume, private recovery RPC and UI are separate slices. The parent owns full-suite, two-axis and real-host acceptance. Schema 11
 described below was later extended by the additive schema 12 recovery tables;
 see `watchdog-64-recovery.md` for the second-pass slice.
 
@@ -103,6 +103,59 @@ PRIMARY KEY (task_id, generation, owner_activation)
 - The coordinator's `cleanup` promise is the internal test seam; it is not part
   of the plugin RPC or model DTO.
 
+### One-task pause/drain seam
+
+The ordinary pause path now uses an internal task-local fence instead of the
+global shutdown path:
+
+- `Control(pause)` commits the ledger pause first, then synchronously fences
+  that `taskID + old owner + generation`: the executor drops its queued entry,
+  ignores new `kick`s, and persists only that task's `stopping` barrier; the
+  observer deletes that task's cached observation/own baseline and clears the
+  target's shared facts (other targets are untouched).
+- The returned task-local promise waits only that task's executor run and
+  already-started observer samples, bounded. It never calls global
+  `beginStopping`, `beginClosing`, `dispose`, or waits a subscription consumer.
+- Proof is written only when that task really drained and the ledger snapshot
+  shows no unresolved attempt. A held sample/queue that times out leaves the
+  barrier at `stopping`; a later empty-looking map is not upgraded to proof.
+  Late accepted/unknown outcomes still record monotonically; a reservation is
+  never refunded or replayed.
+- The executor refuses a foreign owner/generation proof: a new activation may
+  pause the monitoring state of an old owner's task, but cannot write that old
+  owner's `quiesced` proof. The finalizer also rechecks its own run is gone,
+  not only an internal `drained` flag, and a failed barrier never calls
+  `completeExecutorStop`.
+- The service has a task-local participant: relevant delegation/recovery
+  mutations are tracked by task/parent/child binding and synchronously fenced
+  when that task is paused. The drain awaits only already-tracked related
+  operations; unrelated tasks and the coordinator's own promise are excluded.
+  If the relationship tables or a related binding cannot be read, the
+  participant is `unknown`, not empty: the barrier stays `stopping` and no
+  proof is finalized. A ledger read failure never clears an existing fence or
+  passes an expanding mutation.
+- A receipt is monotonic accounting, not a new authority mutation: a paused or
+  fenced task still records `seen` and duplicate receipts with
+  `continuePermit:false`, never a second permit, refund or send. Revoking or
+  downgrading an existing grant is also allowed while paused and tracked; it
+  cannot expand authority.
+- The service fence is bound to task owner+generation and is created only
+  after the correct local activation stored its stopping barrier. A foreign
+  activation may clear its local observer cache but cannot create a permanent
+  service fence for another activation's task; after the old owner's real
+  proof, that task can still be transferred with the ordinary controlled
+  two-step flow, keeping paused state and budget.
+- `observationFor`/`activityFor` synchronously return null for a paused/fenced
+  task even before the next tick. Other tasks continue sampling and can still
+  be kicked. A repeated pause is idempotent.
+- The same activation can later create a new generation; the observer already
+  clears that target's facts, so the new generation starts from an unknown
+  baseline rather than reusing paused trust.
+
+The service's `settled()` tracks the one-task drain promise; it does not count
+unrelated in-flight work as that task's drain. No model/RPC flag supplies
+`allDrained`, a stop proof or a task fence.
+
 ## Schema 10 → 11 migration
 
 The migration is additive and transactional:
@@ -188,6 +241,19 @@ Bun 1.4.4 (`/tmp/opencode/bun-1.4.4/bun-linux-x64/bun`, SQLite 3.53.4):
 
 Not run: full suite, serve/live host, real-host no-extra-wakeup script,
 multiprocess fault suite, transfer/private RPC/UI.
+
+`test/watch-task-stop.test.ts` covers the one-task tracer: pause A fences
+synchronously, A gets one quiesced proof while activation stays open, B keeps
+sampling/kicking, no new send occurs, repeated pause is idempotent, and a held
+sample past the bounded timeout leaves only a `stopping` barrier. It also
+covers a foreign activation that cannot write the old owner's proof but can
+still transfer after the real old-owner proof, a failed barrier that never
+calls the finalizer, a held delegation mutation that keeps the barrier at
+`stopping`, an accepted (not merely claimed) queue receipt while paused that
+records seen/duplicate without a permit or refund, and an unreadable
+relationship table that leaves only a `stopping` barrier. The executor tests cover a held delivery queue and
+held delegated-authority await with no second send, no replay and permanent
+attempt accounting.
 
 ## Remaining #64 work (not claimed here)
 

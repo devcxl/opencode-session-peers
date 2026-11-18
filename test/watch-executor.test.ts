@@ -1050,4 +1050,128 @@ describeExecutor("cross-round cooldown boundary", () => {
       }
     }
   })
+
+  test("a pause held in the delivery queue fenced after claim never replays or proves", async () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      let release!: () => void
+      let entered!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const started = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      const sent: CorrectionDeliveryRequest[] = []
+      const executor = createCorrectionExecutor({
+        authority: authority(ledger),
+        observationFor: () => observation(),
+        sameLocation: async () => true,
+        runtime: () => runtime,
+        gate: correctionGateWithVerifiedTuples(["2.3.0/linux/x64"]),
+        delivery: {
+          async send(request) {
+            sent.push(request)
+            entered()
+            await gate
+            return { kind: "accepted", admissionID: "held-accepted" }
+          },
+        },
+        activationID: "activation-a",
+        now: () => clock.value,
+        warn: () => {},
+      })
+      executor.kick(task.taskID)
+      await started
+      const fence = executor.fenceTask({
+        taskID: task.taskID,
+        ownerActivation: task.ownerActivation,
+        generation: task.generation,
+      })
+      expect(fence.barrier).toBe("stored")
+      const held = await executor.settleTask(task.taskID, 50)
+      expect(held).toMatchObject({ drained: false, timedOut: true })
+      release()
+      await executor.settle()
+      expect(sent).toHaveLength(1)
+      expect(attempts(ledger, task.taskID)).toHaveLength(1)
+      expect(attempts(ledger, task.taskID)[0]?.phase).toBe("accepted")
+      const stop = ledger.executorStopState({
+        taskID: task.taskID,
+        generation: task.generation,
+        ownerActivation: task.ownerActivation,
+      })
+      expect(stop).toMatchObject({ ok: true, value: { state: "stopping" } })
+      executor.kick(task.taskID)
+      await executor.settle()
+      expect(sent).toHaveLength(1)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("a pause while delegated authority is awaited blocks reserve and send", async () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      let release!: () => void
+      let entered!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const started = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      const baseAuthority = authority(ledger)
+      const sent: CorrectionDeliveryRequest[] = []
+      const executor = createCorrectionExecutor({
+        authority: {
+          ...baseAuthority,
+          isDelegatedTask: () => true,
+        },
+        observationFor: () => observation(),
+        sameLocation: async () => true,
+        runtime: () => runtime,
+        gate: correctionGateWithVerifiedTuples(["2.3.0/linux/x64"]),
+        checkDelegatedAuthority: async () => {
+          entered()
+          await gate
+          return { required: true, allowed: true }
+        },
+        delivery: {
+          async send(request) {
+            sent.push(request)
+            return { kind: "accepted", admissionID: "delegated-held" }
+          },
+        },
+        activationID: "activation-a",
+        now: () => clock.value,
+        warn: () => {},
+      })
+      executor.kick(task.taskID)
+      await started
+      const fence = executor.fenceTask({
+        taskID: task.taskID,
+        ownerActivation: task.ownerActivation,
+        generation: task.generation,
+      })
+      expect(fence.barrier).toBe("stored")
+      release()
+      await executor.settle()
+      expect(sent).toEqual([])
+      expect(attempts(ledger, task.taskID)).toEqual([])
+      expect(
+        ledger.executorStopState({
+          taskID: task.taskID,
+          generation: task.generation,
+          ownerActivation: task.ownerActivation,
+        }),
+      ).toMatchObject({ ok: true, value: { state: "stopping" } })
+    } finally {
+      ledger.close()
+    }
+  })
 })

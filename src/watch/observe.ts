@@ -77,6 +77,17 @@ export interface WatchObserver extends WatchObservationSource {
   start(): void
   /** The executor's own committed reservation may bump the task version once. */
   markOwnReservation(taskID: string, fromVersion: number, toVersion: number): void
+  /** Synchronously make one task's old cached facts/observation unusable. */
+  fenceTask(input: {
+    readonly taskID: string
+    readonly ownerActivation: string
+    readonly generation: number
+  }): void
+  /** Wait only for that task's already-started samples; a timeout is not proof. */
+  settleTask(
+    taskID: string,
+    timeoutMs?: number,
+  ): Promise<{ readonly drained: boolean; readonly timedOut: boolean; readonly pending: number }>
   dispose(): void
   /** Wait bounded for already-started samples; a timeout is not a quiescence proof. */
   settled(timeoutMs?: number): Promise<{
@@ -110,6 +121,8 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
   const observations = new Map<string, StoredObservation>()
   const sampleQueues = new Map<string, Promise<void>>()
   const sampleRuns = new Set<Promise<void>>()
+  const sampleRunsByTask = new Map<string, Set<Promise<void>>>()
+  const taskFences = new Map<string, { readonly ownerActivation: string; readonly generation: number }>()
   const consumers = new Set<Promise<void>>()
   const ownVersionBumps = new Map<string, { readonly from: number; readonly to: number }>()
   const taskVersions = new Map<string, number>()
@@ -489,8 +502,14 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
       () => undefined,
     ).finally(() => {
       sampleRuns.delete(tracked)
+      const perTask = sampleRunsByTask.get(task.taskID)
+      perTask?.delete(tracked)
+      if (perTask !== undefined && perTask.size === 0) sampleRunsByTask.delete(task.taskID)
     })
     sampleRuns.add(tracked)
+    const perTask = sampleRunsByTask.get(task.taskID) ?? new Set<Promise<void>>()
+    perTask.add(tracked)
+    sampleRunsByTask.set(task.taskID, perTask)
     sampleQueues.set(task.taskID, run.catch(() => undefined))
     return run
   }
@@ -504,6 +523,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     if (disposed) return
     let task = taskInput
     const sampleEpoch = epoch
+    if (taskFenced(task)) return
     const binding = taskBindings.get(task.taskID)
     if (
       binding !== undefined &&
@@ -540,7 +560,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     }
     current.lastObservedAt = now
     const local = await sessionAtLocation(deps.sessions, task.targetSessionID, deps.directory)
-    if (disposed || sampleEpoch !== epoch) return
+    if (disposed || sampleEpoch !== epoch || taskFenced(task)) return
     if (!local) {
       // Never sample, resolve or retain another location's task snapshot.
       observations.delete(task.taskID)
@@ -552,7 +572,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     try {
       session = await deps.sessions.get(task.targetSessionID)
     } catch (error) {
-      if (disposed || sampleEpoch !== epoch) return
+      if (disposed || sampleEpoch !== epoch || taskFenced(task)) return
       const observation = unknownObservation(now, `the session is not readable: ${describeError(error)}`, waits.items, waits.partial, thresholdsOf())
       observations.set(task.taskID, {
         observation,
@@ -580,12 +600,13 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     mergeFormWaits(current, waits, now)
     mergeRetryWait(current, waits, now)
     if (current.clearedOverflow) waits.partial = true
-    if (disposed || sampleEpoch !== epoch) return
+    if (disposed || sampleEpoch !== epoch || taskFenced(task)) return
     if ((sessionRevisions.get(task.targetSessionID) ?? 0) !== sampleRevision) return
     const fresh = deps.store.liveTasks().find((candidate) => candidate.taskID === task.taskID)
     if (
       fresh === undefined ||
       fresh.watchState !== "active" ||
+      taskFenced(fresh) ||
       fresh.version !== task.version ||
       fresh.ownerActivation !== task.ownerActivation ||
       fresh.generation !== task.generation
@@ -1308,11 +1329,21 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     return run
   }
 
+  const taskFenced = (task: WatchTaskRecord): boolean => {
+    const fence = taskFences.get(task.taskID)
+    return (
+      fence !== undefined &&
+      fence.ownerActivation === task.ownerActivation &&
+      fence.generation === task.generation
+    )
+  }
+
   const freshObservation = (taskID: string): StoredObservation | null => {
     const record = observations.get(taskID)
     if (record === undefined || record.epoch !== epoch) return null
     const task = deps.store.liveTasks().find((candidate) => candidate.taskID === taskID)
-    if (task === undefined || task.version !== record.taskVersion) return null
+    if (task === undefined || task.watchState !== "active" || taskFenced(task)) return null
+    if (task.version !== record.taskVersion) return null
     const binding = taskBindings.get(taskID)
     if (
       binding === undefined ||
@@ -1362,6 +1393,41 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
       ownVersionBumps.set(taskID, { from: fromVersion, to: toVersion })
     },
 
+    fenceTask(input) {
+      const task = deps.store.liveTasks().find((candidate) => candidate.taskID === input.taskID)
+      if (
+        task === undefined ||
+        task.ownerActivation !== input.ownerActivation ||
+        task.generation !== input.generation
+      ) {
+        return
+      }
+      taskFences.set(input.taskID, {
+        ownerActivation: input.ownerActivation,
+        generation: input.generation,
+      })
+      observations.delete(input.taskID)
+      ownVersionBumps.delete(input.taskID)
+      taskVersions.delete(input.taskID)
+      taskBindings.delete(input.taskID)
+      resetTargetFacts(task.targetSessionID, deps.scheduler.now())
+    },
+
+    async settleTask(taskID, timeoutMs = 5_000) {
+      const pending = [...(sampleRunsByTask.get(taskID) ?? [])]
+      if (pending.length === 0) return { drained: true, timedOut: false, pending: 0 }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs)
+      })
+      const drained = await Promise.race([
+        Promise.allSettled(pending).then(() => true),
+        timeout,
+      ])
+      if (timer !== undefined) clearTimeout(timer)
+      return { drained, timedOut: !drained, pending: sampleRunsByTask.get(taskID)?.size ?? 0 }
+    },
+
     observationFor(taskID) {
       return freshObservation(taskID)?.observation ?? null
     },
@@ -1405,6 +1471,8 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
       registration = undefined
       observations.clear()
       sampleQueues.clear()
+      sampleRunsByTask.clear()
+      taskFences.clear()
       ownVersionBumps.clear()
       taskVersions.clear()
       sessionRevisions.clear()
