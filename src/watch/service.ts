@@ -437,6 +437,12 @@ export interface WatchApplicationOptions {
   /** A successful mutation happened; the RPC surface may nudge its readers. */
   readonly onChanged?: () => void
   /**
+   * A committed pause fences that task before the UI nudge. The returned promise
+   * is the task-local drain; it is tracked for `settled` but never awaits a
+   * global consumer or closes the application.
+   */
+  readonly onTaskPaused?: (task: WatchTaskRecord) => void | Promise<unknown>
+  /**
    * Whether this location still serves the session. The normal-context notice
    * must not read a machine-wide task from another directory.
    */
@@ -2256,6 +2262,14 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         operation: input.operation,
       })
       if (!controlled.ok) return failureOutcome(mapLedgerFailure(controlled.code, controlled.detail))
+      if (input.operation === "pause") {
+        try {
+          const draining = options.onTaskPaused?.(controlled.value.task)
+          if (draining !== undefined) void track(draining)
+        } catch {
+          // The pause is already committed; a fence failure must not undo it.
+        }
+      }
       if (controlled.value.changed) notify()
       if (isDelegatedChild(current.ledger, controlled.value.task, caller.value)) {
         return redactedDelegatedOutcome(controlled.value.changed)

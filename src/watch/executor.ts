@@ -152,6 +152,25 @@ export interface CorrectionExecutor {
   kick(taskID: string): void
   /** Synchronously close the entry, cancel queued work, and track in-flight runs. */
   beginStopping(): void
+  /** Synchronously fence one task and persist only its stopping barrier. */
+  fenceTask(input: {
+    readonly taskID: string
+    readonly ownerActivation: string
+    readonly generation: number
+  }): { readonly barrier: "stored" | "unavailable"; readonly reason: string | null }
+  /** Wait only for that task's current executor run; timeout is not proof. */
+  settleTask(
+    taskID: string,
+    timeoutMs?: number,
+  ): Promise<{ readonly drained: boolean; readonly timedOut: boolean; readonly pending: number }>
+  /** Complete one task's proof only from its own drained fence and clear ledger. */
+  finalizeTaskQuiescence(input: {
+    readonly taskID: string
+    readonly ownerActivation: string
+    readonly generation: number
+    readonly drained: boolean
+    readonly timedOut: boolean
+  }): Promise<{ readonly quiesced: boolean; readonly reason: string | null }>
   /** Stop and wait bounded for tracked work; the report is provisional, not global proof. */
   close(options?: ExecutorCloseOptions): Promise<ExecutorStopReport>
   /**
@@ -172,6 +191,10 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
   const queued = new Set<string>()
   const runs = new Map<string, Promise<void>>()
   const touched = new Map<string, { readonly generation: number; readonly ownerActivation: string }>()
+  const taskFences = new Map<
+    string,
+    { readonly ownerActivation: string; readonly generation: number; readonly inFlightAtStop: number }
+  >()
   let closing = false
   let barrierError: string | null = null
   let lastStopReport: ExecutorStopReport | undefined
@@ -207,7 +230,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
   }
 
   const kick = (taskID: string): void => {
-    if (closing) return
+    if (closing || taskFences.has(taskID)) return
     queued.add(taskID)
     if (runs.has(taskID)) return
     const run = runTask(taskID)
@@ -230,7 +253,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
   }
 
   const once = async (taskID: string): Promise<void> => {
-    if (closing) return
+    if (closing || taskFences.has(taskID)) return
     const initialTask = options.authority.liveTasks().find((candidate) => candidate.taskID === taskID)
     if (
       initialTask === undefined ||
@@ -244,14 +267,14 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       ownerActivation: initialTask.ownerActivation,
     })
     const sameLocation = await options.sameLocation(initialTask.targetSessionID)
-    if (closing) return
+    if (closing || taskFences.has(taskID)) return
     const refreshed = await freshObservation(taskID)
-    if (closing) return
+    if (closing || taskFences.has(taskID)) return
     // The final authority check is the last await before the synchronous
     // reservation decision. Any observation used below is read synchronously
     // after it, so activity during this await cannot leave a trusted stale view.
     if (!(await delegatedOkay(taskID))) return
-    if (closing) return
+    if (closing || taskFences.has(taskID)) return
     const checked = finalObservation(refreshed, options.observationFor(taskID))
     if (checked === null) return
     const task = options.authority.liveTasks().find((candidate) => candidate.taskID === taskID)
@@ -261,7 +284,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
     if (!first.eligible) return
     // A synchronous stop can happen inside the gate callback; no reservation
     // may follow it.
-    if (closing) return
+    if (closing || taskFences.has(taskID)) return
 
     const reservationID = randomUUID()
     const reserved = options.authority.reserve({
@@ -281,17 +304,17 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
     // location change or closing abandons the permanent reservation without
     // sending. The executor's own reservation is not a blocking pending gate.
     await new Promise((resolve) => setTimeout(resolve, 0))
-    if (closing) {
+    if (closing || taskFences.has(taskID)) {
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
     const sameAgain = await options.sameLocation(task.targetSessionID)
-    if (closing) {
+    if (closing || taskFences.has(taskID)) {
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
     const refreshedAgain = await freshObservation(taskID)
-    if (closing) {
+    if (closing || taskFences.has(taskID)) {
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
@@ -300,7 +323,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
-    if (closing) {
+    if (closing || taskFences.has(taskID)) {
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
@@ -331,7 +354,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
-    if (closing) {
+    if (closing || taskFences.has(taskID)) {
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
@@ -351,8 +374,8 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       return
     }
 
-    if (closing) {
-      record(taskID, reservationID, { kind: "unknown", reason: "the executor closed before queue" })
+    if (closing || taskFences.has(taskID)) {
+      record(taskID, reservationID, { kind: "unknown", reason: "the executor was paused before queue" })
       return
     }
 
@@ -597,9 +620,109 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
     return drained
   }
 
+  const fenceTask = (input: {
+    readonly taskID: string
+    readonly ownerActivation: string
+    readonly generation: number
+  }): { readonly barrier: "stored" | "unavailable"; readonly reason: string | null } => {
+    const inFlightAtStop = runs.has(input.taskID) ? 1 : 0
+    taskFences.set(input.taskID, {
+      ownerActivation: input.ownerActivation,
+      generation: input.generation,
+      inFlightAtStop,
+    })
+    queued.delete(input.taskID)
+    try {
+      const persisted = options.authority.beginExecutorStop({
+        tasks: [
+          {
+            taskID: input.taskID,
+            generation: input.generation,
+            ownerActivation: input.ownerActivation,
+          },
+        ],
+        at: options.now(),
+        inFlightAtStop,
+      })
+      if (!persisted.ok) return { barrier: "unavailable", reason: `${persisted.code}: ${persisted.detail}` }
+      return { barrier: "stored", reason: null }
+    } catch {
+      return { barrier: "unavailable", reason: "the task stopping barrier threw" }
+    }
+  }
+
+  const settleTask = async (
+    taskID: string,
+    timeoutMs = 5_000,
+  ): Promise<{ readonly drained: boolean; readonly timedOut: boolean; readonly pending: number }> => {
+    const run = runs.get(taskID)
+    if (run === undefined) return { drained: true, timedOut: false, pending: 0 }
+    const pending = [run]
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs)
+    })
+    const drained = await Promise.race([
+      Promise.allSettled(pending).then(() => true),
+      timeout,
+    ])
+    if (timer !== undefined) clearTimeout(timer)
+    return { drained, timedOut: !drained, pending: drained ? 0 : 1 }
+  }
+
+  const finalizeTaskQuiescence = async (input: {
+    readonly taskID: string
+    readonly ownerActivation: string
+    readonly generation: number
+    readonly drained: boolean
+    readonly timedOut: boolean
+  }): Promise<{ readonly quiesced: boolean; readonly reason: string | null }> => {
+    const fence = taskFences.get(input.taskID)
+    if (
+      fence === undefined ||
+      fence.ownerActivation !== input.ownerActivation ||
+      fence.generation !== input.generation
+    ) {
+      return { quiesced: false, reason: "the task fence no longer matches" }
+    }
+    if (!input.drained || input.timedOut) {
+      return { quiesced: false, reason: "the task drain timed out or did not settle" }
+    }
+    const task = options.authority.liveTasks().find((candidate) => candidate.taskID === input.taskID)
+    if (
+      task === undefined ||
+      task.ownerActivation !== input.ownerActivation ||
+      task.generation !== input.generation ||
+      task.watchState !== "paused"
+    ) {
+      return { quiesced: false, reason: "the task binding changed before proof" }
+    }
+    const snapshot = options.authority.snapshot(input.taskID)
+    if (snapshot === undefined) return { quiesced: false, reason: "the task ledger snapshot is unavailable" }
+    if (snapshot.attempts.some((attempt) => isCorrectionAttemptOpen(attempt))) {
+      return { quiesced: false, reason: "the task still has an unresolved attempt or receipt" }
+    }
+    try {
+      const completed = options.authority.completeExecutorStop({
+        taskID: input.taskID,
+        generation: input.generation,
+        ownerActivation: input.ownerActivation,
+        at: options.now(),
+        inFlightAtStop: fence.inFlightAtStop,
+      })
+      if (!completed.ok) return { quiesced: false, reason: `${completed.code}: ${completed.detail}` }
+      return { quiesced: true, reason: null }
+    } catch {
+      return { quiesced: false, reason: "the task quiescence proof threw" }
+    }
+  }
+
   return {
     kick,
     beginStopping,
+    fenceTask,
+    settleTask,
+    finalizeTaskQuiescence,
     async close(closeOptions) {
       const pending = [...runs.values()]
       const inFlightAtStop = pending.length

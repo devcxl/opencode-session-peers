@@ -32,6 +32,7 @@ import { sessionAtLocation } from "./watch/access.ts"
 import { createDelegationAuthority, createScopeFactReader } from "./watch/delegation-authority.ts"
 import { createCorrectionExecutor } from "./watch/executor.ts"
 import { createWatchObserver } from "./watch/observe.ts"
+import { createTaskStopCoordinator, type TaskStopCoordinator } from "./watch/task-stop.ts"
 import { watchRecoveryRpc } from "./watch/recovery-rpc.ts"
 import { createWatchApplication } from "./watch/service.ts"
 import { coordinateWatchShutdown } from "./watch/shutdown.ts"
@@ -54,6 +55,7 @@ export default {
     // activation and therefore observes the old task without adopting it.
     let announceWatch: (() => void) | undefined
     let observer: ReturnType<typeof createWatchObserver> | undefined
+    let taskStop: TaskStopCoordinator | undefined
     const activationID = randomUUID()
     let watchRef: { isClosing(): boolean } | undefined
     const scopeOf = createScopeFactReader({
@@ -98,6 +100,7 @@ export default {
           // Fresh scope for recovery. No observation adapter is wired: this
           // build has no verified host runtime tuple, so limited/resume stay
           // unavailable instead of trusting contractVersion 1 or caller facts.
+          onTaskPaused: (task) => taskStop?.begin(task),
           recoveryPort: () => ({
             scope: recoveryScopeFor,
             sessionFacts: async (sessionID) => {
@@ -278,6 +281,13 @@ export default {
             warn,
           })
     observer?.start()
+    if (executor !== undefined && observer !== undefined) {
+      taskStop = createTaskStopCoordinator({
+        executor,
+        observer,
+        warn,
+      })
+    }
 
     // The executing session meets its task in the next normal model request.
     // This hook only appends system text; it never starts a turn. A host without
