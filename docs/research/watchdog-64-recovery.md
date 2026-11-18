@@ -2,9 +2,9 @@
 
 Status: the controlled ordinary, delegated child-rebind and parent-cascade
 service/private `watchRecovery` branches are implemented for transfer-only,
-and the S2 fresh evidence collector/gate exists. Production has no verified
-host observation adapter wired; the same-activation manual resume, UI and
-real-host acceptance are not implemented. The model-facing
+and the S2 fresh evidence collector/gate and controlled recovery TUI exist.
+Production has no verified host observation adapter wired; same-activation
+manual resume and full real-host recovery acceptance remain unavailable. The model-facing
 `resume`/`transfer` operations remain explicitly unavailable. `resume-monitoring` is accepted by the pure gate but
 the service and ledger refuse it until a verified new observation baseline
 exists, so a paused task is not silently resumed by a changed owner.
@@ -327,6 +327,20 @@ sets and closing after awaits, and keeps the nonce private to prepare. Without a
 production evidence port, limited/resume stay `E_WATCH_UNSUPPORTED`; this slice
 does not open resume.
 
+### Parent-integrated S2 checkpoint
+
+The parent reviewed the collector, service branches and tests, including the
+follow-up fixes for timeout cancellation and ask/reply identity validation.
+Through `6150590`, Bun 1.4.4 passed **1,020 tests / 0 failures / 4,799
+expectations across 90 files**; `tsc --noEmit` and `git diff --check` passed.
+Existing OpenTUI listener warnings and deliberate fail-closed fixture warnings
+remain. These are plugin-side tests, not full real-host recovery evidence.
+
+Production evidence wiring, persisted ordinal fences and the resume transaction
+are still absent. No runtime tuple was added and no production recovery was
+enabled. The attempted independent S3 advisory check failed with quota 429; it
+is not an independent review pass.
+
 ## Tests
 
 Bun 1.4.4, real SQLite:
@@ -338,7 +352,7 @@ Bun 1.4.4, real SQLite:
   attempt/session unresolved; new owner/target/location/scope; limited
   deployment/host continuity/trust/gap/strict-fence/exact-coverage;
   intent/host-fence/terms digest; no force mode.
-- `test/watch-recovery-evidence.test.ts`: 10 pass — two snapshots/two permission
+- `test/watch-recovery-evidence.test.ts`: 11 pass — two snapshots/two permission
   and ask reads, stable fence with cursor+ordinal+real location, permission/ask
   pending/unknown/state changes, malformed ask/reply identity, foreign asks,
   expired unanswered asks, forms/retry/inbox changes, boot/cursor/ordinal/
