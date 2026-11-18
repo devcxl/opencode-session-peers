@@ -200,3 +200,28 @@ multiprocess fault suite, transfer/private RPC/UI.
   two-axis review.
 - Crash/timeout rows remain `stopping` and require the future controlled
   recovery path; there is no force takeover.
+
+## Additional parent verification: real ledger processes
+
+`test/watch-recovery-multiprocess.test.ts` exercises the existing ordinary
+recovery ledger seam with separate Bun processes and a private stdin barrier:
+
+- Two processes open the same scratch ledger, report distinct PIDs, and are
+  released to confirm the same challenge. Exactly one wins; the other receives
+  `grant_expired`. The original task identity, goal, target, paused state and
+  attempt count survive one owner/generation transition.
+- A process is killed with `SIGKILL` after opening the ledger but before its
+  confirmation is released. Reopening preserves the old ownership and absent
+  audit. Another process can consume the durable, still-unused challenge;
+  subsequent consumption is refused.
+
+Parent verification on Bun 1.4.4: **2 pass, 0 fail, 13 expectations**;
+`bun run typecheck` and `git diff --check` clean. These are characterization
+tests of the implemented ledger, not a new production recovery capability.
+The worker prints only readiness/PID and success/failure codes; private
+challenge material travels on stdin, not in arguments or output. All
+processes and databases belong to fresh `/tmp/opencode` directories.
+
+This does **not** verify concurrent migration, killing a process during a
+transaction/after an unacknowledged commit, power-loss durability, delegated
+cascade concurrency, real-host recovery or exactly-once delivery.
