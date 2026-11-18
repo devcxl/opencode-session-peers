@@ -136,7 +136,8 @@ host's internal `move` control item; the runner delivers it and publishes
 `session.moved` before any model select/resolve. The optional `journal` run
 admits one real user input with `resume:false` and does not wake execution.
 
-The two evidence runs are independent; neither is an `all` run:
+The core and journal evidence runs are independent; neither is an `all` run. The
+typed S1 run is a third, separate command:
 
 ```sh
 # core (fourth run)
@@ -146,10 +147,14 @@ TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=core WATCH6
 # journal-only (fifth run; reuses core evidence conceptually, not in one process)
 TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=journal WATCH64_KEEP_SCRATCH=1 \
   bun scripts/research/watchdog-64/run-probe.ts
+
+# typed S1 port (separate run; prepared, not yet run by this checkpoint)
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=typed WATCH64_KEEP_SCRATCH=1 \
+  bun scripts/research/watchdog-64/run-probe.ts
 ```
 
 `WATCH64_PROBE_SCENARIOS=all` remains available for development, but it is not
-the evidence shape: core and journal were separate runs.
+the evidence shape: core, journal and typed are separate runs.
 
 `WATCH64_PROBE_CONFIRM=1` is the only switch that can start a service.
 `WATCH64_OPENCODE_BIN` may override the path only with an absolute path whose
@@ -228,6 +233,8 @@ database.
 - permission asks: no public probe entry;
 - aborting while host initialization is blocked: only the public adapter's
   pre-aborted and post-start abort paths are observed;
+- typed late abort, close timeout and quarantine on the candidate: pure S1
+  tests only; the typed scenario makes no event-stream/subscriber count claim;
 - an internal transition-subscriber count: the plugin context exposes none, so
   close/abort/return leak-freedom is behavioural plus location-disposal
   evidence, not a counter;
@@ -332,6 +339,38 @@ These are two independent runs, not one `all` run. Reports and retained scratch
 trees are parent-owned; retention and cleanup are the parent's responsibility.
 `modelRequestMeasured` and `externalModelEndpointMeasured` remain `false`; no
 provider-call counter is claimed.
+
+### Typed S1 probe (prepared; awaiting candidate run)
+
+`WATCH64_PROBE_SCENARIOS=typed` is a separate scenario that validates the real
+S1 port rather than the research decoder. The probe plugin imports the
+committed `src/host/observation.ts`, creates `sessionObservation(ctx.session)`
+per setup, and exposes one private RPC:
+
+- `typedRead` input `{ sessionID }`;
+- success `{ ok: true, evidence, diagnostics }`, where `evidence` is the
+  production `SessionObservationEvidence` union and `diagnostics` is the
+  production pending/active/opens/closes/quarantined record;
+- failure `{ ok: false, reason: "port-missing" | "port-read-failed" }`; no raw
+  error body or host context crosses the RPC.
+
+The scenario creates isolated scratch sessions only. It performs two fresh reads
+of a cold existing idle session in project-c, then checks missing and
+cross-location at project-a and the owning location at project-b. It expects
+contract 1, the snapshot's real `location.directory`, idle execution, empty
+forms/retry/inbox, exact coverage, and diagnostics `opens=2`, `closes=2`,
+`pending=0`, `active=0`, `quarantined=null` for the two-read session. It admits
+no user prompt, starts no journal admission, consumes no event stream and does
+not call prompt/generate/interrupt/steer. It does not repeat the core
+eviction/restart scenarios. Core/journal remain separate runs.
+
+This checkpoint has pure tests for the composition (real plugin setup ->
+`typedRead` -> production `sessionObservation` -> fake `ctx.session.observe`)
+but **has not run the typed scenario on the candidate**. The parent will run it
+and inspect the report. Late abort, close timeout and quarantine remain pure S1
+tests; the real typed run does not claim a subscriber count or blocked-init
+evidence. The planned/verified claims come from the typed checks and are not
+hardcoded.
 
 ### Checkpoint status and residual risk
 

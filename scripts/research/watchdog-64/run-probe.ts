@@ -47,6 +47,7 @@ import { readProbeLog } from "./probe-log.ts"
 import { createProbeRpc } from "./rpc.ts"
 import { runCoreScenarios } from "./scenarios-core.ts"
 import { runJournalScenarios } from "./scenarios-journal.ts"
+import { runTypedScenarios } from "./scenarios-typed.ts"
 import { runRestartScenarios } from "./scenarios-restart.ts"
 import {
   waitHello,
@@ -127,6 +128,7 @@ if (confirmation !== undefined) {
 const scenarios = scenariosFromValue(process.env["WATCH64_PROBE_SCENARIOS"])
 const core = scenarios.has("core")
 const journal = scenarios.has("journal")
+const typed = scenarios.has("typed")
 
 const artifactChoice = artifactPathFrom(process.env)
 if ("issue" in artifactChoice) {
@@ -195,6 +197,7 @@ let journalSentinel: string | undefined
 let runtimeVersionObserved = false
 let coreCompleted = false
 let journalCompleted = false
+let typedCompleted = false
 let restartCompleted = false
 
 try {
@@ -230,6 +233,9 @@ try {
   await api.loadLocation(projectC)
   const hello = await waitHello(ctx, layout.projectA)
   runtimeVersionObserved = hello.version === WATCH64_ARTIFACT.version
+  checks.add("hello.a.version", hello.version === WATCH64_ARTIFACT.version, hello.version)
+  checks.add("hello.a.channel", hello.channel === WATCH64_ARTIFACT.channel, hello.channel)
+  checks.add("hello.a.directory", hello.directory === layout.projectA, hello.directory)
 
   if (core) {
     coreFacts = await runCoreScenarios(ctx)
@@ -238,6 +244,10 @@ try {
   if (journal) {
     journalSentinel = (await runJournalScenarios(ctx)).sentinel
     journalCompleted = true
+  }
+  if (typed) {
+    await runTypedScenarios(ctx)
+    typedCompleted = true
   }
 
   await stopOrThrow(ledger, instance, "phase-1")
@@ -432,6 +442,30 @@ const claims: readonly CoverageClaim[] = [
     requires: ["isolation.liveServiceUntouched", "isolation.allServersStopped"],
   },
   {
+    name: "real S1 typed port returns available idle metadata on the candidate",
+    group: "typed",
+    prefixes: ["typed.hello", "typed.created", "typed.first"],
+    requires: [
+      "typed.first.read",
+      "typed.first.kind",
+      "typed.first.contract",
+      "typed.first.location",
+      "typed.first.coverage",
+    ],
+  },
+  {
+    name: "two fresh typed reads open and close two handles",
+    group: "typed",
+    prefixes: ["typed.second", "typed.twoReads"],
+    requires: ["typed.twoReads.opens", "typed.twoReads.closes", "typed.twoReads.pending"],
+  },
+  {
+    name: "typed missing/cross-location fail closed and owning location is available",
+    group: "typed",
+    prefixes: ["typed.missing", "typed.cross", "typed.owning"],
+    requires: ["typed.missing.reason", "typed.cross.reason", "typed.owning.kind"],
+  },
+  {
     name: "real user admission with enqueue/delivery/cancel journal rows",
     group: "journal",
     prefixes: [
@@ -457,17 +491,19 @@ const claims: readonly CoverageClaim[] = [
 ]
 const notCovered = [
   "form pending/clear: this probe has no public host entry that creates a form without a tool turn",
-  "transitions caused by model work, retry facts and the deliver journal operation: require a real turn or provider failure",
+  "model-work transitions, retry, and delivery of a real user/compaction input: the control move `deliver` row is covered, but these require a real turn or provider failure",
   "permission asks: no public probe entry",
-  "full session-peers plugin closed loop, #61/#63 integration and UI",
-  "production whitelist, tuple support, live/default service and a stable release channel",
-  "power-loss/exactly-once, GC/retention and multi-process concurrency",
-  "an internal transition-subscriber count: the plugin context exposes no such counter, so close/abort/return leak-freedom is behavioural plus location-disposal evidence, not a counter",
-  "aborting while initialization is blocked inside the host: only the public adapter's pre-aborted and post-start abort paths are observed",
+  "execution starting/running/suspended and aborting while host initialization is blocked",
+  "typed late abort, close timeout and quarantine: pure S1 tests only; the candidate typed run makes no stream/subscriber count claim",
+  "full session-peers ordinary/cascade -> source -> rebind, no-extra-queue recovery, #61/#63 integration and UI",
+  "production adapter wiring, whitelist, tuple support, live/default service and a stable release channel",
+  "real multi-process concurrency, power-loss/exactly-once and GC/retention",
+  "an internal transition-subscriber count: the plugin context exposes none",
 ]
 const completedGroups = new Set<CoverageGroup>(["isolation"])
 if (coreCompleted) completedGroups.add("core")
 if (journalCompleted) completedGroups.add("journal")
+if (typedCompleted) completedGroups.add("typed")
 if (restartCompleted) completedGroups.add("restart")
 const verified = verifiedCoverage(claims, completedGroups, checks.entries)
 const controlOnlyMoveObserved = [

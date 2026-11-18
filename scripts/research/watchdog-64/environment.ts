@@ -12,7 +12,7 @@ export const PROBE_LOG_ENV = "WATCH64_PROBE_LOG"
 export const SCENARIOS_ENV = "WATCH64_PROBE_SCENARIOS"
 export const KEEP_SCRATCH_ENV = "WATCH64_KEEP_SCRATCH"
 
-export const SCENARIOS = ["core", "journal"] as const
+export const SCENARIOS = ["core", "journal", "typed"] as const
 export type ScenarioName = (typeof SCENARIOS)[number]
 
 /** Scenario groups. `core` is the zero-prompt default; `journal` adds inbox ops. */
@@ -20,7 +20,8 @@ export function scenariosFromValue(value: string | undefined): ReadonlySet<Scena
   if (value === undefined || value.length === 0 || value === "core") return new Set<ScenarioName>(["core"])
   if (value === "all") return new Set<ScenarioName>(SCENARIOS)
   if (value === "journal") return new Set<ScenarioName>(["journal"])
-  throw new Error(`${SCENARIOS_ENV} must be core, journal or all`)
+  if (value === "typed") return new Set<ScenarioName>(["typed"])
+  throw new Error(`${SCENARIOS_ENV} must be core, journal, typed or all`)
 }
 
 /**

@@ -251,7 +251,8 @@ describe("environment allowlist", () => {
     expect([...scenariosFromValue(undefined)]).toEqual(["core"])
     expect([...scenariosFromValue("core")]).toEqual(["core"])
     expect([...scenariosFromValue("journal")]).toEqual(["journal"])
-    expect([...scenariosFromValue("all")]).toEqual(["core", "journal"])
+    expect([...scenariosFromValue("typed")]).toEqual(["typed"])
+    expect([...scenariosFromValue("all")]).toEqual(["core", "journal", "typed"])
     expect(() => scenariosFromValue("everything")).toThrow()
     expect(KEEP_SCRATCH_ENV).toBe("WATCH64_KEEP_SCRATCH")
   })
@@ -937,6 +938,15 @@ describe("probe plugin static boundary", () => {
     expect(core).toContain("move.controlEnqueue")
     expect(core).toContain("move.controlDeliver")
     expect(movePayload("/tmp/project-b")).toEqual({ directory: "/tmp/project-b" })
+
+    const typed = readFileSync(
+      join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "scenarios-typed.ts"),
+      "utf8",
+    )
+    expect(typed).not.toContain(".prompt(")
+    expect(typed).not.toContain("api.prompt")
+    expect(typed).not.toContain("api.generate")
+    expect(typed).not.toContain("api.interrupt")
   })
 
   test("the journal metadata allowlist has no payload-shaped column", () => {

@@ -16,6 +16,7 @@
 import { appendFileSync, mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 
+import { sessionObservation } from "../../../../src/host/observation.ts"
 import {
   OBSERVATION_MODES,
   PROBE_RPC_ID,
@@ -212,6 +213,11 @@ export default {
     const logPath = process.env["WATCH64_PROBE_LOG"]
     const log: Log = (record) => appendAt(logPath, identity, record)
     const observations = new Map<string, Observation>()
+    // The real production S1 port, not a research copy. The probe context only
+    // carries `observe`; the production module narrows the runtime method.
+    const typedObservation = sessionObservation(
+      ctx.session as unknown as Parameters<typeof sessionObservation>[0],
+    )
 
     log({ kind: "setup", version: identity.version, channel: identity.channel, pid: identity.pid })
 
@@ -239,6 +245,10 @@ export default {
           output: { type: "object", additionalProperties: true },
         },
         state: {
+          input: { type: "object", additionalProperties: true },
+          output: { type: "object", additionalProperties: true },
+        },
+        typedRead: {
           input: { type: "object", additionalProperties: true },
           output: { type: "object", additionalProperties: true },
         },
@@ -328,6 +338,20 @@ export default {
         return await closeObservation(observation, log)
       },
 
+      async typedRead(input: unknown): Promise<unknown> {
+        const source = recordAt(input, "typedRead")
+        const sessionID = stringField(source, "sessionID")
+        if (typedObservation === undefined) return { ok: false, reason: "port-missing" }
+        try {
+          const evidence = await typedObservation.read(sessionID)
+          return { ok: true, evidence, diagnostics: typedObservation.diagnostics() }
+        } catch {
+          // The production port returns typed unknown for expected failures; a
+          // thrown read is a bug. Do not forward its error body.
+          return { ok: false, reason: "port-read-failed" }
+        }
+      },
+
       async state(): Promise<unknown> {
         return {
           pluginID: identity.pluginID,
@@ -335,6 +359,7 @@ export default {
           channel: identity.channel,
           directory: identity.directory,
           pid: identity.pid,
+          typedObservation: typedObservation?.diagnostics() ?? null,
           observations: [...observations.values()].map((observation) => ({
             id: observation.id,
             mode: observation.mode,
