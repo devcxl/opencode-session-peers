@@ -530,13 +530,49 @@ evidence call.
 This is an ordinary **control-only** path, not evidence that a real running
 session can be paused/quiesced: W1 never starts or drains a model turn.
 
-This checkpoint implements the runner and a real-plugin-setup composition test.
-It has **not** run the candidate watch scenario; the parent runs it. W1 does not
+### Failed candidate run and diagnostic capture
+
+The first real candidate W1 run (artifact SHA-256
+`2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`) is a
+**failed run, not a pass**. It enrolled the ordinary task, reached
+`pause.quiesced=true` with `drained=true`, and then `recovery.prepare` returned
+`ok=false`. The runner checked `challenge` before saving the refusal and threw
+`prepare.challenge is not a non-empty string`, so the actual gate reason was
+masked. No production source, artifact or tuple changed; the live service digest
+stayed `fe79ebf3151c4a3fdb132d6b3193fca2`.
+
+The checkpoint now captures a safe refusal before any challenge access: payload
+`failure{code,reason}`, `missingEvidence`, the collector's typed
+`evidenceMissing`, the allowlisted evidence summary, the runtime
+`appName/appVersion/platform/arch`, and the per-call
+snapshot/permission/ask/reply read counts. `prepare.ok=false` ends with the
+actual code (and typed missing reason when present) instead of a null-nonce
+error. Probe logs record only `failure.code` and the typed missing reason; raw
+RPC input/output, nonce, terms, goal, business text and raw host errors stay
+out.
+
+A delegates-to-actual `source.observation.read` wrapper also records at most two
+current snapshot metadata summaries per recovery call (kind/reason,
+requested/snapshot session, real directory, contract, boot, incarnation,
+revision, inbox cursor/ordinal, observedAt, execution facts, coverage,
+`formsCount`, `retryPresent`, `inboxCount`). It returns the real evidence
+unchanged, keeps no baseline and changes no S1/S2 decoder or gate. The runner
+reports the summaries only when the evidence reason can discriminate
+`snapshot-mismatch`; otherwise the single safe evidence summary and read counts
+are enough.
+
+The three hypotheses remain open and are not to be bypassed: H1 actual
+appName/runtime tuple mismatch making the candidate port undefined; H2 fresh A/B
+boot/incarnation/revision/inbox/idle fields changing into `snapshot-mismatch`;
+H3 actual scope/permission/ask reads being unknown. The parent reruns the real
+candidate after this diagnostic patch; the failed result above is not counted as
+acceptance.
+
+The pure composition test requires the runtime SQLite gate (Bun 1.4.4 / SQLite
+>= 3.51.3); under older Bun it skips rather than lowering the gate. W1 does not
 cover real running-session pause/quiescence, permission/form pending-clear,
 real ask/reply actions, revoke-pending, scope/boot negative variants, retry,
-execution states, blocked-init abort, subscriber count or production recovery. The pure composition test requires the
-runtime SQLite gate (Bun 1.4.4 / SQLite >= 3.51.3); under older Bun it skips
-rather than lowering the gate.
+execution states, blocked-init abort, subscriber count or production recovery.
 
 ## Known limits
 

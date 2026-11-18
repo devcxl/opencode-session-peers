@@ -36,6 +36,17 @@ import { verifiedCoverage, type CoverageClaim, type CoverageGroup } from "./cove
 import { probeEnvironment, versionEnvironment } from "./environment.ts"
 import { createHostApi } from "./host-api.ts"
 import { readProbeLog } from "./probe-log.ts"
+import {
+  captureRecoveryFacts,
+  captureRuntimeFacts,
+  captureSnapshotSummaries,
+  snapshotMismatchSuspected,
+  type RecoveryFacts,
+  type SafeEvidenceFacts,
+  type SafeReadCounts,
+  type SafeRuntimeFacts,
+  type SafeSnapshotSummary,
+} from "./safe-facts.ts"
 import { createWatchRpc, type WatchRpc } from "./watch-rpc.ts"
 import { W1_CANDIDATE_TUPLE } from "./watch-plugin/protocol.ts"
 
@@ -85,7 +96,7 @@ const claims: readonly CoverageClaim[] = [
     name: "actual host + actual modules private composition",
     group: "watch",
     prefixes: ["hello.", "enroll."],
-    requires: ["hello.ok", "enroll.ok"],
+    requires: ["hello.ok", "enroll.ok", "hello.appName", "hello.appVersion", "hello.platform", "hello.arch"],
   },
   {
     name: "ordinary pause reached actual quiesced proof",
@@ -104,8 +115,15 @@ const claims: readonly CoverageClaim[] = [
     group: "watch",
     prefixes: ["recovery."],
     requires: [
+      "recovery.view",
+      "recovery.view.evidencePort",
+      "recovery.view.refusalFacts",
       "recovery.prepare",
       "recovery.confirm",
+      "recovery.prepare.evidencePort",
+      "recovery.prepare.refusalFacts",
+      "recovery.confirm.evidencePort",
+      "recovery.confirm.refusalFacts",
       "recovery.prepare.snapshots",
       "recovery.prepare.permissions",
       "recovery.prepare.asks",
@@ -161,13 +179,22 @@ const liveBefore = readLiveService(liveServicePath)
 const ledger = new InstanceLedger<InstanceHandle>((handle) => handle.stop())
 
 interface SafeFacts {
+  readonly runtime: SafeRuntimeFacts | null
   readonly taskID: string | null
   readonly pausedGeneration: number | null
   readonly newGeneration: number | null
   readonly stop: Readonly<Record<string, unknown>> | null
-  readonly prepareEvidence: Readonly<Record<string, unknown>> | null
-  readonly confirmEvidence: Readonly<Record<string, unknown>> | null
-  readonly reads: Readonly<Record<string, unknown>> | null
+  /** Captured before any challenge check, so a null nonce cannot hide a refusal. */
+  readonly view: RecoveryFacts | null
+  readonly prepare: RecoveryFacts | null
+  readonly confirm: RecoveryFacts | null
+  /** Reported only when the evidence reason can discriminate `snapshot-mismatch`. */
+  readonly viewSnapshots: readonly SafeSnapshotSummary[] | null
+  readonly prepareSnapshots: readonly SafeSnapshotSummary[] | null
+  readonly confirmSnapshots: readonly SafeSnapshotSummary[] | null
+  readonly prepareEvidence: SafeEvidenceFacts | null
+  readonly confirmEvidence: SafeEvidenceFacts | null
+  readonly reads: SafeReadCounts | null
   readonly oldFinalizer: Readonly<Record<string, unknown>> | null
   readonly observerBefore: Readonly<Record<string, unknown>> | null
   readonly observerAfter: Readonly<Record<string, unknown>> | null
@@ -179,11 +206,19 @@ let rpc: WatchRpc | undefined
 let scenarioError: string | null = null
 let watchCompleted = false
 let sensitiveChallenge: string | null = null
+let runtimeFacts: SafeRuntimeFacts | null = null
 let facts: SafeFacts = {
+  runtime: null,
   taskID: null,
   pausedGeneration: null,
   newGeneration: null,
   stop: null,
+  view: null,
+  prepare: null,
+  confirm: null,
+  viewSnapshots: null,
+  prepareSnapshots: null,
+  confirmSnapshots: null,
   prepareEvidence: null,
   confirmEvidence: null,
   reads: null,
@@ -245,8 +280,15 @@ try {
   if (hello === undefined) throw new Error("the W1 watch plugin did not answer hello")
   checks.add("hello.ok", true)
   const activationID = string(hello["activationID"], "hello.activationID")
+  runtimeFacts = captureRuntimeFacts(hello["runtime"])
+  if (runtimeFacts === null) throw new Error("hello.runtime is not a complete safe runtime tuple")
+  facts = { ...facts, runtime: runtimeFacts }
   checks.equal("hello.version", hello["version"], WATCH64_ARTIFACT.version)
   checks.equal("hello.directory", hello["directory"], layout.projectA)
+  checks.equal("hello.appName", runtimeFacts.appName, "opencode")
+  checks.equal("hello.appVersion", runtimeFacts.appVersion, WATCH64_ARTIFACT.version)
+  checks.equal("hello.platform", runtimeFacts.platform, process.platform)
+  checks.equal("hello.arch", runtimeFacts.arch, process.arch)
 
   const initiator = await api.createSession({ directory: layout.projectA, title: "W1 watch A" })
   const bystander = await api.createSession({ directory: layout.projectA, title: "W1 watch B bystander" })
@@ -312,7 +354,35 @@ try {
     }),
     "view",
   )
-  checks.equal("recovery.view", boolean(record(viewed["payload"], "view.payload")["ok"], "view.ok"), true)
+  const viewFacts = captureRecoveryFacts({
+    payload: viewed["payload"],
+    evidence: viewed["evidence"],
+    evidenceMissing: viewed["evidenceMissing"],
+    portAvailable: viewed["portAvailable"],
+    reads: viewed["reads"],
+    runtime: runtimeFacts,
+  })
+  const viewSnapshots = captureSnapshotSummaries(viewed["snapshots"])
+  facts = {
+    ...facts,
+    view: viewFacts,
+    ...(snapshotMismatchSuspected(viewFacts) ? { viewSnapshots } : {}),
+  }
+  checks.equal("recovery.view", viewFacts.ok, true)
+  checks.add("recovery.view.evidencePort", viewFacts.portAvailable)
+  checks.add(
+    "recovery.view.refusalFacts",
+    viewFacts.ok ||
+      viewFacts.failure !== null ||
+      viewFacts.missingEvidence !== null ||
+      viewFacts.evidenceMissing !== null,
+  )
+  if (!viewFacts.ok) {
+    const code =
+      viewFacts.failure?.code ?? viewFacts.missingEvidence ?? viewFacts.evidenceMissing ?? "reason-unrecorded"
+    const typed = viewFacts.evidenceMissing
+    throw new Error(`recovery.view refused: ${code}${typed === null ? "" : ` (${typed})`}`)
+  }
   checks.equal("recovery.view.challenge", viewed["challenge"], null)
 
   const prepared = record(
@@ -326,22 +396,55 @@ try {
     }),
     "prepare",
   )
-  const preparePayload = record(prepared["payload"], "prepare.payload")
-  checks.equal("recovery.prepare", boolean(preparePayload["ok"], "prepare.ok"), true)
+  // Capture the refusal facts before touching the challenge: a null nonce on a
+  // failed prepare must not mask the real gate.
+  const prepareFacts = captureRecoveryFacts({
+    payload: prepared["payload"],
+    evidence: prepared["evidence"],
+    evidenceMissing: prepared["evidenceMissing"],
+    portAvailable: prepared["portAvailable"],
+    reads: prepared["reads"],
+    runtime: runtimeFacts,
+  })
+  const prepareSnapshots = captureSnapshotSummaries(prepared["snapshots"])
+  facts = {
+    ...facts,
+    prepare: prepareFacts,
+    prepareEvidence: prepareFacts.evidence,
+    ...(snapshotMismatchSuspected(prepareFacts) ? { prepareSnapshots } : {}),
+  }
+  checks.equal("recovery.prepare", prepareFacts.ok, true)
+  checks.add("recovery.prepare.evidencePort", prepareFacts.portAvailable)
+  checks.add(
+    "recovery.prepare.refusalFacts",
+    prepareFacts.ok ||
+      prepareFacts.failure !== null ||
+      prepareFacts.missingEvidence !== null ||
+      prepareFacts.evidenceMissing !== null,
+  )
+  if (!prepareFacts.ok) {
+    const code =
+      prepareFacts.failure?.code ??
+      prepareFacts.missingEvidence ??
+      prepareFacts.evidenceMissing ??
+      "reason-unrecorded"
+    const typed = prepareFacts.evidenceMissing
+    throw new Error(`recovery.prepare refused: ${code}${typed === null ? "" : ` (${typed})`}`)
+  }
   const challenge = string(prepared["challenge"], "prepare.challenge")
   const termsDigest = string(prepared["termsDigest"], "prepare.termsDigest")
   sensitiveChallenge = challenge
   checks.add("recovery.prepare.challenge", challenge.length > 0)
   checks.add("recovery.prepare.terms", termsDigest.length > 0)
-  const prepareEvidence = prepared["evidence"] === null ? null : record(prepared["evidence"], "prepare.evidence")
-  facts = { ...facts, prepareEvidence }
-  checks.equal("recovery.prepare.evidence", prepareEvidence?.["kind"], "stable")
-  checks.equal("task.idle", prepareEvidence?.["executionState"], "idle")
-  const prepareReads = record(prepared["reads"], "prepare.reads")
-  checks.equal("recovery.prepare.snapshots", prepareReads["snapshots"], 2)
-  checks.equal("recovery.prepare.permissions", prepareReads["permissions"], 2)
-  checks.equal("recovery.prepare.asks", prepareReads["asks"], 2)
+  const prepareEvidence = prepareFacts.evidence
+  checks.equal("recovery.prepare.evidence", prepareEvidence?.kind, "stable")
+  checks.equal("task.idle", prepareEvidence?.executionState, "idle")
+  const prepareReads = prepareFacts.reads
+  checks.equal("recovery.prepare.snapshots", prepareReads.snapshots, 2)
+  checks.equal("recovery.prepare.permissions", prepareReads.permissions, 2)
+  checks.equal("recovery.prepare.asks", prepareReads.asks, 2)
 
+  const preparePayload = record(prepared["payload"], "prepare.payload")
   const preparedTask = record(preparePayload["task"], "prepare.task")
   const confirmed = record(
     await rpc.call("recovery", {
@@ -356,8 +459,40 @@ try {
     }),
     "confirm",
   )
+  const confirmFacts = captureRecoveryFacts({
+    payload: confirmed["payload"],
+    evidence: confirmed["evidence"],
+    evidenceMissing: confirmed["evidenceMissing"],
+    portAvailable: confirmed["portAvailable"],
+    reads: confirmed["reads"],
+    runtime: runtimeFacts,
+  })
+  const confirmSnapshots = captureSnapshotSummaries(confirmed["snapshots"])
+  facts = {
+    ...facts,
+    confirm: confirmFacts,
+    confirmEvidence: confirmFacts.evidence,
+    ...(snapshotMismatchSuspected(confirmFacts) ? { confirmSnapshots } : {}),
+  }
+  checks.equal("recovery.confirm", confirmFacts.ok, true)
+  checks.add("recovery.confirm.evidencePort", confirmFacts.portAvailable)
+  checks.add(
+    "recovery.confirm.refusalFacts",
+    confirmFacts.ok ||
+      confirmFacts.failure !== null ||
+      confirmFacts.missingEvidence !== null ||
+      confirmFacts.evidenceMissing !== null,
+  )
+  if (!confirmFacts.ok) {
+    const code =
+      confirmFacts.failure?.code ??
+      confirmFacts.missingEvidence ??
+      confirmFacts.evidenceMissing ??
+      "reason-unrecorded"
+    const typed = confirmFacts.evidenceMissing
+    throw new Error(`recovery.confirm refused: ${code}${typed === null ? "" : ` (${typed})`}`)
+  }
   const confirmPayload = record(confirmed["payload"], "confirm.payload")
-  checks.equal("recovery.confirm", boolean(confirmPayload["ok"], "confirm.ok"), true)
   checks.equal("recovery.confirm.challenge", confirmed["challenge"], null)
   checks.equal("recovery.confirm.terms", confirmed["termsDigest"], null)
   const confirmTask = record(confirmPayload["task"], "confirm.task")
@@ -375,18 +510,22 @@ try {
   const confirmReview = record(confirmPayload["review"], "confirm.review")
   checks.equal("generation.review.oldOwner", confirmReview["oldOwnerActivation"], activationID)
   checks.equal("generation.review.newOwner", confirmReview["newOwnerActivation"], activationID)
-  const confirmReads = record(confirmed["reads"], "confirm.reads")
-  checks.equal("recovery.confirm.snapshots", confirmReads["snapshots"], 2)
-  checks.equal("recovery.confirm.permissions", confirmReads["permissions"], 2)
-  checks.equal("recovery.confirm.asks", confirmReads["asks"], 2)
+  const confirmReads = confirmFacts.reads
+  checks.equal("recovery.confirm.snapshots", confirmReads.snapshots, 2)
+  checks.equal("recovery.confirm.permissions", confirmReads.permissions, 2)
+  checks.equal("recovery.confirm.asks", confirmReads.asks, 2)
   const observerBefore = confirmed["observerBefore"] === null ? null : record(confirmed["observerBefore"], "observerBefore")
   const observerAfter = confirmed["observerAfter"] === null ? null : record(confirmed["observerAfter"], "observerAfter")
   checks.add("generation.observerBefore", observerBefore === null || observerBefore["state"] === "unknown")
   checks.add("generation.observerAfter", observerAfter === null || observerAfter["state"] === "unknown")
-  const confirmEvidence = confirmed["evidence"] === null ? null : record(confirmed["evidence"], "confirm.evidence")
-  facts = { ...facts, confirmEvidence }
-  checks.equal("recovery.confirm.evidence", confirmEvidence?.["kind"], "stable")
-  checks.equal("inbox.unchanged", confirmEvidence?.["inboxCursor"] === prepareEvidence?.["inboxCursor"] && confirmEvidence?.["inboxOrdinal"] === prepareEvidence?.["inboxOrdinal"], true)
+  const confirmEvidence = confirmFacts.evidence
+  checks.equal("recovery.confirm.evidence", confirmEvidence?.kind, "stable")
+  checks.equal(
+    "inbox.unchanged",
+    confirmEvidence?.inboxCursor === prepareEvidence?.inboxCursor &&
+      confirmEvidence?.inboxOrdinal === prepareEvidence?.inboxOrdinal,
+    true,
+  )
   const oldFinalizer = confirmed["oldFinalizer"] === null ? null : record(confirmed["oldFinalizer"], "oldFinalizer")
   facts = { ...facts, oldFinalizer }
   checks.equal("oldFinalizer.rejected", oldFinalizer?.["quiesced"], false)
@@ -400,6 +539,10 @@ try {
   checks.equal("diagnostics.snapshots", record(diagnostics["counts"], "counts")["snapshots"], 6)
   checks.equal("diagnostics.permissions", record(diagnostics["counts"], "counts")["permissions"], 6)
   checks.equal("diagnostics.asks", record(diagnostics["counts"], "counts")["asks"], 6)
+  checks.add("diagnostics.evidencePort", diagnostics["portAvailable"] === true)
+  const diagnosticsRuntime = captureRuntimeFacts(diagnostics["runtime"])
+  checks.equal("diagnostics.runtime.appName", diagnosticsRuntime?.appName, runtimeFacts?.appName ?? null)
+  checks.equal("diagnostics.runtime.appVersion", diagnosticsRuntime?.appVersion, runtimeFacts?.appVersion ?? null)
 
   const inboxBefore = await api.inbox(initiatorID)
   const bystanderShow = record(await rpc.call("show", { sessionID: bystanderID }), "show.bystander")
@@ -477,6 +620,7 @@ const report = {
   ok,
   failure: scenarioError ?? (failed.length === 0 ? null : `failed checks: ${failed.map((entry) => entry.name).join(", ")}`),
   guard: { confirmation: true, composition: "actual-host-actual-modules-private" },
+  runtime: runtimeFacts,
   artifact: {
     path: artifactPath,
     sha256: artifactHash,

@@ -18,7 +18,7 @@ import type { AskRecord, ReplyRecord } from "../../../../src/domain/types.ts"
 import type { WatchObservationView, WatchTaskRecord, WatchTaskView } from "../../../../src/domain/watch.ts"
 import type { CorrectionDeliveryPort } from "../../../../src/host/correction-delivery.ts"
 import { createHost } from "../../../../src/host/index.ts"
-import type { SessionObservationPort } from "../../../../src/host/observation.ts"
+import type { SessionObservationEvidence, SessionObservationPort } from "../../../../src/host/observation.ts"
 import type { PermissionLookup } from "../../../../src/host/permission.ts"
 import type { RecordStore } from "../../../../src/host/storage.ts"
 import { watchLedgerPath } from "../../../../src/host/watch.ts"
@@ -39,6 +39,7 @@ import {
   type TaskStopCoordinator,
   type TaskStopReport,
 } from "../../../../src/watch/task-stop.ts"
+import type { SafeSnapshotSummary } from "../safe-facts.ts"
 import { W1_CANDIDATE_TUPLE, WATCH_RPC_ID } from "./protocol.ts"
 
 type WatchModeValue = "alert" | "limited-correction"
@@ -199,6 +200,88 @@ function safeObservation(observation: WatchObservationView | null): SafeObservat
   }
 }
 
+/**
+ * Metadata-only view of one actual `session.observe` result. The items, text
+ * and reply content stay out; only the fence fields and counts are copied.
+ */
+function safeSnapshot(
+  evidence: SessionObservationEvidence,
+  requestedSessionID: string,
+): SafeSnapshotSummary {
+  if (evidence.kind === "unknown") {
+    return {
+      kind: "unknown",
+      reason: evidence.reason,
+      requestedSessionID,
+      sessionID: null,
+      directory: null,
+      contractVersion: null,
+      boot: null,
+      incarnation: null,
+      revision: null,
+      inboxCursor: null,
+      inboxOrdinal: null,
+      observedAt: null,
+      execution: null,
+      coverage: null,
+      formsCount: null,
+      retryPresent: null,
+      inboxCount: null,
+    }
+  }
+  if (evidence.kind === "unavailable") {
+    return {
+      kind: "unavailable",
+      reason: evidence.reason,
+      requestedSessionID,
+      sessionID: null,
+      directory: null,
+      contractVersion: evidence.contractVersion,
+      boot: evidence.boot,
+      incarnation: evidence.incarnation,
+      revision: null,
+      inboxCursor: null,
+      inboxOrdinal: null,
+      observedAt: evidence.observedAt,
+      execution: null,
+      coverage: null,
+      formsCount: null,
+      retryPresent: null,
+      inboxCount: null,
+    }
+  }
+  return {
+    kind: "available",
+    reason: null,
+    requestedSessionID,
+    sessionID: evidence.sessionID,
+    directory: evidence.location.directory,
+    contractVersion: evidence.contractVersion,
+    boot: evidence.boot,
+    incarnation: evidence.incarnation,
+    revision: evidence.cursor.revision,
+    inboxCursor: evidence.inbox.cursor,
+    inboxOrdinal: evidence.inbox.ordinal,
+    observedAt: evidence.observedAt,
+    execution: {
+      state: evidence.execution.state,
+      claimed: evidence.execution.claimed,
+      lastBusyAt: evidence.execution.lastBusyAt,
+      lastIdleAt: evidence.execution.lastIdleAt,
+      outcome: evidence.execution.outcome,
+    },
+    coverage: {
+      execution: evidence.coverage.execution,
+      forms: evidence.coverage.forms,
+      retry: evidence.coverage.retry,
+      inbox: evidence.coverage.inbox,
+    },
+    formsCount: evidence.forms.length,
+    retryPresent: evidence.retry !== null,
+    inboxCount: evidence.inbox.items.length,
+  }
+}
+
 function safeRecovery(payload: WatchRecoveryPayload, operation: string): SafeRecovery {
   const review = payload.review
   return {
@@ -328,15 +411,26 @@ export async function setupWatchProbe(
     let askReads = 0
     let replyReads = 0
     let lastEvidence: RecoveryEvidence | null = null
+    /** A function boundary keeps the closure write visible to the type checker. */
+    const lastCollected = (): RecoveryEvidence | null => lastEvidence
+    /**
+     * The bucket of the recovery call currently running, or null outside one.
+     * At most two entries: the collector's current A/B reads. It is cleared
+     * after each call and never consulted as a stability baseline.
+     */
+    let currentSnapshots: SafeSnapshotSummary[] | null = null
     const pauseReports = new Map<string, Promise<TaskStopReport>>()
 
     const observation: SessionObservationPort | undefined =
       host.sessionObservation === undefined
         ? undefined
         : {
-            read: (sessionID, options) => {
+            read: async (sessionID, options) => {
               snapshotReads += 1
-              return host.sessionObservation!.read(sessionID, options)
+              const evidence = await host.sessionObservation!.read(sessionID, options)
+              if (currentSnapshots !== null && currentSnapshots.length < 2)
+                currentSnapshots.push(safeSnapshot(evidence, sessionID))
+              return evidence
             },
             diagnostics: () => host.sessionObservation!.diagnostics(),
           }
@@ -379,6 +473,12 @@ export async function setupWatchProbe(
         : { observation, permissions, asks, replies }
 
     const candidateBuilder = recoveryEvidencePortWithVerifiedTuples([W1_CANDIDATE_TUPLE])
+    /**
+     * H1 discriminator: the candidate factory accepts only a matching
+     * appName/version/platform/arch tuple and a complete source port set.
+     */
+    const evidencePortAvailable = (): boolean =>
+      candidateBuilder({ runtime: host.runtime, source, now: () => host.scheduler.now() }) !== undefined
 
     let observerRaw: ReturnType<typeof createWatchObserver> | undefined
     let observer:
@@ -529,6 +629,12 @@ export async function setupWatchProbe(
           directory: host.location.directory,
           activationID,
           enabled: config.enabled,
+          runtime: {
+            appName: host.runtime.appName,
+            appVersion: host.runtime.appVersion,
+            platform: host.runtime.platform,
+            arch: host.runtime.arch,
+          },
         }
       },
 
@@ -621,17 +727,28 @@ export async function setupWatchProbe(
             operation === "confirm" && observer !== undefined ? observer.observationFor(taskID) : null
           const beforeReads = observationReads
           const beforeCounts = { snapshots: snapshotReads, permissions: permissionReads, asks: askReads, replies: replyReads }
+          const portAvailable = evidencePortAvailable()
           lastEvidence = null
-          const payload = await watchRecoveryRpc(
-            {
-              enabled: true,
-              watch,
-              sessions: host.sessions,
-              directory: host.location.directory,
-              scopeFor: recoveryScopeFor,
-            },
-            request,
-          )
+          currentSnapshots = []
+          let payload: WatchRecoveryPayload | undefined
+          let snapshots: readonly SafeSnapshotSummary[] = []
+          try {
+            payload = await watchRecoveryRpc(
+              {
+                enabled: true,
+                watch,
+                sessions: host.sessions,
+                directory: host.location.directory,
+                scopeFor: recoveryScopeFor,
+              },
+              request,
+            )
+          } finally {
+            // This bucket is the current call's two reads only.
+            snapshots = currentSnapshots
+            currentSnapshots = null
+          }
+          if (payload === undefined) throw new Error("the recovery call returned no payload")
           const afterObservation =
             operation === "confirm" && observer !== undefined ? observer.observationFor(taskID) : null
           const reads = {
@@ -650,11 +767,19 @@ export async function setupWatchProbe(
               timedOut: false,
             })
           }
+          const evidenceNow = lastCollected()
+          const evidenceMissing = evidenceNow?.kind === "missing" ? evidenceNow.reason : null
           log({
             kind: "watch-op",
             op: `recovery-${operation}`,
             ok: payload.ok,
             taskID,
+            // Typed contract metadata only; a transport error never reaches here.
+            failureCode: payload.failure?.code ?? null,
+            missingReason: payload.missingEvidence ?? evidenceMissing,
+            evidenceMissing,
+            portAvailable,
+            snapshotsRead: reads.snapshots,
             assistantReads: observationReads - beforeReads,
             challenge: operation === "prepare" && payload.challenge !== null,
             oldFinalizerQuiesced: oldFinalizer?.quiesced ?? null,
@@ -665,7 +790,10 @@ export async function setupWatchProbe(
             payload: safeRecovery(payload, operation),
             challenge: operation === "prepare" ? (payload.challenge?.challenge ?? null) : null,
             termsDigest: operation === "prepare" ? (payload.challenge?.termsDigest ?? null) : null,
-            evidence: safeEvidence(lastEvidence),
+            evidence: safeEvidence(evidenceNow),
+            evidenceMissing,
+            portAvailable,
+            snapshots,
             reads,
             observerBefore: safeObservation(beforeObservation),
             observerAfter: safeObservation(afterObservation),
@@ -707,6 +835,14 @@ export async function setupWatchProbe(
             replies: replyReads,
           },
           evidence: safeEvidence(lastEvidence),
+          evidenceMissing: lastEvidence?.kind === "missing" ? lastEvidence.reason : null,
+          portAvailable: evidencePortAvailable(),
+          runtime: {
+            appName: host.runtime.appName,
+            appVersion: host.runtime.appVersion,
+            platform: host.runtime.platform,
+            arch: host.runtime.arch,
+          },
           watch: {
             appVersion: host.runtime.appVersion,
             platform: host.runtime.platform,
@@ -718,7 +854,14 @@ export async function setupWatchProbe(
     }
 
     rpcRegistration = await context.rpc.register(WATCH_DEFINITION, handlers)
-    log({ kind: "setup", version: host.runtime.appVersion, directory: host.location.directory })
+    log({
+      kind: "setup",
+      version: host.runtime.appVersion,
+      appName: host.runtime.appName,
+      platform: host.runtime.platform,
+      arch: host.runtime.arch,
+      directory: host.location.directory,
+    })
 
     return async () => {
       watch.beginClosing()
