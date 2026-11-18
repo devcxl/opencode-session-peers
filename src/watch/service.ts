@@ -1136,10 +1136,9 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         missing.push("the source grant location or scope differs from the current child session")
       }
     }
-    if (parentSessionA === null) {
-      missing.push("the parent session's fresh one-hop fact is unavailable")
-    } else if (parentSessionA.parentID !== null) {
-      missing.push("the parent is not a top-level task")
+    const parentLink = ledger.delegatedTaskLink(parent.taskID)
+    if (!parentLink.ok || parentLink.value !== null) {
+      missing.push("the parent task is itself a delegated child; source inheritance is not recursive")
     }
     if (childSessionA === null || childSessionA.parentID !== parent.targetSessionID) {
       missing.push("the child's fresh one-hop parent does not match the parent task")
@@ -1166,7 +1165,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       options.activationID,
       authorized ? gate.resultingWatchState : null,
     )
-    const review: RecoveryReviewView = { ...baseReview, goal: authorized ? child.goal : "" }
+    const review: RecoveryReviewView = { ...baseReview, goal: authorized ? child.goal : null }
     return {
       ok: true,
       value: {
@@ -1422,10 +1421,9 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     if (parentScope === null) {
       missing.push("the current parent location and plugin scope cannot be verified")
     }
-    if (parentSessionB === null) {
-      missing.push("the parent session's fresh one-hop fact is unavailable")
-    } else if (parentSessionB.parentID !== null) {
-      missing.push("the parent is not a top-level task")
+    const parentLink = ledger.delegatedTaskLink(parent.taskID)
+    if (!parentLink.ok || parentLink.value !== null) {
+      missing.push("the parent task is itself a delegated child; source inheritance is not recursive")
     }
     for (const child of childReads) {
       if (child.facts.stop.state !== "quiesced" || child.facts.stop.closedAt === null) {
@@ -2811,6 +2809,23 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         at: options.now?.() ?? Date.now(),
       })
       if (!prepared.ok) return recoveryFailure(mapLedgerFailure(prepared.code, prepared.detail), context.review)
+      const expectedSource = context.review.sourceGrants[0]
+      if (
+        expectedSource === undefined ||
+        prepared.value.sourceGrantID !== expectedSource.grantID ||
+        prepared.value.sourceGrantVersion !== expectedSource.version ||
+        prepared.value.sourceGrantMode !== expectedSource.mode
+      ) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_STALE",
+            reason: "The source grant changed before the delegated challenge was issued; review it again.",
+            detail: "source-changed",
+          },
+          context.review,
+          "the reviewed source grant changed",
+        )
+      }
       const built = taskView(context.child, context.ledger)
       return {
         ok: true,
@@ -3024,6 +3039,20 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         at: options.now?.() ?? Date.now(),
       })
       if (!prepared.ok) return recoveryFailure(mapLedgerFailure(prepared.code, prepared.detail), context.review)
+      if (
+        !sameCascadeChildViews(context.review.children, prepared.value.children) ||
+        !sameCascadeSourceViews(context.review.sourceGrants, prepared.value.sourceGrants)
+      ) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_STALE",
+            reason: "The reviewed child/source set changed before the cascade challenge was issued; review it again.",
+            detail: "set-changed",
+          },
+          context.review,
+          "the reviewed child/source set changed",
+        )
+      }
       const built = taskView(context.parent, context.ledger)
       return {
         ok: true,
@@ -3266,7 +3295,7 @@ function recoveryChildView(
     version: child.task.version,
     watchState: child.task.watchState,
     taskState: child.task.taskState,
-    stopClosedAt: facts.stop.closedAt ?? 0,
+    stopClosedAt: facts.stop.closedAt,
     sourceGrantID: child.link.grantID,
     sourceGrantVersion: child.link.grantVersion,
     sourceGrantState,
@@ -3347,6 +3376,69 @@ function cascadeReviewFor(
     children,
     sourceGrants,
   }
+}
+
+function sameCascadeChildViews(
+  left: readonly RecoveryCascadeChildView[],
+  right: readonly {
+    readonly taskID: string
+    readonly targetSessionID: string
+    readonly ownerActivation: string
+    readonly generation: number
+    readonly version: number
+    readonly watchState: "active" | "paused" | "ended"
+    readonly taskState: "not-started" | "in-progress" | "waiting" | "blocked" | "completed"
+    readonly stopClosedAt: number
+    readonly sourceGrantID: string
+    readonly sourceGrantVersion: number
+    readonly sourceGrantState: "granted" | "revoked"
+    readonly derivedGrantID: string | null
+    readonly derivedGrantVersion: number | null
+    readonly derivedGrantState: "granted" | "revoked" | null
+  }[],
+): boolean {
+  if (left.length !== right.length) return false
+  const sortedLeft = [...left].sort((a, b) => a.taskID.localeCompare(b.taskID))
+  const sortedRight = [...right].sort((a, b) => a.taskID.localeCompare(b.taskID))
+  return sortedLeft.every((child, index) => {
+    const other = sortedRight[index]
+    return (
+      other !== undefined &&
+      child.taskID === other.taskID &&
+      child.targetSessionID === other.targetSessionID &&
+      child.ownerActivation === other.ownerActivation &&
+      child.generation === other.generation &&
+      child.version === other.version &&
+      child.watchState === other.watchState &&
+      child.taskState === other.taskState &&
+      child.stopClosedAt === other.stopClosedAt &&
+      child.sourceGrantID === other.sourceGrantID &&
+      child.sourceGrantVersion === other.sourceGrantVersion &&
+      child.sourceGrantState === other.sourceGrantState &&
+      child.derivedGrantID === other.derivedGrantID &&
+      child.derivedGrantVersion === other.derivedGrantVersion &&
+      child.derivedGrantState === other.derivedGrantState
+    )
+  })
+}
+
+function sameCascadeSourceViews(
+  left: readonly RecoverySourceGrantView[],
+  right: readonly RecoverySourceGrantView[],
+): boolean {
+  if (left.length !== right.length) return false
+  const sortedLeft = [...left].sort((a, b) => a.grantID.localeCompare(b.grantID))
+  const sortedRight = [...right].sort((a, b) => a.grantID.localeCompare(b.grantID))
+  return sortedLeft.every((grant, index) => {
+    const other = sortedRight[index]
+    return (
+      other !== undefined &&
+      grant.grantID === other.grantID &&
+      grant.version === other.version &&
+      grant.targetSessionID === other.targetSessionID &&
+      grant.mode === other.mode
+    )
+  })
 }
 
 function sameCascadeBinding(

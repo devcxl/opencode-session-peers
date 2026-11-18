@@ -419,7 +419,7 @@ function challengeView(
           grantID: value.sourceGrantID,
           version: value.sourceGrantVersion,
           targetSessionID: value.targetSessionID,
-          mode: value.mode,
+          mode: value.sourceGrantMode,
         },
       ],
       termsDigest: value.termsDigest,
@@ -491,7 +491,7 @@ function cascadeChildView(child: {
   readonly version: number
   readonly watchState: "active" | "paused" | "ended"
   readonly taskState: "not-started" | "in-progress" | "waiting" | "blocked" | "completed"
-  readonly stopClosedAt: number
+  readonly stopClosedAt: number | null
   readonly sourceGrantID: string
   readonly sourceGrantVersion: number
   readonly sourceGrantState: "granted" | "revoked"

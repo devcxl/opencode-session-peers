@@ -92,6 +92,7 @@ export interface DelegatedRecoveryChallengeRecord {
   readonly newOwnerActivation: string
   readonly sourceGrantID: string
   readonly sourceGrantVersion: number
+  readonly sourceGrantMode: WatchMode
   readonly targetSessionID: string
   readonly directory: string
   readonly peerScope: string
@@ -243,6 +244,7 @@ CREATE TABLE IF NOT EXISTS watch_delegated_recovery_challenges (
   new_owner_activation TEXT NOT NULL,
   source_grant_id TEXT NOT NULL,
   source_grant_version INTEGER NOT NULL CHECK (source_grant_version >= 1),
+  source_grant_mode TEXT NOT NULL CHECK (source_grant_mode IN ('alert','limited-correction')),
   target_session_id TEXT NOT NULL,
   scope_directory TEXT NOT NULL,
   scope_peer_scope TEXT NOT NULL,
@@ -432,7 +434,7 @@ export const REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS = [
   "challenge", "task_id", "caller_session_id", "old_owner_activation", "old_generation",
   "expected_task_version", "parent_task_id", "parent_session_id", "parent_owner_activation",
   "parent_generation", "expected_parent_version", "new_owner_activation", "source_grant_id",
-  "source_grant_version", "target_session_id", "scope_directory", "scope_peer_scope", "mode",
+  "source_grant_version", "source_grant_mode", "target_session_id", "scope_directory", "scope_peer_scope", "mode",
   "intent", "deployment_statement", "terms_digest", "review_summary", "host_contract_version",
   "host_boot_id", "host_incarnation", "host_revision", "host_inbox_frontier",
   "host_inbox_coverage", "created_at", "expires_at", "consumed_at",
@@ -548,6 +550,7 @@ interface DelegatedChallengeRow {
   readonly new_owner_activation: string
   readonly source_grant_id: string
   readonly source_grant_version: number
+  readonly source_grant_mode: string
   readonly target_session_id: string
   readonly scope_directory: string
   readonly scope_peer_scope: string
@@ -661,11 +664,11 @@ export function prepareDelegatedRecovery(
         challenge, task_id, caller_session_id, old_owner_activation, old_generation,
         expected_task_version, parent_task_id, parent_session_id, parent_owner_activation,
         parent_generation, expected_parent_version, new_owner_activation,
-        source_grant_id, source_grant_version, target_session_id,
+        source_grant_id, source_grant_version, source_grant_mode, target_session_id,
         scope_directory, scope_peer_scope, mode, intent, deployment_statement,
         terms_digest, review_summary, host_contract_version, host_boot_id, host_incarnation,
         host_revision, host_inbox_frontier, host_inbox_coverage, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       challenge,
@@ -682,6 +685,7 @@ export function prepareDelegatedRecovery(
       validation.parent.owner_activation,
       source.grant_id,
       source.version,
+      parseGrantMode(source.mode),
       validation.child.target_session_id,
       validation.link.verified_directory,
       validation.link.verified_scope,
@@ -713,6 +717,7 @@ export function prepareDelegatedRecovery(
     newOwnerActivation: validation.parent.owner_activation,
     sourceGrantID: source.grant_id,
     sourceGrantVersion: source.version,
+    sourceGrantMode: parseGrantMode(source.mode),
     targetSessionID: validation.child.target_session_id,
     directory: validation.link.verified_directory,
     peerScope: validation.link.verified_scope,
@@ -769,6 +774,7 @@ export function confirmDelegatedRecovery(
     row.new_owner_activation !== validation.parent.owner_activation ||
     row.source_grant_id !== validation.source.grant_id ||
     row.source_grant_version !== validation.source.version ||
+    row.source_grant_mode !== parseGrantMode(validation.source.mode) ||
     row.target_session_id !== validation.child.target_session_id ||
     row.scope_directory !== validation.link.verified_directory ||
     row.scope_peer_scope !== validation.link.verified_scope ||

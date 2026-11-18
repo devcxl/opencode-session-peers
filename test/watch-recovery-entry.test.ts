@@ -167,6 +167,22 @@ function show(ledger: WatchLedger, taskID: string) {
   return shown.value
 }
 
+async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<void> {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error("condition was not reached")
+    await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+}
+
+function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+  let release!: () => void
+  const promise = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  return { promise, resolve: release }
+}
+
 function quiesce(ledger: WatchLedger, taskID: string, generation: number, owner: string, at: number): void {
   const began = ledger.beginExecutorStop({
     tasks: [{ taskID, generation, ownerActivation: owner }],
@@ -195,6 +211,31 @@ describeEntry("delegated recovery entry", () => {
     try {
       const parent = await enrollParent(oldInstance.host)
       const { childTaskID } = await delegate(oldInstance, parent.taskID, parent.version)
+      const unreadyCascadeRaw = await newInstance.rpc.call("watchRecovery", {
+        operation: "view",
+        branch: "parent-cascade",
+        sessionID: PARENT,
+        parentTaskID: parent.taskID,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      const unreadyCascade = readWatchRecoveryPayload(unreadyCascadeRaw)
+      expect(unreadyCascade?.review?.children[0]?.stopClosedAt).toBeNull()
+      expect(unreadyCascade?.missingEvidence).toContain("quiescence")
+
+      const unreadyChildRaw = await newInstance.rpc.call("watchRecovery", {
+        operation: "view",
+        branch: "child-rebind",
+        sessionID: PARENT,
+        parentTaskID: parent.taskID,
+        childTaskID,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      const unreadyChild = readWatchRecoveryPayload(unreadyChildRaw)
+      expect(unreadyChild?.review?.goal).toBeNull()
+      expect(unreadyChild?.task).toBeNull()
+
       const parentTask = show(ledger.ledger, parent.taskID)
       const childTask = show(ledger.ledger, childTaskID)
       quiesce(ledger.ledger, parentTask.taskID, parentTask.generation, parentTask.ownerActivation, oldInstance.host.now())
@@ -231,6 +272,7 @@ describeEntry("delegated recovery entry", () => {
       if (prepared === undefined || prepared.challenge === null) throw new Error(`cascade prepare failed: ${JSON.stringify(preparedRaw)}`)
       const nonce = prepared.challenge.challenge
       expect(prepared.challenge.branch).toBe("parent-cascade")
+      expect(prepared.challenge.children[0]?.stopClosedAt).toBeTypeOf("number")
       expect(JSON.stringify(view)).not.toContain(nonce)
 
       const confirmedRaw = await newInstance.rpc.call("watchRecovery", {
@@ -323,6 +365,10 @@ describeEntry("delegated recovery entry", () => {
         parentTaskID: parentTask.taskID,
         childTaskID: childTask.taskID,
       })
+      expect(childPrepared.challenge.sourceGrants).toEqual(childView?.review?.sourceGrants ?? [])
+      expect(childPrepared.challenge.sourceGrants).toEqual([
+        expect.objectContaining({ targetSessionID: CHILD, mode: "limited-correction" }),
+      ])
       const childConfirmedRaw = await newInstance.rpc.call("watchRecovery", {
         operation: "confirm",
         branch: "child-rebind",
@@ -364,9 +410,9 @@ describeEntry("delegated recovery entry", () => {
       expect(JSON.stringify(auditRows)).not.toContain(nonce)
       expect(JSON.stringify(cascadeRows)).toContain(nonce)
     } finally {
-      ledger.ledger.close()
       await newInstance.unload()
       await oldInstance.unload()
+      ledger.ledger.close()
     }
   })
 
@@ -413,6 +459,101 @@ describeEntry("delegated recovery entry", () => {
       expect(readWatchRecoveryPayload(revoked)).toMatchObject({ ok: false, challenge: null })
     } finally {
       await instance.unload()
+    }
+  })
+
+  test("one-hop, source and closing changes during cascade prepare refuse without issuing a challenge", async () => {
+    const state = stateDirectory()
+    const oldInstance = await loaded(state)
+    const newInstance = await loaded(state)
+    const path = join(state, "watch-ledger.sqlite3")
+    const opened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => oldInstance.host.now() })
+    if (!opened.ok) throw new Error(`${opened.code}: ${opened.detail}`)
+    const ledger = opened.ledger
+    try {
+      const parent = await enrollParent(oldInstance.host)
+      const { childTaskID } = await delegate(oldInstance, parent.taskID, parent.version)
+      const parentTask = show(ledger, parent.taskID)
+      const childTask = show(ledger, childTaskID)
+      quiesce(ledger, parentTask.taskID, parentTask.generation, parentTask.ownerActivation, oldInstance.host.now())
+      quiesce(ledger, childTask.taskID, childTask.generation, childTask.ownerActivation, oldInstance.host.now())
+
+      const baseOne = newInstance.host.lookups.filter((id) => id === CHILD).length
+      const gateOne = deferred()
+      newInstance.host.setSessionGate(CHILD, gateOne.promise)
+      const pendingOne = newInstance.rpc.call("watchRecovery", {
+        operation: "prepare",
+        branch: "parent-cascade",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        expectedVersion: parentTask.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      await waitFor(() => newInstance.host.lookups.filter((id) => id === CHILD).length > baseOne)
+      newInstance.host.setSession({ id: CHILD, parentID: "ses_other_parent", directory: DIRECTORY })
+      gateOne.resolve()
+      const oneHop = readWatchRecoveryPayload(await pendingOne)
+      expect(oneHop).toMatchObject({ ok: false, challenge: null })
+      expect(show(ledger, parentTask.taskID).ownerActivation).toBe(parentTask.ownerActivation)
+      let raw = new Database(path)
+      expect((raw.query("SELECT COUNT(*) AS n FROM watch_parent_cascade_challenges").get() as { n: number }).n).toBe(0)
+      raw.close()
+
+      newInstance.host.setSession({ id: CHILD, parentID: PARENT, directory: DIRECTORY })
+      const grant = ledger.delegationGrantsFor(parentTask.taskID)
+      if (!grant.ok) throw new Error(grant.code)
+      const active = grant.value.find((entry) => entry.state === "granted")
+      if (active === undefined) throw new Error("active source grant missing")
+      const baseTwo = newInstance.host.lookups.filter((id) => id === CHILD).length
+      const gateTwo = deferred()
+      newInstance.host.setSessionGate(CHILD, gateTwo.promise)
+      const pendingTwo = newInstance.rpc.call("watchRecovery", {
+        operation: "prepare",
+        branch: "parent-cascade",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        expectedVersion: show(ledger, parentTask.taskID).version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      await waitFor(() => newInstance.host.lookups.filter((id) => id === CHILD).length > baseTwo)
+      const revoked = ledger.revokeDelegationGrant({
+        parentTaskId: parentTask.taskID,
+        targetSessionId: CHILD,
+        callerSessionId: PARENT,
+        ownerActivation: parentTask.ownerActivation,
+        expectedVersion: show(ledger, parentTask.taskID).version,
+        at: oldInstance.host.now(),
+      })
+      expect(revoked.ok).toBe(true)
+      gateTwo.resolve()
+      const sourceChanged = readWatchRecoveryPayload(await pendingTwo)
+      expect(sourceChanged).toMatchObject({ ok: false, challenge: null })
+      expect(show(ledger, parentTask.taskID).ownerActivation).toBe(parentTask.ownerActivation)
+
+      const baseThree = newInstance.host.lookups.filter((id) => id === CHILD).length
+      const gateThree = deferred()
+      newInstance.host.setSessionGate(CHILD, gateThree.promise)
+      const pendingThree = newInstance.rpc.call("watchRecovery", {
+        operation: "prepare",
+        branch: "parent-cascade",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        expectedVersion: show(ledger, parentTask.taskID).version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      await waitFor(() => newInstance.host.lookups.filter((id) => id === CHILD).length > baseThree)
+      const unloading = newInstance.unload()
+      gateThree.resolve()
+      const closing = readWatchRecoveryPayload(await pendingThree)
+      expect(closing).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_UNAVAILABLE" } })
+      await unloading
+    } finally {
+      await newInstance.unload()
+      await oldInstance.unload()
+      ledger.close()
     }
   })
 })
