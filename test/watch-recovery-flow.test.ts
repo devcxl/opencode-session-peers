@@ -998,6 +998,8 @@ describe("WatchRecoveryFlow prepare and confirm", () => {
       parentTaskID: "task_parent_01",
       childTaskID: "task_child_01",
       targetSessionID: "ses_child_01",
+      expectedTaskVersion: 3,
+      expectedParentVersion: 5,
       sourceGrants: [singleReviewedGrant],
     })
 
@@ -1006,19 +1008,23 @@ describe("WatchRecoveryFlow prepare and confirm", () => {
       branch: "child-rebind",
       parentTaskID: "task_parent_01",
       childTaskID: "task_child_01",
+      expectedVersion: 3,
       expectedParentVersion: 5,
       review: reviewed,
       onCall: async () => {
         return mockPayload({
+          review: reviewed,
           challenge: mockChallenge({
             branch: "child-rebind",
             taskID: "task_child_01",
             parentTaskID: "task_parent_01",
             childTaskID: "task_child_01",
             targetSessionID: "ses_child_01",
+            expectedTaskVersion: 3,
+            expectedParentVersion: 5,
             sourceGrantID: "grant_DIFFERENT_MOCK", // MISMATCHED ID
             sourceGrantVersion: 3,
-            sourceGrants: [singleReviewedGrant], // List is identical, but ID differs!
+            sourceGrants: [{ grantID: "grant_DIFFERENT_MOCK", version: 3, targetSessionID: "ses_child_01", mode: "alert" }],
             reviewSummary: WATCH_DELEGATED_RECOVERY_TERMS,
           }),
         })
@@ -1035,19 +1041,23 @@ describe("WatchRecoveryFlow prepare and confirm", () => {
       branch: "child-rebind",
       parentTaskID: "task_parent_01",
       childTaskID: "task_child_01",
+      expectedVersion: 3,
       expectedParentVersion: 5,
       review: reviewed,
       onCall: async () => {
         return mockPayload({
+          review: reviewed,
           challenge: mockChallenge({
             branch: "child-rebind",
             taskID: "task_child_01",
             parentTaskID: "task_parent_01",
             childTaskID: "task_child_01",
             targetSessionID: "ses_child_01",
+            expectedTaskVersion: 3,
+            expectedParentVersion: 5,
             sourceGrantID: "grant_src_expected",
             sourceGrantVersion: 99, // MISMATCHED VERSION
-            sourceGrants: [singleReviewedGrant], // List is identical, but version differs!
+            sourceGrants: [{ grantID: "grant_src_expected", version: 99, targetSessionID: "ses_child_01", mode: "alert" }],
             reviewSummary: WATCH_DELEGATED_RECOVERY_TERMS,
           }),
         })
@@ -1058,5 +1068,75 @@ describe("WatchRecoveryFlow prepare and confirm", () => {
     expect(prepMismatchVer).toBeUndefined()
     expect(hMismatchedVer.toasts.some((t) => t.message.includes("source grant does not match"))).toBe(true)
     hMismatchedVer.dispose()
+  })
+
+  test("deferred prepare drops challenge when current review changes before await returns (fail-closed freshness)", async () => {
+    let resolvePrepare: ((val: unknown) => void) | undefined
+    const grantV1 = { grantID: "g1", version: 1, targetSessionID: "ses_child_01", mode: "alert" as const }
+    const initialReview = mockReview({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      expectedTaskVersion: 3,
+      sourceGrants: [grantV1],
+    })
+
+    const h = setupHarness({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      expectedVersion: 3,
+      review: initialReview,
+      onCall: async (req) => {
+        if (req.operation === "prepare") {
+          return new Promise((resolve) => {
+            resolvePrepare = resolve
+          })
+        }
+        return mockPayload({ review: initialReview })
+      },
+    })
+
+    // Start prepare with initialReview (grant version 1)
+    const prepPromise = h.flow.prepare()
+
+    // While prepare is in-flight, review changes on server: source grant version changes from 1 to 2
+    // (task version remains unchanged at 3, NO onInvalidate callback called)
+    const grantV2 = { grantID: "g1", version: 2, targetSessionID: "ses_child_01", mode: "alert" as const }
+    const updatedReview = mockReview({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      expectedTaskVersion: 3,
+      sourceGrants: [grantV2],
+    })
+    h.setReview(updatedReview)
+
+    // Now deferred prepare resolves with challenge generated for the old review (grant version 1)
+    resolvePrepare?.(
+      mockPayload({
+        review: initialReview,
+        challenge: mockChallenge({
+          branch: "parent-cascade",
+          taskID: "task_parent_01",
+          parentTaskID: "task_parent_01",
+          expectedTaskVersion: 3,
+          sourceGrants: [grantV1],
+          reviewSummary: WATCH_PARENT_CASCADE_TERMS,
+        }),
+      }),
+    )
+
+    const preparedResult = await prepPromise
+    // Must be undefined (0 safePrepared) because review changed post-await!
+    expect(preparedResult).toBeUndefined()
+    expect(
+      h.toasts.some((t) =>
+        t.message.includes("reviewed task facts or grants changed during prepare"),
+      ),
+    ).toBe(true)
+
+    // And confirm must have 0 confirm calls
+    await h.flow.confirm()
+    expect(h.calls.filter((c) => c.operation === "confirm")).toHaveLength(0)
+
+    h.dispose()
   })
 })
