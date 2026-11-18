@@ -509,6 +509,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     readonly rootGeneration: number
     readonly participants: Map<string, ServiceFenceParticipant>
     relations: "known" | "unknown"
+    /** Monotonic per-root stop duty; every fenceTaskForStop call advances it. */
+    dutyRevision: number
     /** A committed parent cascade retires only this derived parent association. */
     cascadeRetirement?: {
       readonly parentID: string
@@ -660,6 +662,70 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     }
     return true
   }
+
+  interface CascadeRootDuty {
+    readonly rootTaskID: string
+    readonly rootOwnerActivation: string
+    readonly rootGeneration: number
+    readonly relations: "known" | "unknown"
+    readonly dutyRevision: number
+  }
+  interface CascadeDutySnapshot {
+    readonly relatedIDs: readonly string[]
+    readonly roots: readonly CascadeRootDuty[]
+  }
+  /**
+   * Captures the stop duties that can affect this parent cascade. A repeat
+   * pause of an already-paused child keeps the ledger version and old quiesced
+   * proof, so the duty revision is the only signal that a new retry began while
+   * a confirm was awaiting fresh evidence.
+   */
+  const captureCascadeDutySnapshot = (parentID: string): CascadeDutySnapshot | null => {
+    const related = relatedTaskIDs(parentID)
+    if (!related.ok) return null
+    const relatedIDs = [...related.ids].sort()
+    const relatedSet = new Set(relatedIDs)
+    const roots: CascadeRootDuty[] = []
+    for (const root of taskServiceFences.values()) {
+      if (!relatedSet.has(root.rootTaskID) && !relatedIDs.some((id) => root.participants.has(id))) {
+        continue
+      }
+      roots.push({
+        rootTaskID: root.rootTaskID,
+        rootOwnerActivation: root.rootOwnerActivation,
+        rootGeneration: root.rootGeneration,
+        relations: root.relations,
+        dutyRevision: root.dutyRevision,
+      })
+    }
+    roots.sort((left, right) => left.rootTaskID.localeCompare(right.rootTaskID))
+    return { relatedIDs, roots }
+  }
+  const sameCascadeDutySnapshot = (
+    before: CascadeDutySnapshot,
+    after: CascadeDutySnapshot | null,
+  ): boolean => {
+    if (after === null) return false
+    if (
+      before.relatedIDs.length !== after.relatedIDs.length ||
+      before.relatedIDs.some((id, index) => id !== after.relatedIDs[index])
+    ) {
+      return false
+    }
+    if (before.roots.length !== after.roots.length) return false
+    return before.roots.every((root, index) => {
+      const next = after.roots[index]
+      return (
+        next !== undefined &&
+        root.rootTaskID === next.rootTaskID &&
+        root.rootOwnerActivation === next.rootOwnerActivation &&
+        root.rootGeneration === next.rootGeneration &&
+        root.relations === next.relations &&
+        root.dutyRevision === next.dutyRevision
+      )
+    })
+  }
+
   /**
    * Runs only after a committed cascade returned the exact child snapshot.
    * It marks a child's own root so parent-origin checks may ignore that root's
@@ -670,11 +736,14 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
   const retireCascadeChildRoots = (
     parent: WatchTaskRecord,
     children: readonly WatchTaskRecord[],
+    reviewed: CascadeDutySnapshot,
   ): void => {
     if (parent.watchState !== "active") return
     for (const child of children) {
       const root = taskServiceFences.get(child.taskID)
       if (root === undefined) continue
+      const reviewedRoot = reviewed.roots.find((entry) => entry.rootTaskID === child.taskID)
+      if (reviewedRoot === undefined || reviewedRoot.dutyRevision !== root.dutyRevision) continue
       if (root.rootTaskID !== child.taskID || root.relations !== "known") continue
       if (root.rootOwnerActivation !== child.ownerActivation || root.rootGeneration !== child.generation) continue
       if (!root.participants.has(parent.taskID)) continue
@@ -3316,6 +3385,18 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       if (input.mode === "limited-correction" && input.deployment === undefined) {
         return recoveryFailure(invalid("limited recovery needs the deployment declaration"))
       }
+      const reviewedDuties = captureCascadeDutySnapshot(parentID.value)
+      if (reviewedDuties === null) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_STALE",
+            reason: "The cascade stop duties are unreadable; review the cascade again.",
+            detail: "stop-duty-unknown",
+          },
+          null,
+          "cascade stop duties are unreadable",
+        )
+      }
       const read = await readParentCascade({
         callerSessionID: input.callerSessionID,
         parentTaskID: parentID.value,
@@ -3348,6 +3429,17 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           unsupported(`Recovery needs verified fresh evidence; ${reason}.`),
           recoveryContext.review,
           reason,
+        )
+      }
+      if (!sameCascadeDutySnapshot(reviewedDuties, captureCascadeDutySnapshot(parentID.value))) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_STALE",
+            reason: "A child stop retry started during the cascade review; review it again.",
+            detail: "stop-duty-changed",
+          },
+          recoveryContext.review,
+          "a child stop duty changed",
         )
       }
       const prepared = recoveryContext.ledger.prepareParentCascade({
@@ -3418,6 +3510,18 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       if (input.mode === "limited-correction" && input.deployment === undefined) {
         return recoveryFailure(invalid("limited recovery needs the deployment declaration"))
       }
+      const reviewedDuties = captureCascadeDutySnapshot(parentID.value)
+      if (reviewedDuties === null) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_STALE",
+            reason: "The cascade stop duties are unreadable; review the cascade again.",
+            detail: "stop-duty-unknown",
+          },
+          null,
+          "cascade stop duties are unreadable",
+        )
+      }
       const read = await readParentCascade({
         callerSessionID: input.callerSessionID,
         parentTaskID: parentID.value,
@@ -3452,6 +3556,17 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           reason,
         )
       }
+      if (!sameCascadeDutySnapshot(reviewedDuties, captureCascadeDutySnapshot(parentID.value))) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_STALE",
+            reason: "A child stop retry started during the cascade review; review it again.",
+            detail: "stop-duty-changed",
+          },
+          recoveryContext.review,
+          "a child stop duty changed",
+        )
+      }
       const confirmed = recoveryContext.ledger.confirmParentCascade({
         parentTaskId: recoveryContext.parent.taskID,
         callerSessionId: input.callerSessionID,
@@ -3481,7 +3596,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         at: options.now?.() ?? Date.now(),
       })
       if (!confirmed.ok) return recoveryFailure(mapLedgerFailure(confirmed.code, confirmed.detail), recoveryContext.review)
-      retireCascadeChildRoots(confirmed.value.parent, confirmed.value.children)
+      retireCascadeChildRoots(confirmed.value.parent, confirmed.value.children, reviewedDuties)
       notify()
       const built = taskView(confirmed.value.parent, recoveryContext.ledger)
       return {
@@ -3571,6 +3686,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           rootGeneration: input.generation,
           participants: new Map(),
           relations: "unknown",
+          dutyRevision: 0,
         }
       } else {
         root = {
@@ -3579,9 +3695,12 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           rootGeneration: input.generation,
           participants: new Map(),
           relations: "unknown",
+          dutyRevision: 0,
         }
       }
-      // A new or retried pause duty invalidates an older cascade retirement.
+      // A new or retried pause duty invalidates an older cascade retirement and
+      // advances the duty token observed by an in-flight parent confirm.
+      root.dutyRevision += 1
       delete root.cascadeRetirement
       // Same-root retry merges participants; it never drops a previous duty.
       root.participants.set(input.taskID, {

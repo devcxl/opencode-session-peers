@@ -2085,6 +2085,31 @@ describeStop("one-task pause/drain", () => {
       expect(fencedConfirm).toMatchObject({ ok: false, failure: { code: "E_WATCH_UNSUPPORTED" } })
       const fencedPrepare = await watchRecoveryRpc(rpcDeps, cascadeInput)
       expect(fencedPrepare).toMatchObject({ ok: false, failure: { code: "E_WATCH_UNSUPPORTED" } })
+
+      // A repeat pause of an already-paused child keeps version/stop proof but
+      // starts a new retry drain; the in-flight confirm must not treat the old
+      // snapshot as still reviewed.
+      const childBBefore = ledger.show({ taskID: childB.taskID, sessionID: childBSession })
+      if (!childBBefore.ok || childBBefore.value === null) throw new Error("child B before retry missing")
+      const repeatPause = app.control({
+        callerSessionID: parentSession,
+        taskID: childB.taskID,
+        expectedVersion: childBBefore.value.version,
+        operation: "pause",
+      })
+      if (!repeatPause.ok) throw new Error(JSON.stringify(repeatPause))
+      expect(repeatPause).toMatchObject({ ok: true, task: null, changed: false })
+      const childBRetry = ledger.show({ taskID: childB.taskID, sessionID: childBSession })
+      if (!childBRetry.ok || childBRetry.value === null) throw new Error("child B retry record missing")
+      expect(childBRetry.value.version).toBe(childBBefore.value.version)
+      expect(
+        ledger.executorStopState({
+          taskID: childB.taskID,
+          generation: childBBefore.value.generation,
+          ownerActivation: childBBefore.value.ownerActivation,
+        }),
+      ).toMatchObject({ ok: true, value: { state: "quiesced" } })
+
       const stillPaused = ledger.show({ taskID: parentRecord.value.taskID, sessionID: parentSession })
       if (!stillPaused.ok || stillPaused.value === null) throw new Error("paused parent missing")
       expect(stillPaused.value.watchState).toBe("paused")
@@ -2098,13 +2123,44 @@ describeStop("one-task pause/drain", () => {
       }
       releaseEvidence()
       evidenceGate = undefined
-      const confirmed = await heldConfirm
+      const refusedConfirm = readWatchRecoveryPayload(await heldConfirm)
+      if (refusedConfirm === undefined || refusedConfirm.failure === null) {
+        throw new Error("held confirm unexpectedly succeeded")
+      }
+      expect(refusedConfirm).toMatchObject({ ok: false, failure: { code: "E_WATCH_STALE" } })
+      const refusedDb = new Database(path, { readonly: true })
+      try {
+        expect(
+          refusedDb.query("SELECT consumed_at FROM watch_parent_cascade_challenges WHERE challenge = ?").get(nonce),
+        ).toEqual({ consumed_at: null })
+      } finally {
+        refusedDb.close()
+      }
+      expect(
+        ledger.show({ taskID: parentRecord.value.taskID, sessionID: parentSession }),
+      ).toMatchObject({ ok: true, value: { watchState: "paused" } })
+      const grantsBeforeReview = ledger.delegationGrantsFor(parentRecord.value.taskID)
+      if (!grantsBeforeReview.ok) throw new Error(`${grantsBeforeReview.code}: ${grantsBeforeReview.detail}`)
+      expect(grantsBeforeReview.value.every((grant) => grant.state === "granted")).toBe(true)
+
+      await app.settled(2_000)
+      const retryPreparedRpc = await watchRecoveryRpc(rpcDeps, cascadeInput)
+      const retryPrepared = readWatchRecoveryPayload(retryPreparedRpc)
+      if (retryPrepared === undefined || retryPrepared.challenge === null) {
+        throw new Error(JSON.stringify(retryPrepared?.failure))
+      }
+      const retryNonce = retryPrepared.challenge.challenge
+      const confirmed = await watchRecoveryRpc(rpcDeps, {
+        ...confirmInput,
+        challenge: retryNonce,
+        termsDigest: retryPrepared.challenge.termsDigest,
+      })
       const confirmedPayload = readWatchRecoveryPayload(confirmed)
       if (confirmedPayload === undefined || confirmedPayload.task === null) {
         throw new Error(JSON.stringify(confirmedPayload?.failure))
       }
       expect(confirmedPayload.ok).toBe(true)
-      expect(JSON.stringify(confirmedPayload)).not.toContain(nonce)
+      expect(JSON.stringify(confirmedPayload)).not.toContain(retryNonce)
       const parentAfter = ledger.show({ taskID: parentRecord.value.taskID, sessionID: parentSession })
       if (!parentAfter.ok || parentAfter.value === null) throw new Error("parent after missing")
       expect(parentAfter.value).toMatchObject({

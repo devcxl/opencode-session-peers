@@ -475,7 +475,13 @@ itself; that remains a separate controlled delegation grant.
 Service root closure uses a dedicated parent readiness check: the parent's own
 paused root plus every reviewed child's own paused root must be current,
 relations-known and closed/quiesced with no held task operation; unknown or
-foreign roots, held operations and closing refuse. The typed tracer also holds
+foreign roots, held operations and closing refuse. Every `fenceTaskForStop`
+call, including a repeat pause of an already-paused child, advances a per-root
+stop-duty revision and clears any cascade retirement. Parent prepare/confirm
+capture the relevant duty snapshot before the fresh evidence/scope awaits and
+re-check it immediately before the synchronous ledger transaction: a new,
+changed or unknown duty refuses with `E_WATCH_STALE`, consumes nothing and
+installs no retirement; a later review may run after the retry drains. The typed tracer also holds
 a real tracked confirm on its fresh evidence await and proves a second confirm
 is fenced without consuming the challenge or installing retirement. After a
 successful confirm, the exact returned child snapshot installs an in-memory scoped retirement
@@ -491,7 +497,7 @@ Targeted S4b verification: `watch-delegated-recovery-ledger` 43 pass,
 `watch-recovery-branch-service` 5, `watch-recovery-entry` 3,
 `watch-recovery-rpc` 4, `watch-task-stop` 8, `watch-lifecycle` 17,
 `watch-correction-ledger` 35, `watch-recovery-ledger` 27 and
-`watch-recovery-service` 19: **161 pass / 1,003 expectations across 9 files**;
+`watch-recovery-service` 19: **161 pass / 1,013 expectations across 9 files**;
 the full recovery set (19 files including TUI/RPC/observer/flow) passed
 **255 / 0 / 1,333**. `tsc --noEmit` and `git diff --check` clean. This is
 plugin-side evidence, not production/real-host acceptance.
