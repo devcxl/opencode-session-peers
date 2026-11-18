@@ -140,11 +140,11 @@ The two evidence runs are independent; neither is an `all` run:
 
 ```sh
 # core (fourth run)
-TMPDIR=/tmp WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=core \
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=core WATCH64_KEEP_SCRATCH=1 \
   bun scripts/research/watchdog-64/run-probe.ts
 
 # journal-only (fifth run; reuses core evidence conceptually, not in one process)
-TMPDIR=/tmp WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=journal \
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=journal WATCH64_KEEP_SCRATCH=1 \
   bun scripts/research/watchdog-64/run-probe.ts
 ```
 
@@ -316,7 +316,7 @@ isolation and the minimal environment described above.
 
 **Journal-only (fifth run)** — `WATCH64_PROBE_SCENARIOS=journal`:
 
-- report: `/tmp/opencode/watchdog-64-journal-report.gIHWeu.json`
+- report: `/tmp/opencode/watch64-journal-report.gIHWeu.json`
 - scratch: `/tmp/opencode/opencode/watchdog-64-observation-xEVi5U`
 - `ok=true`, exit 0, **50 checks / 0 failed**, **3 verified claims**
 - server: PID 3494824 / port 40959, `stopped after SIGTERM`, port closed
