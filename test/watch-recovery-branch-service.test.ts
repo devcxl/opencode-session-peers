@@ -459,7 +459,12 @@ describeService("delegated recovery service evidence", () => {
         intent: "transfer-only",
         deployment: "single-host-same-location",
       })
-      expect(prepared).toMatchObject({ ok: false, challenge: null, missingEvidence: "fresh recovery evidence: permission-pending" })
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        missingEvidence: "permission-pending",
+        failure: { code: "E_WATCH_UNSUPPORTED" },
+      })
       expect(current(childSeed.ledger, childSeed.child).ownerActivation).toBe(OLD_OWNER)
     } finally {
       childSeed.close()
@@ -481,4 +486,83 @@ describeService("delegated recovery service evidence", () => {
       cascadeSeed.close()
     }
   })
+  test("child resume without fresh evidence is typed and creates no challenge", async () => {
+    const clock = { value: 1_000 }
+    const seed = harness(rebindSeed, clock, {
+      evidence: { kind: "missing", reason: "permission-pending", detail: null },
+    })
+    try {
+      const prepared = await seed.app.prepareDelegatedRecovery({
+        callerSessionID: PARENT,
+        parentTaskID: seed.parent.taskID,
+        childTaskID: seed.child.taskID,
+        expectedVersion: seed.child.version,
+        expectedParentVersion: seed.parent.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        missingEvidence: "permission-pending",
+        failure: { code: "E_WATCH_UNSUPPORTED" },
+      })
+      expect(current(seed.ledger, seed.child).watchState).toBe("paused")
+    } finally {
+      seed.close()
+    }
+  })
+
+  test("cross-owner child resume over the service activates the child only", async () => {
+    const clock = { value: 1_000 }
+    const stable = {
+      kind: "stable" as const,
+      sessionID: CHILD,
+      observedAt: 999,
+      directory: DIRECTORY,
+      contractVersion: 1 as const,
+      boot: "boot-child",
+      incarnation: "inc-child",
+      revision: 2,
+      inboxCursor: 3,
+      inboxOrdinal: 4,
+      coverage: { execution: "exact" as const, forms: "exact" as const, retry: "exact" as const, inbox: "exact" as const },
+      execution: { state: "idle" as const, claimed: false, lastBusyAt: 900, lastIdleAt: 950, outcome: "succeeded" as const },
+    }
+    const seed = harness(rebindSeed, clock, { evidence: stable })
+    try {
+      const parentBefore = current(seed.ledger, seed.parent)
+      const prepared = await seed.app.prepareDelegatedRecovery({
+        callerSessionID: PARENT,
+        parentTaskID: seed.parent.taskID,
+        childTaskID: seed.child.taskID,
+        expectedVersion: seed.child.version,
+        expectedParentVersion: seed.parent.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      const confirmed = await seed.app.confirmDelegatedRecovery({
+        callerSessionID: PARENT,
+        parentTaskID: seed.parent.taskID,
+        childTaskID: seed.child.taskID,
+        expectedVersion: seed.child.version,
+        expectedParentVersion: seed.parent.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      if (!confirmed.ok) throw new Error(JSON.stringify(confirmed.failure))
+      expect(current(seed.ledger, seed.child)).toMatchObject({
+        ownerActivation: NEW_OWNER,
+        generation: seed.child.generation + 1,
+        watchState: "active",
+      })
+      expect(current(seed.ledger, seed.parent)).toEqual(parentBefore)
+    } finally {
+      seed.close()
+    }
+  })
+
 })

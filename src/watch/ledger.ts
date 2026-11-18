@@ -36,6 +36,8 @@ import {
   DELEGATED_RECOVERY_DDL,
   DELEGATED_RECOVERY_DDL_V12,
   DELEGATED_RECOVERY_REQUIRED_TABLES,
+  DELEGATED_RECOVERY_V14_REBUILD_TABLES,
+  delegatedRecoveryV14TableSql,
   prepareDelegatedRecovery,
   prepareParentCascade,
   REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS,
@@ -174,7 +176,7 @@ export type {
   ParentCascadePrepareInput,
 } from "./ledger-delegated-recovery.ts"
 
-export const WATCH_LEDGER_SCHEMA_VERSION = 13
+export const WATCH_LEDGER_SCHEMA_VERSION = 14
 export const WATCH_LEDGER_PROTOCOL_VERSION = 1
 
 export type WatchLedgerErrorCode =
@@ -1339,6 +1341,7 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
       // fixed shape before migrating. Schema 13 checks the extended shape.
       if (schema === 12) assertSchema12RecoveryColumns(db)
       if (schema >= 13) assertSchema13RecoveryColumns(db)
+      if (schema >= 14) assertSchema14DelegatedRecovery(db)
       const mismatch = db
         .query("SELECT COUNT(*) AS n FROM watch_tasks WHERE ledger_id <> ?")
         .get(early.ledgerId) as { n: number }
@@ -1361,6 +1364,7 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
         if (
           after.schemaVersion !== 11 &&
           after.schemaVersion !== 12 &&
+          after.schemaVersion !== 13 &&
           after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION
         ) {
           throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
@@ -1381,18 +1385,41 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
         const after = readMetadata(db)
         // Another opener may already have applied 12→13. Accept the version it
         // actually reached; 11→12 itself is fixed to exactly 12.
-        if (after.schemaVersion !== 12 && after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION) {
+        if (
+          after.schemaVersion !== 12 &&
+          after.schemaVersion !== 13 &&
+          after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION
+        ) {
           throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
         }
         if (after.ledgerId !== early.ledgerId || after.canonicalPath !== path) {
           throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
         }
         if (after.schemaVersion === 12) assertSchema12RecoveryColumns(db)
-        else assertSchema13RecoveryColumns(db)
+        else if (after.schemaVersion === 13) assertSchema13RecoveryColumns(db)
+        else assertSchema14DelegatedRecovery(db)
         schema = after.schemaVersion
       }
       if (schema === 12) {
         migrateSchema12To13(db, {
+          ledgerId: early.ledgerId,
+          canonicalPath: path,
+          protocolVersion: early.protocolVersion,
+        })
+        const after = readMetadata(db)
+        if (
+          (after.schemaVersion !== 13 && after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION) ||
+          after.ledgerId !== early.ledgerId ||
+          after.canonicalPath !== path
+        ) {
+          throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
+        }
+        if (after.schemaVersion === 13) assertSchema13RecoveryColumns(db)
+        else assertSchema14DelegatedRecovery(db)
+        schema = after.schemaVersion
+      }
+      if (schema === 13) {
+        migrateSchema13To14(db, {
           ledgerId: early.ledgerId,
           canonicalPath: path,
           protocolVersion: early.protocolVersion,
@@ -1405,10 +1432,10 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
         ) {
           throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
         }
-        assertSchema13RecoveryColumns(db)
+        assertSchema14DelegatedRecovery(db)
         schema = after.schemaVersion
       }
-      if (schema === WATCH_LEDGER_SCHEMA_VERSION) assertSchema13RecoveryColumns(db)
+      if (schema === WATCH_LEDGER_SCHEMA_VERSION) assertSchema14DelegatedRecovery(db)
     }
 
     const metadata = readMetadata(db)
@@ -1552,6 +1579,7 @@ export function migrateSchema10To11(
     if (
       metadata.schemaVersion === 11 ||
       metadata.schemaVersion === 12 ||
+      metadata.schemaVersion === 13 ||
       metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION
     ) {
       // Another opener completed this and possibly later additive migrations.
@@ -1610,9 +1638,12 @@ export function migrateSchema11To12(
       assertSchema12RecoveryColumns(db)
       return
     }
-    if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
-      // Another opener completed 11→12→13 first.
+    if (metadata.schemaVersion === 13) {
       assertSchema13RecoveryColumns(db)
+      return
+    }
+    if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
+      assertSchema14DelegatedRecovery(db)
       return
     }
     if (metadata.schemaVersion !== 11) {
@@ -1657,8 +1688,12 @@ export function migrateSchema12To13(
         `the schema migration canonical path changed: ${String(metadata.canonicalPath)}`,
       )
     }
-    if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
+    if (metadata.schemaVersion === 13) {
       assertSchema13RecoveryColumns(db)
+      return
+    }
+    if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
+      assertSchema14DelegatedRecovery(db)
       return
     }
     if (metadata.schemaVersion !== 12) {
@@ -1678,8 +1713,150 @@ export function migrateSchema12To13(
       db.run(`ALTER TABLE ${table} ADD COLUMN host_inbox_coverage TEXT`)
     }
     assertSchema13RecoveryColumns(db)
-    db.query("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(WATCH_LEDGER_SCHEMA_VERSION))
+    db.query("UPDATE meta SET value = '13' WHERE key = 'schema_version'").run()
   }).immediate()
+}
+
+/**
+ * Schema 13 → 14 rebuilds only the four delegated/cascade intent-bearing
+ * tables. The dependent cascade child/grant/audit rows are never dropped; with
+ * foreign keys disabled, their canonical references survive the rename. The
+ * transaction is immediate, and the connection-level foreign_keys pragma is
+ * restored in every path.
+ */
+export function migrateSchema13To14(
+  db: Database,
+  expected: {
+    readonly ledgerId: string
+    readonly canonicalPath: string
+    readonly protocolVersion: number
+  },
+): void {
+  db.run("PRAGMA foreign_keys = OFF")
+  const pragma = db.query("PRAGMA foreign_keys").get() as { foreign_keys?: number }
+  try {
+    if (pragma.foreign_keys !== 0) {
+      throw new LedgerFailure("unsupported_schema", "foreign key enforcement could not be disabled safely")
+    }
+    db.transaction(() => {
+      const metadata = readMetadata(db)
+      if (metadata.protocolVersion !== expected.protocolVersion) {
+        throw new LedgerFailure("unsupported_schema", `protocol_version changed: ${String(metadata.protocolVersion)}`)
+      }
+      if (metadata.ledgerId !== expected.ledgerId) {
+        throw new LedgerFailure(
+          "ledger_mismatch",
+          `the schema migration ledger id changed: ${String(metadata.ledgerId)}`,
+        )
+      }
+      if (metadata.canonicalPath !== expected.canonicalPath) {
+        throw new LedgerFailure(
+          "ledger_path_mismatch",
+          `the schema migration canonical path changed: ${String(metadata.canonicalPath)}`,
+        )
+      }
+      if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
+        assertSchema14DelegatedRecovery(db)
+        return
+      }
+      if (metadata.schemaVersion !== 13) {
+        throw new LedgerFailure("unsupported_schema", `schema_version=${String(metadata.schemaVersion)}`)
+      }
+      assertSchema13RecoveryColumns(db)
+      assertNoUnmanagedDelegatedSchemaObjects(db)
+      for (const table of DELEGATED_RECOVERY_V14_REBUILD_TABLES) {
+        const columns = (db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
+          (row) => row.name,
+        )
+        const temporary = `${table}__v14`
+        const existing = db
+          .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+          .get(temporary) as { name: string } | null
+        if (existing !== null) {
+          throw new LedgerFailure("corrupt", `the schema migration temporary table ${temporary} already exists`)
+        }
+        db.run(delegatedRecoveryV14TableSql(table, temporary))
+        const list = columns.join(", ")
+        db.run(`INSERT INTO ${temporary} (${list}) SELECT ${list} FROM ${table}`)
+        db.run(`DROP TABLE ${table}`)
+        db.run(`ALTER TABLE ${temporary} RENAME TO ${table}`)
+      }
+      // Recreate the current partial indexes; table definitions are already v14.
+      db.run(DELEGATED_RECOVERY_DDL)
+      assertSchema14DelegatedRecovery(db)
+      assertNoForeignKeyViolations(db)
+      db.query("UPDATE meta SET value = '14' WHERE key = 'schema_version'").run()
+    }).immediate()
+  } finally {
+    db.run("PRAGMA foreign_keys = ON")
+  }
+}
+
+function assertNoUnmanagedDelegatedSchemaObjects(db: Database): void {
+  const tables = new Set<string>(DELEGATED_RECOVERY_V14_REBUILD_TABLES)
+  const allowedIndexes = new Map([
+    ["one_open_delegated_recovery_challenge", "watch_delegated_recovery_challenges"],
+    ["one_open_parent_cascade_challenge", "watch_parent_cascade_challenges"],
+  ])
+  const rows = db
+    .query("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('index','trigger','view')")
+    .all() as Array<{ type: string; name: string; tbl_name: string; sql: string | null }>
+  for (const row of rows) {
+    if (row.type === "view") {
+      if (row.sql !== null && [...tables].some((table) => row.sql!.includes(table))) {
+        throw new LedgerFailure("unsupported_schema", `view ${row.name} depends on a rebuilt recovery table`)
+      }
+      continue
+    }
+    if (!tables.has(row.tbl_name)) continue
+    if (
+      row.type === "index" &&
+      (row.sql === null ||
+        (allowedIndexes.get(row.name) === row.tbl_name && row.sql.includes("WHERE consumed_at IS NULL")))
+    ) {
+      continue
+    }
+    throw new LedgerFailure(
+      "unsupported_schema",
+      `unmanaged ${row.type} ${row.name} exists on ${row.tbl_name}; refusing to drop it`,
+    )
+  }
+}
+
+function assertDelegatedRecoveryForeignKeys(db: Database): void {
+  const check = (table: string, expected: string): void => {
+    const rows = db.query(`PRAGMA foreign_key_list(${table})`).all() as Array<{ table: string }>
+    if (!rows.some((row) => row.table === expected)) {
+      throw new LedgerFailure("corrupt", `${table} does not reference ${expected}`)
+    }
+  }
+  check("watch_delegated_recovery_challenges", "watch_tasks")
+  check("watch_delegated_recovery_audit", "watch_tasks")
+  check("watch_parent_cascade_challenges", "watch_tasks")
+  check("watch_parent_cascade_children", "watch_parent_cascade_challenges")
+  check("watch_parent_cascade_grants", "watch_parent_cascade_challenges")
+  check("watch_parent_cascade_audit_children", "watch_parent_cascade_audit")
+}
+
+function assertNoForeignKeyViolations(db: Database): void {
+  const rows = db.query("PRAGMA foreign_key_check").all()
+  if (rows.length > 0) {
+    throw new LedgerFailure("corrupt", "the schema migration left a foreign key violation")
+  }
+}
+
+function assertSchema14DelegatedRecovery(db: Database): void {
+  assertSchema13RecoveryColumns(db)
+  for (const table of DELEGATED_RECOVERY_V14_REBUILD_TABLES) {
+    const row = db
+      .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(table) as { sql: string | null } | null
+    if (row?.sql === null || row?.sql === undefined || !row.sql.includes("resume-monitoring")) {
+      throw new LedgerFailure("corrupt", `the ${table} table does not accept the resume intent`)
+    }
+  }
+  assertDelegatedRecoveryForeignKeys(db)
+  assertNoForeignKeyViolations(db)
 }
 
 function assertSchema12RecoveryColumns(db: Database): void {

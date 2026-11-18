@@ -11,7 +11,8 @@ import { dirname, join } from "node:path"
 
 import { WATCH_CORRECTION_TERMS, type WatchTaskRecord } from "../src/domain/watch.ts"
 import { correctionTermsDigestFor } from "../src/watch/correction-terms.ts"
-import { openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
+import { DELEGATED_RECOVERY_DDL_V13 } from "../src/watch/ledger-delegated-recovery.ts"
+import { migrateSchema13To14, openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
 
 const runtimeVersion = (() => {
   const db = new Database(":memory:")
@@ -324,6 +325,31 @@ function cascadedChild(
   return { parent: current(ledger, parent), child: current(ledger, child), source: confirmed.value.grant }
 }
 
+
+function downgradeToSchema13(path: string): void {
+  const raw = new Database(path)
+  const tables = [
+    "watch_delegated_recovery_challenges",
+    "watch_delegated_recovery_audit",
+    "watch_parent_cascade_challenges",
+    "watch_parent_cascade_audit",
+  ] as const
+  raw.run("PRAGMA foreign_keys = OFF")
+  for (const table of tables) raw.run(`CREATE TABLE ${table}__v13_backup AS SELECT * FROM ${table}`)
+  for (const table of tables) raw.run(`DROP TABLE ${table}`)
+  raw.run(DELEGATED_RECOVERY_DDL_V13)
+  for (const table of tables) {
+    raw.run(`INSERT INTO ${table} SELECT * FROM ${table}__v13_backup`)
+    raw.run(`DROP TABLE ${table}__v13_backup`)
+  }
+  raw.run("PRAGMA foreign_keys = ON")
+  raw.run("UPDATE meta SET value = '13' WHERE key = 'schema_version'")
+  raw.close()
+  const anchorPath = join(dirname(path), "watch-ledger.identity.json")
+  const anchor = JSON.parse(readFileSync(anchorPath, "utf8")) as Record<string, unknown>
+  writeFileSync(anchorPath, `${JSON.stringify({ ...anchor, schemaVersion: 13 })}\n`, { mode: 0o600 })
+}
+
 describeLedger("delegated recovery ledger", () => {
   test("a fully quiesced parent cascade revokes source/derived grants and pauses unchanged children", () => {
     const clock = { value: 1_000 }
@@ -620,7 +646,7 @@ describeLedger("delegated recovery ledger", () => {
           mode: "alert",
           intent: "resume-monitoring",
         }),
-      ).toMatchObject({ ok: false, code: "recovery_evidence_missing" })
+      ).toMatchObject({ ok: false, code: "invalid_input" })
 
       const prepared = prepareChildRebind(ledger, current(ledger, child), current(ledger, parent), clock)
       if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
@@ -740,9 +766,11 @@ describeLedger("delegated recovery ledger", () => {
       raw.close()
       expect(row.source_delegation_grant_id).toBe(setup.source.grantID)
       expect(row.source_delegation_grant_version).toBe(setup.source.version)
-      const reviewRow = new Database(ledger.path)
+      const reviewDb = new Database(ledger.path)
+      const reviewRow = reviewDb
         .query("SELECT review_summary FROM watch_correction_grants WHERE task_id = ?")
         .get(child.taskID) as { review_summary: string }
+      reviewDb.close()
       expect(reviewRow.review_summary).toBe(WATCH_CORRECTION_TERMS)
     } finally {
       ledger.close()
@@ -1305,6 +1333,724 @@ describeLedger("delegated recovery ledger", () => {
       expect(audit).toEqual({ host_contract_version: 1, host_inbox_ordinal: 6 })
     } finally {
       reopened.close()
+    }
+  })
+
+  test("same-owner paused child resume activates its own new generation with host evidence", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = enrollParent(ledger, clock, "child-resume-parent")
+      const source = grant(ledger, parent, CHILD_A, clock, "alert")
+      const child = enrollChild(ledger, parent, source, CHILD_A, clock, "alert")
+      const paused = ledger.control({
+        taskId: child.taskID,
+        callerSessionId: PARENT,
+        expectedVersion: child.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(ledger, paused.value.task, clock)
+      const host = {
+        intent: "resume-monitoring",
+        mode: "alert",
+        hostContractVersion: 1,
+        hostBootID: "boot-child",
+        hostIncarnation: "inc-child",
+        hostRevision: 2,
+        hostInboxFrontier: 3,
+        hostInboxOrdinal: 4,
+        hostInboxCoverage: "exact",
+      }
+      const parentBefore = current(ledger, parent)
+      const prepared = prepareChildRebind(
+        ledger,
+        current(ledger, paused.value.task),
+        parentBefore,
+        clock,
+        host,
+      )
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      expect(prepared.value).toMatchObject({
+        intent: "resume-monitoring",
+        mode: "alert",
+        hostFence: { inboxFrontier: 3, inboxOrdinal: 4 },
+      })
+      clock.value += 1
+      const confirmed = confirmChildRebind(
+        ledger,
+        current(ledger, paused.value.task),
+        parentBefore,
+        prepared.value,
+        clock,
+        host,
+      )
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task).toMatchObject({
+        taskID: child.taskID,
+        ownerActivation: OLD_OWNER,
+        generation: paused.value.task.generation + 1,
+        watchState: "active",
+        attemptsUsed: 0,
+      })
+      expect(confirmed.value.audit).toMatchObject({
+        intent: "resume-monitoring",
+        newGeneration: paused.value.task.generation + 1,
+        hostFence: { inboxOrdinal: 4 },
+      })
+      expect(current(ledger, parent)).toEqual(parentBefore)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("schema 13 migrates four delegated tables to 14 with history, legacy NULL and canonical FKs", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    const path = ledger.path
+    let parentID = ""
+    let childID = ""
+    let cascadeAuditCount = 0
+    let cascadeChildRows = 0
+    let cascadeGrantRows = 0
+    let cascadeAuditChildRows = 0
+    let childAuditCount = 0
+    try {
+      const setup = cascadedChild(ledger, clock)
+      parentID = setup.parent.taskID
+      childID = setup.child.taskID
+      const prepared = prepareChildRebind(ledger, current(ledger, setup.child), current(ledger, setup.parent), clock)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const confirmed = confirmChildRebind(
+        ledger,
+        current(ledger, setup.child),
+        current(ledger, setup.parent),
+        prepared.value,
+        clock,
+      )
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      const inspect = new Database(path)
+      cascadeAuditCount = (inspect.query("SELECT COUNT(*) AS n FROM watch_parent_cascade_audit").get() as { n: number }).n
+      cascadeChildRows = (inspect.query("SELECT COUNT(*) AS n FROM watch_parent_cascade_children").get() as { n: number }).n
+      cascadeGrantRows = (inspect.query("SELECT COUNT(*) AS n FROM watch_parent_cascade_grants").get() as { n: number }).n
+      cascadeAuditChildRows = (inspect.query("SELECT COUNT(*) AS n FROM watch_parent_cascade_audit_children").get() as { n: number }).n
+      childAuditCount = (inspect.query("SELECT COUNT(*) AS n FROM watch_delegated_recovery_audit").get() as { n: number }).n
+      inspect.close()
+    } finally {
+      ledger.close()
+    }
+
+    downgradeToSchema13(path)
+    const legacy = new Database(path)
+    legacy.run(
+      `INSERT INTO watch_delegated_recovery_challenges (
+        challenge, task_id, caller_session_id, old_owner_activation, old_generation,
+        expected_task_version, parent_task_id, parent_session_id, parent_owner_activation,
+        parent_generation, expected_parent_version, new_owner_activation,
+        source_grant_id, source_grant_version, source_grant_mode, target_session_id,
+        scope_directory, scope_peer_scope, mode, intent, deployment_statement,
+        terms_digest, review_summary, host_contract_version, host_boot_id, host_incarnation,
+        host_revision, host_inbox_frontier, host_inbox_ordinal, host_inbox_coverage,
+        created_at, expires_at, consumed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        "legacy-limited-null-ordinal",
+        childID,
+        PARENT,
+        OLD_OWNER,
+        1,
+        1,
+        parentID,
+        PARENT,
+        NEW_OWNER,
+        1,
+        1,
+        NEW_OWNER,
+        "legacy-source",
+        1,
+        "limited-correction",
+        CHILD_A,
+        DIRECTORY,
+        SCOPE,
+        "limited-correction",
+        "transfer-only",
+        "single-host-same-location",
+        "legacy-terms",
+        "legacy-review",
+        1,
+        "legacy-boot",
+        "legacy-inc",
+        1,
+        1,
+        null,
+        "exact",
+        1,
+        999_999,
+        1,
+      ],
+    )
+    legacy.run(
+      `INSERT INTO watch_delegated_recovery_challenges (
+        challenge, task_id, caller_session_id, old_owner_activation, old_generation,
+        expected_task_version, parent_task_id, parent_session_id, parent_owner_activation,
+        parent_generation, expected_parent_version, new_owner_activation,
+        source_grant_id, source_grant_version, source_grant_mode, target_session_id,
+        scope_directory, scope_peer_scope, mode, intent, deployment_statement,
+        terms_digest, review_summary, host_contract_version, host_boot_id, host_incarnation,
+        host_revision, host_inbox_frontier, host_inbox_ordinal, host_inbox_coverage,
+        created_at, expires_at, consumed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)`,
+      [
+        "legacy-alert-open",
+        childID,
+        PARENT,
+        OLD_OWNER,
+        1,
+        1,
+        parentID,
+        PARENT,
+        NEW_OWNER,
+        1,
+        1,
+        NEW_OWNER,
+        "legacy-source",
+        1,
+        "alert",
+        CHILD_A,
+        DIRECTORY,
+        SCOPE,
+        "alert",
+        "transfer-only",
+        "legacy-alert-terms",
+        "legacy-alert-review",
+        2,
+        999_999,
+      ],
+    )
+    legacy.close()
+
+    const reopened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
+    if (!reopened.ok) throw new Error(`${reopened.code}: ${reopened.detail}`)
+    try {
+      const inspect = new Database(path)
+      const version = inspect.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+        value: string
+      }
+      expect(version.value).toBe("14")
+      for (const table of [
+        "watch_delegated_recovery_challenges",
+        "watch_delegated_recovery_audit",
+        "watch_parent_cascade_challenges",
+        "watch_parent_cascade_audit",
+      ]) {
+        const row = inspect
+          .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+          .get(table) as { sql: string }
+        expect(row.sql).toContain("resume-monitoring")
+      }
+      expect(cascadeAuditCount).toBeGreaterThan(0)
+      expect(cascadeAuditChildRows).toBeGreaterThan(0)
+      for (const [table, expected] of [
+        ["watch_parent_cascade_children", cascadeChildRows],
+        ["watch_parent_cascade_grants", cascadeGrantRows],
+        ["watch_parent_cascade_audit_children", cascadeAuditChildRows],
+      ] as const) {
+        expect(
+          (inspect.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n,
+          table,
+        ).toBe(expected)
+      }
+      expect(
+        (inspect.query("SELECT COUNT(*) AS n FROM watch_parent_cascade_audit").get() as { n: number }).n,
+      ).toBe(cascadeAuditCount)
+      expect(
+        (inspect.query("SELECT COUNT(*) AS n FROM watch_delegated_recovery_audit").get() as { n: number }).n,
+      ).toBe(childAuditCount)
+      const legacyRow = inspect
+        .query(
+          "SELECT host_inbox_ordinal, intent FROM watch_delegated_recovery_challenges WHERE challenge = 'legacy-limited-null-ordinal'",
+        )
+        .get() as { host_inbox_ordinal: number | null; intent: string }
+      expect(legacyRow).toEqual({ host_inbox_ordinal: null, intent: "transfer-only" })
+      const legacyAlert = inspect
+        .query(
+          "SELECT challenge, terms_digest, consumed_at FROM watch_delegated_recovery_challenges WHERE challenge = 'legacy-alert-open'",
+        )
+        .get() as { challenge: string; terms_digest: string; consumed_at: number | null }
+      expect(legacyAlert).toEqual({
+        challenge: "legacy-alert-open",
+        terms_digest: "legacy-alert-terms",
+        consumed_at: null,
+      })
+      expect(inspect.query("PRAGMA foreign_key_check").all()).toEqual([])
+      for (const [table, expected] of [
+        ["watch_parent_cascade_children", "watch_parent_cascade_challenges"],
+        ["watch_parent_cascade_grants", "watch_parent_cascade_challenges"],
+        ["watch_parent_cascade_audit_children", "watch_parent_cascade_audit"],
+      ] as const) {
+        const fks = inspect.query(`PRAGMA foreign_key_list(${table})`).all() as Array<{ table: string }>
+        expect(fks.some((fk) => fk.table === expected), table).toBe(true)
+      }
+      inspect.close()
+    } finally {
+      reopened.ledger.close()
+    }
+
+    const again = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
+    if (!again.ok) throw new Error(`${again.code}: ${again.detail}`)
+    try {
+      expect(again.ledger.show({ taskID: parentID, sessionID: PARENT })).toMatchObject({ ok: true })
+    } finally {
+      again.ledger.close()
+    }
+  })
+
+  test("schema 14 refuses an unmanaged index before rebuilding and stays at 13", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    const path = ledger.path
+    try {
+      enrollParent(ledger, clock)
+    } finally {
+      ledger.close()
+    }
+    downgradeToSchema13(path)
+    const raw = new Database(path)
+    raw.run("CREATE INDEX extra_delegated_challenge_index ON watch_delegated_recovery_challenges(task_id)")
+    raw.close()
+    const refused = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 1, now: () => clock.value })
+    expect(refused).toMatchObject({ ok: false, code: "unsupported_schema" })
+    const inspect = new Database(path)
+    const version = inspect.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+      value: string
+    }
+    const sql = inspect
+      .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'watch_delegated_recovery_challenges'")
+      .get() as { sql: string }
+    inspect.close()
+    expect(version.value).toBe("13")
+    expect(sql.sql).not.toContain("resume-monitoring")
+
+    const cleanup = new Database(path)
+    cleanup.run("DROP INDEX extra_delegated_challenge_index")
+    cleanup.close()
+    const reopened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
+    if (!reopened.ok) throw new Error(`${reopened.code}: ${reopened.detail}`)
+    reopened.ledger.close()
+  })
+
+  test("cross-owner paused child resume activates with the parent's host fence neutral", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const setup = cascadedChild(ledger, clock)
+      const host = {
+        intent: "resume-monitoring",
+        mode: "alert",
+        hostContractVersion: 1,
+        hostBootID: "boot-child",
+        hostIncarnation: "inc-child",
+        hostRevision: 2,
+        hostInboxFrontier: 3,
+        hostInboxOrdinal: 4,
+        hostInboxCoverage: "exact",
+      }
+      const child = current(ledger, setup.child)
+      const parent = current(ledger, setup.parent)
+      const prepared = prepareChildRebind(ledger, child, parent, clock, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const confirmed = confirmChildRebind(ledger, child, parent, prepared.value, clock, host)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task).toMatchObject({
+        ownerActivation: NEW_OWNER,
+        generation: child.generation + 1,
+        watchState: "active",
+      })
+      expect(confirmed.value.audit).toMatchObject({
+        intent: "resume-monitoring",
+        hostFence: { inboxOrdinal: 4 },
+      })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("limited child resume signs a new generation derived grant without inheriting", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = enrollParent(ledger, clock, "child-resume-limited-parent")
+      const source = grant(ledger, parent, CHILD_A, clock, "limited-correction")
+      const child = enrollChild(ledger, parent, source, CHILD_A, clock, "limited-correction")
+      const old = ledger.correction(child.taskID)
+      if (!old.ok || old.value.grant === null) throw new Error("old derived grant missing")
+      const paused = ledger.control({
+        taskId: child.taskID,
+        callerSessionId: PARENT,
+        expectedVersion: child.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(ledger, paused.value.task, clock)
+      const host = {
+        intent: "resume-monitoring",
+        mode: "limited-correction",
+        deployment: "single-host-same-location",
+        hostContractVersion: 1,
+        hostBootID: "boot-child",
+        hostIncarnation: "inc-child",
+        hostRevision: 2,
+        hostInboxFrontier: 3,
+        hostInboxOrdinal: 4,
+        hostInboxCoverage: "exact",
+      }
+      const prepared = prepareChildRebind(
+        ledger,
+        current(ledger, paused.value.task),
+        current(ledger, parent),
+        clock,
+        host,
+      )
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const confirmed = confirmChildRebind(
+        ledger,
+        current(ledger, paused.value.task),
+        current(ledger, parent),
+        prepared.value,
+        clock,
+        host,
+      )
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task).toMatchObject({
+        mode: "limited-correction",
+        watchState: "active",
+        generation: paused.value.task.generation + 1,
+      })
+      const newGrant = ledger.correction(child.taskID)
+      if (!newGrant.ok || newGrant.value.grant === null) throw new Error("new derived grant missing")
+      expect(newGrant.value.grant).toMatchObject({
+        state: "granted",
+        generation: paused.value.task.generation + 1,
+      })
+      expect(newGrant.value.grant.grantID).not.toBe(old.value.grant.grantID)
+      expect(confirmed.value.audit.oldDerivedGrantID).toBe(old.value.grant.grantID)
+      expect(confirmed.value.audit.newDerivedGrantID).toBe(newGrant.value.grant.grantID)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("child resume refuses an uncleared wait, a changed child fence and a second confirmation", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = enrollParent(ledger, clock, "child-resume-wait-parent")
+      const source = grant(ledger, parent, CHILD_A, clock, "alert")
+      const child = enrollChild(ledger, parent, source, CHILD_A, clock, "alert")
+      const began = ledger.report({
+        taskId: child.taskID,
+        callerSessionId: CHILD_A,
+        expectedVersion: child.version,
+        reportId: "child-resume-wait-begin",
+        kind: "begin",
+        evidence: {},
+      })
+      if (!began.ok) throw new Error(`${began.code}: ${began.detail}`)
+      const paused = ledger.control({
+        taskId: child.taskID,
+        callerSessionId: PARENT,
+        expectedVersion: began.value.task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(ledger, paused.value.task, clock)
+      const reported = ledger.report({
+        taskId: child.taskID,
+        callerSessionId: CHILD_A,
+        expectedVersion: paused.value.task.version,
+        reportId: "child-resume-wait",
+        kind: "waiting",
+        evidence: {
+          waitKind: "human",
+          waitFor: "a reply",
+          reason: "waiting for the user",
+          reference: "wait-ref",
+          waitID: "child-wait",
+          waitUntil: 1,
+        },
+      })
+      if (!reported.ok) throw new Error(`${reported.code}: ${reported.detail}`)
+      const host = {
+        intent: "resume-monitoring",
+        mode: "alert",
+        hostContractVersion: 1,
+        hostBootID: "boot-child",
+        hostIncarnation: "inc-child",
+        hostRevision: 2,
+        hostInboxFrontier: 3,
+        hostInboxOrdinal: 4,
+        hostInboxCoverage: "exact",
+      }
+      expect(
+        prepareChildRebind(ledger, current(ledger, reported.value.task), current(ledger, parent), clock, host),
+      ).toMatchObject({ ok: false, code: "invalid_transition" })
+      const cleared = ledger.report({
+        taskId: child.taskID,
+        callerSessionId: CHILD_A,
+        expectedVersion: reported.value.task.version,
+        reportId: "child-resume-clear",
+        kind: "progress",
+        evidence: {
+          summary: "reply arrived",
+          reference: "clear-ref",
+          clearsWaitID: "child-wait",
+          clearEvidence: "the user replied",
+        },
+      })
+      if (!cleared.ok) throw new Error(`${cleared.code}: ${cleared.detail}`)
+      const prepared = prepareChildRebind(
+        ledger,
+        current(ledger, cleared.value.task),
+        current(ledger, parent),
+        clock,
+        host,
+      )
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const changed = confirmChildRebind(
+        ledger,
+        current(ledger, cleared.value.task),
+        current(ledger, parent),
+        prepared.value,
+        clock,
+        { ...host, hostInboxOrdinal: 5 },
+      )
+      expect(changed).toMatchObject({ ok: false, code: "not_granted" })
+      const raw = new Database(ledger.path)
+      const row = raw
+        .query("SELECT consumed_at FROM watch_delegated_recovery_challenges WHERE challenge = ?")
+        .get(prepared.value.challenge) as { consumed_at: number | null }
+      raw.close()
+      expect(row.consumed_at).toBeNull()
+      const confirmed = confirmChildRebind(
+        ledger,
+        current(ledger, cleared.value.task),
+        current(ledger, parent),
+        prepared.value,
+        clock,
+        host,
+      )
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(
+        confirmChildRebind(
+          ledger,
+          current(ledger, cleared.value.task),
+          current(ledger, parent),
+          prepared.value,
+          clock,
+          host,
+        ),
+      ).toMatchObject({ ok: false, code: "grant_expired" })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("child resume keeps three real spent attempts and their episode rows", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = enrollParent(ledger, clock, "child-resume-budget-parent")
+      const source = grant(ledger, parent, CHILD_A, clock, "limited-correction")
+      const child = enrollChild(ledger, parent, source, CHILD_A, clock, "limited-correction")
+      const began = ledger.report({
+        taskId: child.taskID,
+        callerSessionId: CHILD_A,
+        expectedVersion: child.version,
+        reportId: "child-resume-budget-begin",
+        kind: "begin",
+        evidence: {},
+      })
+      if (!began.ok) throw new Error(`${began.code}: ${began.detail}`)
+      let task = began.value.task
+      const policy = { observationMs: 10, windowMs: 10_000 }
+      for (let index = 1; index <= 3; index += 1) {
+        const reserved = ledger.reserveCorrection({
+          taskId: task.taskID,
+          callerSessionId: PARENT,
+          ownerActivation: OLD_OWNER,
+          expectedVersion: task.version,
+          generation: task.generation,
+          reservationId: `child-budget-${index}`,
+          at: clock.value,
+          policy,
+        })
+        if (!reserved.ok) throw new Error(`${reserved.code}: ${reserved.detail}`)
+        task = reserved.value.task
+        const aborted = ledger.abortCorrection({
+          taskId: task.taskID,
+          reservationId: `child-budget-${index}`,
+          ownerActivation: OLD_OWNER,
+          expectedVersion: task.version,
+          generation: task.generation,
+          at: clock.value,
+        })
+        if (!aborted.ok) throw new Error(`${aborted.code}: ${aborted.detail}`)
+        clock.value += policy.observationMs + 1
+      }
+      expect(task.attemptsUsed).toBe(3)
+      const before = ledger.correction(child.taskID)
+      if (!before.ok) throw new Error(`${before.code}: ${before.detail}`)
+      const attemptsBefore = before.value.attempts
+      const paused = ledger.control({
+        taskId: task.taskID,
+        callerSessionId: PARENT,
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(ledger, paused.value.task, clock)
+      const host = {
+        intent: "resume-monitoring",
+        mode: "limited-correction",
+        deployment: "single-host-same-location",
+        hostContractVersion: 1,
+        hostBootID: "boot-child",
+        hostIncarnation: "inc-child",
+        hostRevision: 2,
+        hostInboxFrontier: 3,
+        hostInboxOrdinal: 4,
+        hostInboxCoverage: "exact",
+      }
+      const prepared = prepareChildRebind(ledger, current(ledger, paused.value.task), current(ledger, parent), clock, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const confirmed = confirmChildRebind(
+        ledger,
+        current(ledger, paused.value.task),
+        current(ledger, parent),
+        prepared.value,
+        clock,
+        host,
+      )
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task.attemptsUsed).toBe(3)
+      const after = ledger.correction(child.taskID)
+      if (!after.ok) throw new Error(`${after.code}: ${after.detail}`)
+      expect(after.value.attempts).toEqual(attemptsBefore)
+      const fourth = ledger.reserveCorrection({
+        taskId: child.taskID,
+        callerSessionId: PARENT,
+        ownerActivation: OLD_OWNER,
+        expectedVersion: confirmed.value.task.version,
+        generation: confirmed.value.task.generation,
+        reservationId: "child-budget-4",
+        at: clock.value + 1,
+        policy,
+      })
+      expect(fourth).toMatchObject({ ok: false, code: "attempt_limit" })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("schema 14 refuses a changed identity and restores foreign key enforcement", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    const path = ledger.path
+    try {
+      enrollParent(ledger, clock, "schema-14-identity")
+    } finally {
+      ledger.close()
+    }
+    downgradeToSchema13(path)
+    const raw = new Database(path)
+    expect(() =>
+      migrateSchema13To14(raw, {
+        ledgerId: "foreign-ledger",
+        canonicalPath: path,
+        protocolVersion: 1,
+      }),
+    ).toThrow()
+    const version = raw.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+      value: string
+    }
+    const fk = raw.query("PRAGMA foreign_keys").get() as { foreign_keys?: number }
+    const sql = raw
+      .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'watch_delegated_recovery_challenges'")
+      .get() as { sql: string }
+    raw.close()
+    expect(version.value).toBe("13")
+    expect(fk.foreign_keys).toBe(1)
+    expect(sql.sql).not.toContain("resume-monitoring")
+  })
+
+  test("child resume does not consume its challenge when the source grant is revoked", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const parent = enrollParent(ledger, clock, "child-resume-revoke-parent")
+      const source = grant(ledger, parent, CHILD_A, clock, "alert")
+      const child = enrollChild(ledger, parent, source, CHILD_A, clock, "alert")
+      const paused = ledger.control({
+        taskId: child.taskID,
+        callerSessionId: PARENT,
+        expectedVersion: child.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(ledger, paused.value.task, clock)
+      const host = {
+        intent: "resume-monitoring",
+        mode: "alert",
+        hostContractVersion: 1,
+        hostBootID: "boot-child",
+        hostIncarnation: "inc-child",
+        hostRevision: 2,
+        hostInboxFrontier: 3,
+        hostInboxOrdinal: 4,
+        hostInboxCoverage: "exact",
+      }
+      const prepared = prepareChildRebind(
+        ledger,
+        current(ledger, paused.value.task),
+        current(ledger, parent),
+        clock,
+        host,
+      )
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      const revoked = ledger.revokeDelegationGrant({
+        parentTaskId: parent.taskID,
+        targetSessionId: CHILD_A,
+        callerSessionId: PARENT,
+        ownerActivation: OLD_OWNER,
+        expectedVersion: parent.version,
+        at: clock.value,
+      })
+      if (!revoked.ok) throw new Error(`${revoked.code}: ${revoked.detail}`)
+      clock.value += 1
+      expect(
+        confirmChildRebind(
+          ledger,
+          current(ledger, paused.value.task),
+          current(ledger, parent),
+          prepared.value,
+          clock,
+          host,
+        ),
+      ).toMatchObject({ ok: false, code: "not_granted" })
+      const raw = new Database(ledger.path)
+      const row = raw
+        .query("SELECT consumed_at FROM watch_delegated_recovery_challenges WHERE challenge = ?")
+        .get(prepared.value.challenge) as { consumed_at: number | null }
+      raw.close()
+      expect(row.consumed_at).toBeNull()
+      expect(current(ledger, child).watchState).toBe("paused")
+    } finally {
+      ledger.close()
     }
   })
 

@@ -1072,7 +1072,7 @@ export function recoveryChallengeFor(host: RecoveryLedgerHost, taskID: string): 
   return row === null ? null : challengeFromRow(row)
 }
 
-function requireNoOpenReportedWait(host: RecoveryLedgerHost, taskID: string): void {
+export function requireNoOpenReportedWait(host: RecoveryLedgerHost, taskID: string): void {
   // Read the real persisted wait rows in the same transaction as the resume.
   const waits = host.task(taskID).reportedWaits.filter((wait) => wait.clearedAt === undefined)
   if (waits.length > 0) {

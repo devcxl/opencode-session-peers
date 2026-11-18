@@ -1053,11 +1053,11 @@ describeLifecycle("executor lifecycle", () => {
       .query("SELECT value FROM meta WHERE key = 'schema_version'")
       .get() as { value: string }
     currentRaw.close()
-    expect(currentVersion.value).toBe("13")
+    expect(currentVersion.value).toBe("14")
     expect(readFileSync(currentAnchorPath, "utf8")).toBe(currentAnchorBefore)
   })
 
-  test("the 10→11 migration accepts another opener that already reached 13", () => {
+  test("the 10→11 migration accepts another opener that already reached 14", () => {
     const clock = { value: 1_000 }
     const ledger = open(clock)
     const path = ledger.path
@@ -1075,7 +1075,7 @@ describeLifecycle("executor lifecycle", () => {
         row.value,
       ]),
     ) as Record<string, string>
-    expect(meta["schema_version"]).toBe("13")
+    expect(meta["schema_version"]).toBe("14")
     expect(() =>
       migrateSchema10To11(raw, {
         ledgerId: meta["ledger_id"]!,
@@ -1090,7 +1090,7 @@ describeLifecycle("executor lifecycle", () => {
       )
       .get() as { name: string } | null
     raw.close()
-    expect(after.value).toBe("13")
+    expect(after.value).toBe("14")
     expect(recovery).not.toBeNull()
 
     const reopened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
@@ -1253,7 +1253,7 @@ describeLifecycle("executor lifecycle", () => {
     // can leave the anchor at 10; the next open repairs the anchor, never the
     // database or its history.
     const migratedAnchor = JSON.parse(readFileSync(anchorPath, "utf8")) as Record<string, unknown>
-    expect(migratedAnchor["schemaVersion"]).toBe(13)
+    expect(migratedAnchor["schemaVersion"]).toBe(14)
     writeFileSync(anchorPath, `${JSON.stringify({ ...migratedAnchor, schemaVersion: 10 })}\n`, { mode: 0o600 })
     const repaired = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
     if (!repaired.ok) throw new Error(`${repaired.code}: ${repaired.detail}`)
@@ -1266,6 +1266,6 @@ describeLifecycle("executor lifecycle", () => {
       repaired.ledger.close()
     }
     const repairedAnchor = JSON.parse(readFileSync(anchorPath, "utf8")) as Record<string, unknown>
-    expect(repairedAnchor["schemaVersion"]).toBe(13)
+    expect(repairedAnchor["schemaVersion"]).toBe(14)
   })
 })

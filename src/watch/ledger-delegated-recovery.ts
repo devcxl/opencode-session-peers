@@ -37,6 +37,7 @@ import {
 } from "./delegation.ts"
 import {
   LedgerRecoveryFailure,
+  requireNoOpenReportedWait,
   type RecoveryLedgerHost,
   type RecoveryTaskRow,
 } from "./ledger-recovery.ts"
@@ -435,7 +436,11 @@ CREATE TABLE IF NOT EXISTS watch_parent_cascade_audit_children (
 
 // Schema 13 appends the ordinal and audit fence columns; the schema-12 CHECKs
 // are unchanged so 12→13 stays a plain additive ALTER.
-export const DELEGATED_RECOVERY_DDL = `
+/**
+ * The fixed schema-13 shape. A 12→13 migration alters this in place; a 13→14
+ * migration rebuilds only the four intent-bearing tables below.
+ */
+export const DELEGATED_RECOVERY_DDL_V13 = `
 CREATE TABLE IF NOT EXISTS watch_delegated_recovery_challenges (
   challenge TEXT PRIMARY KEY,
   task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
@@ -643,6 +648,262 @@ CREATE TABLE IF NOT EXISTS watch_parent_cascade_audit_children (
 );
 `
 
+
+export const DELEGATED_RECOVERY_DDL = `
+CREATE TABLE IF NOT EXISTS watch_delegated_recovery_challenges (
+  challenge TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+  caller_session_id TEXT NOT NULL,
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL CHECK (old_generation >= 1),
+  expected_task_version INTEGER NOT NULL CHECK (expected_task_version >= 1),
+  parent_task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+  parent_session_id TEXT NOT NULL,
+  parent_owner_activation TEXT NOT NULL,
+  parent_generation INTEGER NOT NULL CHECK (parent_generation >= 1),
+  expected_parent_version INTEGER NOT NULL CHECK (expected_parent_version >= 1),
+  new_owner_activation TEXT NOT NULL,
+  source_grant_id TEXT NOT NULL,
+  source_grant_version INTEGER NOT NULL CHECK (source_grant_version >= 1),
+  source_grant_mode TEXT NOT NULL CHECK (source_grant_mode IN ('alert','limited-correction')),
+  target_session_id TEXT NOT NULL,
+  scope_directory TEXT NOT NULL,
+  scope_peer_scope TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent IN ('transfer-only','resume-monitoring')),
+  deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
+  terms_digest TEXT NOT NULL,
+  review_summary TEXT NOT NULL,
+  host_contract_version INTEGER,
+  host_boot_id TEXT,
+  host_incarnation TEXT,
+  host_revision INTEGER,
+  host_inbox_frontier INTEGER,
+  host_inbox_ordinal INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  consumed_at INTEGER,
+  CHECK (
+      (mode = 'limited-correction' AND intent = 'transfer-only'
+        AND deployment_statement IS NOT NULL
+        AND host_contract_version = 1 AND host_boot_id IS NOT NULL
+        AND host_incarnation IS NOT NULL AND host_revision IS NOT NULL
+        AND host_inbox_frontier IS NOT NULL AND host_inbox_coverage = 'exact')
+      OR (mode = 'limited-correction' AND intent = 'resume-monitoring'
+        AND deployment_statement IS NOT NULL
+        AND host_contract_version = 1 AND host_boot_id IS NOT NULL
+        AND host_incarnation IS NOT NULL AND host_revision IS NOT NULL
+        AND host_inbox_frontier IS NOT NULL AND host_inbox_ordinal IS NOT NULL
+        AND host_inbox_coverage = 'exact')
+      OR (mode = 'alert' AND intent = 'transfer-only' AND deployment_statement IS NULL
+        AND host_contract_version IS NULL AND host_boot_id IS NULL
+        AND host_incarnation IS NULL AND host_revision IS NULL
+        AND host_inbox_frontier IS NULL AND host_inbox_ordinal IS NULL
+        AND host_inbox_coverage IS NULL)
+      OR (mode = 'alert' AND intent = 'resume-monitoring' AND deployment_statement IS NULL
+        AND host_contract_version = 1 AND host_boot_id IS NOT NULL
+        AND host_incarnation IS NOT NULL AND host_revision IS NOT NULL
+        AND host_inbox_frontier IS NOT NULL AND host_inbox_ordinal IS NOT NULL
+        AND host_inbox_coverage = 'exact'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_delegated_recovery_challenge
+  ON watch_delegated_recovery_challenges(task_id) WHERE consumed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS watch_delegated_recovery_audit (
+  recovery_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+  parent_task_id TEXT NOT NULL,
+  parent_session_id TEXT NOT NULL,
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL,
+  new_owner_activation TEXT NOT NULL,
+  new_generation INTEGER NOT NULL,
+  old_task_version INTEGER NOT NULL,
+  new_task_version INTEGER NOT NULL,
+  old_source_grant_id TEXT,
+  old_source_grant_version INTEGER,
+  new_source_grant_id TEXT NOT NULL,
+  new_source_grant_version INTEGER NOT NULL,
+  old_derived_grant_id TEXT,
+  old_derived_grant_version INTEGER,
+  new_derived_grant_id TEXT,
+  new_derived_grant_version INTEGER,
+  target_session_id TEXT NOT NULL,
+  scope_directory TEXT NOT NULL,
+  scope_peer_scope TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent IN ('transfer-only','resume-monitoring')),
+  deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
+  terms_digest TEXT NOT NULL,
+  old_stop_closed_at INTEGER NOT NULL,
+  host_contract_version INTEGER,
+  host_boot_id TEXT,
+  host_incarnation TEXT,
+  host_revision INTEGER,
+  host_inbox_frontier INTEGER,
+  host_inbox_ordinal INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
+  challenge_ref TEXT NOT NULL UNIQUE,
+  confirmed_at INTEGER NOT NULL,
+  UNIQUE (task_id, new_generation)
+);
+
+CREATE TABLE IF NOT EXISTS watch_parent_cascade_challenges (
+  challenge TEXT PRIMARY KEY,
+  parent_task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+  caller_session_id TEXT NOT NULL,
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL CHECK (old_generation >= 1),
+  expected_parent_version INTEGER NOT NULL CHECK (expected_parent_version >= 1),
+  new_owner_activation TEXT NOT NULL,
+  target_session_id TEXT NOT NULL,
+  scope_directory TEXT NOT NULL,
+  scope_peer_scope TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent IN ('transfer-only','resume-monitoring')),
+  deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
+  terms_digest TEXT NOT NULL,
+  review_summary TEXT NOT NULL,
+  host_contract_version INTEGER,
+  host_boot_id TEXT,
+  host_incarnation TEXT,
+  host_revision INTEGER,
+  host_inbox_frontier INTEGER,
+  host_inbox_ordinal INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  consumed_at INTEGER,
+  CHECK (
+      (mode = 'limited-correction' AND intent = 'transfer-only'
+        AND deployment_statement IS NOT NULL
+        AND host_contract_version = 1 AND host_boot_id IS NOT NULL
+        AND host_incarnation IS NOT NULL AND host_revision IS NOT NULL
+        AND host_inbox_frontier IS NOT NULL AND host_inbox_coverage = 'exact')
+      OR (mode = 'limited-correction' AND intent = 'resume-monitoring'
+        AND deployment_statement IS NOT NULL
+        AND host_contract_version = 1 AND host_boot_id IS NOT NULL
+        AND host_incarnation IS NOT NULL AND host_revision IS NOT NULL
+        AND host_inbox_frontier IS NOT NULL AND host_inbox_ordinal IS NOT NULL
+        AND host_inbox_coverage = 'exact')
+      OR (mode = 'alert' AND intent = 'transfer-only' AND deployment_statement IS NULL
+        AND host_contract_version IS NULL AND host_boot_id IS NULL
+        AND host_incarnation IS NULL AND host_revision IS NULL
+        AND host_inbox_frontier IS NULL AND host_inbox_ordinal IS NULL
+        AND host_inbox_coverage IS NULL)
+      OR (mode = 'alert' AND intent = 'resume-monitoring' AND deployment_statement IS NULL
+        AND host_contract_version = 1 AND host_boot_id IS NOT NULL
+        AND host_incarnation IS NOT NULL AND host_revision IS NOT NULL
+        AND host_inbox_frontier IS NOT NULL AND host_inbox_ordinal IS NOT NULL
+        AND host_inbox_coverage = 'exact'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_parent_cascade_challenge
+  ON watch_parent_cascade_challenges(parent_task_id) WHERE consumed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS watch_parent_cascade_children (
+  challenge TEXT NOT NULL REFERENCES watch_parent_cascade_challenges(challenge),
+  task_id TEXT NOT NULL,
+  target_session_id TEXT NOT NULL,
+  owner_activation TEXT NOT NULL,
+  generation INTEGER NOT NULL CHECK (generation >= 1),
+  task_version INTEGER NOT NULL CHECK (task_version >= 1),
+  watch_state TEXT NOT NULL CHECK (watch_state IN ('active','paused','ended')),
+  task_state TEXT NOT NULL CHECK (task_state IN ('not-started','in-progress','waiting','blocked','completed')),
+  stop_closed_at INTEGER NOT NULL,
+  source_grant_id TEXT NOT NULL,
+  source_grant_version INTEGER NOT NULL CHECK (source_grant_version >= 1),
+  source_grant_state TEXT NOT NULL CHECK (source_grant_state IN ('granted','revoked')),
+  derived_grant_id TEXT,
+  derived_grant_version INTEGER,
+  derived_grant_state TEXT CHECK (derived_grant_state IS NULL OR derived_grant_state IN ('granted','revoked')),
+  PRIMARY KEY (challenge, task_id),
+  CHECK ((derived_grant_id IS NULL) = (derived_grant_version IS NULL)
+     AND (derived_grant_id IS NULL) = (derived_grant_state IS NULL))
+);
+
+CREATE TABLE IF NOT EXISTS watch_parent_cascade_grants (
+  challenge TEXT NOT NULL REFERENCES watch_parent_cascade_challenges(challenge),
+  grant_id TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version >= 1),
+  target_session_id TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  PRIMARY KEY (challenge, grant_id)
+);
+
+CREATE TABLE IF NOT EXISTS watch_parent_cascade_audit (
+  cascade_id TEXT PRIMARY KEY,
+  parent_task_id TEXT NOT NULL,
+  caller_session_id TEXT NOT NULL,
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL,
+  new_owner_activation TEXT NOT NULL,
+  new_generation INTEGER NOT NULL,
+  old_parent_version INTEGER NOT NULL,
+  new_parent_version INTEGER NOT NULL,
+  target_session_id TEXT NOT NULL,
+  scope_directory TEXT NOT NULL,
+  scope_peer_scope TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent IN ('transfer-only','resume-monitoring')),
+  deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
+  terms_digest TEXT NOT NULL,
+  old_stop_closed_at INTEGER NOT NULL,
+  host_contract_version INTEGER,
+  host_boot_id TEXT,
+  host_incarnation TEXT,
+  host_revision INTEGER,
+  host_inbox_frontier INTEGER,
+  host_inbox_ordinal INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
+  old_parent_grant_id TEXT,
+  old_parent_grant_version INTEGER,
+  new_parent_grant_id TEXT,
+  new_parent_grant_version INTEGER,
+  challenge_ref TEXT NOT NULL UNIQUE,
+  confirmed_at INTEGER NOT NULL,
+  UNIQUE (parent_task_id, new_generation)
+);
+
+CREATE TABLE IF NOT EXISTS watch_parent_cascade_audit_children (
+  cascade_id TEXT NOT NULL REFERENCES watch_parent_cascade_audit(cascade_id),
+  task_id TEXT NOT NULL,
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL,
+  new_generation INTEGER NOT NULL,
+  old_version INTEGER NOT NULL,
+  new_version INTEGER NOT NULL,
+  source_grant_id TEXT,
+  source_grant_version INTEGER,
+  derived_grant_id TEXT,
+  derived_grant_version INTEGER,
+  task_state_before TEXT NOT NULL,
+  stop_closed_at INTEGER NOT NULL,
+  PRIMARY KEY (cascade_id, task_id)
+);
+`
+
+export const DELEGATED_RECOVERY_V14_REBUILD_TABLES = [
+  "watch_delegated_recovery_challenges",
+  "watch_delegated_recovery_audit",
+  "watch_parent_cascade_challenges",
+  "watch_parent_cascade_audit",
+] as const
+
+/** One v14 table definition, optionally renamed for a create-copy-rename step. */
+export function delegatedRecoveryV14TableSql(
+  table: (typeof DELEGATED_RECOVERY_V14_REBUILD_TABLES)[number],
+  name: string = table,
+): string {
+  const marker = `CREATE TABLE IF NOT EXISTS ${table} (`
+  const start = DELEGATED_RECOVERY_DDL.indexOf(marker)
+  if (start < 0) throw new Error(`missing v14 table definition for ${table}`)
+  const end = DELEGATED_RECOVERY_DDL.indexOf("\n);", start)
+  if (end < 0) throw new Error(`unterminated v14 table definition for ${table}`)
+  return DELEGATED_RECOVERY_DDL.slice(start, end + 3).replace(marker, `CREATE TABLE ${name} (`)
+}
 export const DELEGATED_RECOVERY_REQUIRED_TABLES = [
   "watch_delegated_recovery_challenges",
   "watch_delegated_recovery_audit",
@@ -882,7 +1143,7 @@ export function prepareDelegatedRecovery(
 ): DelegatedRecoveryChallengeRecord {
   const validation = readDelegatedPrepare(host, input)
   const source = validation.source
-  const fence = readFence(input, validation.mode)
+  const fence = readFence(input, validation.mode, input.intent)
   const termsDigest = delegatedRecoveryTermsDigest({
     childTaskID: validation.child.task_id,
     oldOwnerActivation: validation.child.owner_activation,
@@ -899,7 +1160,7 @@ export function prepareDelegatedRecovery(
     directory: validation.link.verified_directory,
     peerScope: validation.link.verified_scope,
     mode: validation.mode,
-    intent: "transfer-only",
+    intent: input.intent,
     deployment: input.deployment ?? null,
     stopClosedAt: validation.stop.closed_at!,
     hostFence: fence,
@@ -921,7 +1182,7 @@ export function prepareDelegatedRecovery(
         scope_directory, scope_peer_scope, mode, intent, deployment_statement,
         terms_digest, review_summary, host_contract_version, host_boot_id, host_incarnation,
         host_revision, host_inbox_frontier, host_inbox_ordinal, host_inbox_coverage, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       challenge,
@@ -943,6 +1204,7 @@ export function prepareDelegatedRecovery(
       validation.link.verified_directory,
       validation.link.verified_scope,
       validation.mode,
+      input.intent,
       input.deployment ?? null,
       termsDigest,
       WATCH_DELEGATED_RECOVERY_TERMS,
@@ -976,7 +1238,7 @@ export function prepareDelegatedRecovery(
     directory: validation.link.verified_directory,
     peerScope: validation.link.verified_scope,
     mode: validation.mode,
-    intent: "transfer-only",
+    intent: input.intent,
     ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
     termsDigest,
     reviewSummary: WATCH_DELEGATED_RECOVERY_TERMS,
@@ -1011,9 +1273,6 @@ export function confirmDelegatedRecovery(
   const validation = readDelegatedPrepare(host, input)
   const mode = readMode(row.mode)
   const intent = readIntent(row.intent)
-  if (intent !== "transfer-only") {
-    throw new LedgerRecoveryFailure("recovery_evidence_missing", "resume-monitoring is not available")
-  }
   if (
     row.task_id !== validation.child.task_id ||
     row.caller_session_id !== validation.caller ||
@@ -1033,12 +1292,13 @@ export function confirmDelegatedRecovery(
     row.scope_directory !== validation.link.verified_directory ||
     row.scope_peer_scope !== validation.link.verified_scope ||
     row.mode !== mode ||
+    row.intent !== input.intent ||
     (row.deployment_statement ?? undefined) !== input.deployment ||
     row.review_summary !== WATCH_DELEGATED_RECOVERY_TERMS
   ) {
     throw new LedgerRecoveryFailure("grant_expired", "the delegated recovery challenge does not match this request")
   }
-  const fence = readFence(input, mode)
+  const fence = readFence(input, mode, intent)
   if (!sameFence(hostFenceFromRow(row), fence)) {
     throw new LedgerRecoveryFailure("not_granted", "the host observation fence changed")
   }
@@ -1058,7 +1318,7 @@ export function confirmDelegatedRecovery(
     directory: validation.link.verified_directory,
     peerScope: validation.link.verified_scope,
     mode,
-    intent: "transfer-only",
+    intent,
     deployment: input.deployment ?? null,
     stopClosedAt: validation.stop.closed_at!,
     hostFence: fence,
@@ -1072,22 +1332,41 @@ export function confirmDelegatedRecovery(
   const oldDerived = correctionGrantRow(host.db, validation.child.task_id)
   const newGeneration = validation.child.generation + 1
   const newVersion = validation.child.version + 1
-  const childUpdate = host.db
-    .query(
-      `UPDATE watch_tasks SET owner_activation = ?, generation = ?, version = ?, mode = ?, updated_at = ?
-       WHERE task_id = ? AND owner_activation = ? AND generation = ? AND version = ?`,
-    )
-    .run(
-      validation.parent.owner_activation,
-      newGeneration,
-      newVersion,
-      mode,
-      input.at,
-      validation.child.task_id,
-      validation.child.owner_activation,
-      validation.child.generation,
-      validation.child.version,
-    )
+  const childUpdate = intent === "resume-monitoring"
+    ? host.db
+        .query(
+          `UPDATE watch_tasks
+              SET watch_state = 'active', owner_activation = ?, generation = ?, version = ?, mode = ?, updated_at = ?
+            WHERE task_id = ? AND watch_state = ? AND owner_activation = ? AND generation = ? AND version = ?`,
+        )
+        .run(
+          validation.parent.owner_activation,
+          newGeneration,
+          newVersion,
+          mode,
+          input.at,
+          validation.child.task_id,
+          validation.child.watch_state,
+          validation.child.owner_activation,
+          validation.child.generation,
+          validation.child.version,
+        )
+    : host.db
+        .query(
+          `UPDATE watch_tasks SET owner_activation = ?, generation = ?, version = ?, mode = ?, updated_at = ?
+           WHERE task_id = ? AND owner_activation = ? AND generation = ? AND version = ?`,
+        )
+        .run(
+          validation.parent.owner_activation,
+          newGeneration,
+          newVersion,
+          mode,
+          input.at,
+          validation.child.task_id,
+          validation.child.owner_activation,
+          validation.child.generation,
+          validation.child.version,
+        )
   if (childUpdate.changes !== 1) {
     throw new LedgerRecoveryFailure("stale_version", "the child task changed during delegated recovery")
   }
@@ -1199,7 +1478,7 @@ export function confirmDelegatedRecovery(
         host_contract_version, host_boot_id, host_incarnation, host_revision, host_inbox_frontier,
         host_inbox_ordinal, host_inbox_coverage,
         challenge_ref, confirmed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       auditID,
@@ -1224,6 +1503,7 @@ export function confirmDelegatedRecovery(
       validation.link.verified_directory,
       validation.link.verified_scope,
       mode,
+      intent,
       input.deployment ?? null,
       currentTerms,
       validation.stop.closed_at,
@@ -1245,7 +1525,7 @@ export function prepareParentCascade(
   input: ParentCascadePrepareInput,
 ): ParentCascadeChallengeRecord {
   const validation = readCascadePrepare(host, input)
-  const fence = readFence(input, validation.mode)
+  const fence = readFence(input, validation.mode, "transfer-only")
   const children = validation.children
   const grants = validation.grants
   const termsDigest = parentCascadeTermsDigest({
@@ -1408,7 +1688,7 @@ export function confirmParentCascade(
   ) {
     throw new LedgerRecoveryFailure("grant_expired", "the parent cascade challenge does not match this request")
   }
-  const fence = readFence(input, mode)
+  const fence = readFence(input, mode, "transfer-only")
   if (!sameFence(hostFenceFromRow(row), fence)) {
     throw new LedgerRecoveryFailure("not_granted", "the host observation fence changed")
   }
@@ -1669,12 +1949,6 @@ function readDelegatedPrepare(
   if (!mode.ok) throw new LedgerRecoveryFailure("invalid_input", mode.reason)
   const intent = readRecoveryIntent(input.intent)
   if (!intent.ok) throw new LedgerRecoveryFailure("invalid_input", intent.reason)
-  if (intent.value === "resume-monitoring") {
-    throw new LedgerRecoveryFailure(
-      "recovery_evidence_missing",
-      "resume-monitoring needs the verified new observation baseline and is not available",
-    )
-  }
   requirePositive(input.oldGeneration, "oldGeneration")
   requirePositive(input.expectedVersion, "expectedVersion")
   requirePositive(input.expectedParentVersion, "expectedParentVersion")
@@ -1706,8 +1980,13 @@ function readDelegatedPrepare(
     throw new LedgerRecoveryFailure("invalid_transition", "only an active or paused child can be transferred")
   }
   if (newOwner === child.owner_activation) {
-    throw new LedgerRecoveryFailure("invalid_input", "the child's new owner must differ from its old owner")
+    // Same-activation child resume is the only same-owner path and needs a real
+    // pause. Same-owner transfer and active same-owner resume are refused.
+    if (intent.value !== "resume-monitoring" || child.watch_state !== "paused") {
+      throw new LedgerRecoveryFailure("invalid_input", "the child's new owner must differ from its old owner")
+    }
   }
+  if (intent.value === "resume-monitoring") requireNoOpenReportedWait(host, childID)
   const link = linkRow(host.db, childID)
   if (link === null) {
     throw new LedgerRecoveryFailure("invalid_transition", "this task is not a delegated child")
@@ -1954,8 +2233,9 @@ function readFence(
     readonly hostInboxCoverage?: "exact" | "live"
   },
   mode: WatchMode,
+  intent: RecoveryIntent,
 ): RecoveryHostFence | null {
-  if (mode === "alert") {
+  if (mode === "alert" && intent === "transfer-only") {
     if (
       input.hostContractVersion !== undefined ||
       input.hostBootID !== undefined ||
@@ -1965,7 +2245,7 @@ function readFence(
       input.hostInboxOrdinal !== undefined ||
       input.hostInboxCoverage !== undefined
     ) {
-      throw new LedgerRecoveryFailure("invalid_input", "alert recovery has no host fence")
+      throw new LedgerRecoveryFailure("invalid_input", "alert transfer-only recovery has no host fence")
     }
     return null
   }

@@ -11,6 +11,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
 import { WATCH_CORRECTION_TERMS, type WatchTaskRecord } from "../src/domain/watch.ts"
+import { DELEGATED_RECOVERY_DDL_V12 } from "../src/watch/ledger-delegated-recovery.ts"
 import { migrateSchema11To12, migrateSchema12To13, openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
 
 const runtimeVersion = (() => {
@@ -313,23 +314,22 @@ function delegatedChild(
 
 function downgradeToSchema12(path: string): void {
   const raw = new Database(path)
+  raw.run("PRAGMA foreign_keys = OFF")
   raw.run("ALTER TABLE watch_recovery_challenges DROP COLUMN host_inbox_ordinal")
   raw.run("ALTER TABLE watch_recovery_audit DROP COLUMN host_inbox_ordinal")
-  raw.run("ALTER TABLE watch_delegated_recovery_challenges DROP COLUMN host_inbox_ordinal")
-  raw.run("ALTER TABLE watch_parent_cascade_challenges DROP COLUMN host_inbox_ordinal")
-  for (const table of ["watch_delegated_recovery_audit", "watch_parent_cascade_audit"]) {
-    for (const column of [
-      "host_inbox_ordinal",
-      "host_inbox_coverage",
-      "host_inbox_frontier",
-      "host_revision",
-      "host_incarnation",
-      "host_boot_id",
-      "host_contract_version",
-    ]) {
-      raw.run(`ALTER TABLE ${table} DROP COLUMN ${column}`)
-    }
+  for (const table of [
+    "watch_parent_cascade_audit_children",
+    "watch_parent_cascade_audit",
+    "watch_parent_cascade_grants",
+    "watch_parent_cascade_children",
+    "watch_parent_cascade_challenges",
+    "watch_delegated_recovery_audit",
+    "watch_delegated_recovery_challenges",
+  ]) {
+    raw.run(`DROP TABLE IF EXISTS ${table}`)
   }
+  raw.run(DELEGATED_RECOVERY_DDL_V12)
+  raw.run("PRAGMA foreign_keys = ON")
   raw.run("UPDATE meta SET value = '12' WHERE key = 'schema_version'")
   raw.close()
   const anchorPath = join(dirname(path), "watch-ledger.identity.json")
@@ -882,7 +882,7 @@ describeRecovery("recovery ledger", () => {
     }
   })
 
-  test("schema 12 migrates to 13 additively and keeps task/grant/stop/audit history", () => {
+  test("schema 12 migrates through 13 to 14 and keeps task/grant/stop/audit history", () => {
     const clock = { value: 1_000 }
     const ledger = open(clock)
     const path = ledger.path
@@ -940,7 +940,7 @@ describeRecovery("recovery ledger", () => {
         inspect.query("PRAGMA table_info(watch_recovery_audit)").all() as Array<{ name: string }>
       ).map((row) => row.name)
       inspect.close()
-      expect(version.value).toBe("13")
+      expect(version.value).toBe("14")
       expect(columns).toContain("host_inbox_ordinal")
     } finally {
       reopened.close()
@@ -1156,7 +1156,7 @@ describeRecovery("recovery ledger", () => {
     }
     downgradeToSchema12(path)
     const raw = new Database(path)
-    raw.run("UPDATE meta SET value = '14' WHERE key = 'schema_version'")
+    raw.run("UPDATE meta SET value = '15' WHERE key = 'schema_version'")
     raw.close()
     const refused = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 1, now: () => clock.value })
     expect(refused).toMatchObject({ ok: false, code: "unsupported_schema" })
@@ -1168,7 +1168,7 @@ describeRecovery("recovery ledger", () => {
       inspect.query("PRAGMA table_info(watch_recovery_challenges)").all() as Array<{ name: string }>
     ).map((row) => row.name)
     inspect.close()
-    expect(version.value).toBe("14")
+    expect(version.value).toBe("15")
     expect(columns).not.toContain("host_inbox_ordinal")
   })
 

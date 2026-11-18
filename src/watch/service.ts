@@ -1349,7 +1349,10 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     ) {
       missing.push("the current location or plugin scope differs from the delegated link")
     }
-    if (input.mode === "limited-correction" && evidence?.kind === "missing") {
+    if (
+      (input.mode === "limited-correction" || input.intent === "resume-monitoring") &&
+      evidence?.kind === "missing"
+    ) {
       missing.push(`fresh recovery evidence: ${evidence.reason}`)
     }
     if (!gate.allowed) missing.push(gate.missingEvidence ?? "the child recovery gate is closed")
@@ -1656,7 +1659,10 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         missing.push("an active source grant is at another location or scope")
       }
     }
-    if (input.mode === "limited-correction" && evidence?.kind === "missing") {
+    if (
+      (input.mode === "limited-correction" || input.intent === "resume-monitoring") &&
+      evidence?.kind === "missing"
+    ) {
       missing.push(`fresh recovery evidence: ${evidence.reason}`)
     }
     if (!gate.allowed) missing.push(gate.missingEvidence ?? "the parent recovery gate is closed")
@@ -2953,13 +2959,6 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
 
     async prepareDelegatedRecovery(input) {
       if (closing) return recoveryFailure(closingFailure())
-      if (input.intent === "resume-monitoring") {
-        return recoveryFailure(
-          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
-          null,
-          "a verified new observation baseline",
-        )
-      }
       const parentID = readIdentifier(input.parentTaskID, "parentTaskID")
       if (!parentID.ok) return recoveryFailure(invalid(parentID.reason))
       const childID = readIdentifier(input.childTaskID, "childTaskID")
@@ -2982,6 +2981,20 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       })
       if (!read.ok) return recoveryFailure(read.failure)
       const recoveryContext = read.value
+      if (
+        (input.mode === "limited-correction" || input.intent === "resume-monitoring") &&
+        recoveryContext.evidence?.kind !== "stable"
+      ) {
+        const reason =
+          recoveryContext.evidence?.kind === "missing"
+            ? recoveryContext.evidence.reason
+            : "fresh typed evidence is unavailable"
+        return recoveryFailure(
+          unsupported(`Recovery needs verified fresh evidence; ${reason}.`),
+          recoveryContext.review,
+          reason,
+        )
+      }
       if (!recoveryContext.authorized || recoveryContext.missingEvidence !== null || recoveryContext.scope === null) {
         return recoveryFailure(
           {
@@ -2990,17 +3003,6 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           },
           recoveryContext.review,
           recoveryContext.missingEvidence,
-        )
-      }
-      if (input.mode === "limited-correction" && recoveryContext.evidence?.kind !== "stable") {
-        const reason =
-          recoveryContext.evidence?.kind === "missing"
-            ? recoveryContext.evidence.reason
-            : "fresh typed evidence is unavailable"
-        return recoveryFailure(
-          unsupported(`Limited correction needs verified fresh evidence; ${reason}.`),
-          recoveryContext.review,
-          reason,
         )
       }
       const prepared = recoveryContext.ledger.prepareDelegatedRecovery({
@@ -3063,13 +3065,6 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
 
     async confirmDelegatedRecovery(input) {
       if (closing) return recoveryFailure(closingFailure())
-      if (input.intent === "resume-monitoring") {
-        return recoveryFailure(
-          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
-          null,
-          "a verified new observation baseline",
-        )
-      }
       const parentID = readIdentifier(input.parentTaskID, "parentTaskID")
       if (!parentID.ok) return recoveryFailure(invalid(parentID.reason))
       const childID = readIdentifier(input.childTaskID, "childTaskID")
@@ -3096,6 +3091,20 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       })
       if (!read.ok) return recoveryFailure(read.failure)
       const recoveryContext = read.value
+      if (
+        (input.mode === "limited-correction" || input.intent === "resume-monitoring") &&
+        recoveryContext.evidence?.kind !== "stable"
+      ) {
+        const reason =
+          recoveryContext.evidence?.kind === "missing"
+            ? recoveryContext.evidence.reason
+            : "fresh typed evidence is unavailable"
+        return recoveryFailure(
+          unsupported(`Recovery needs verified fresh evidence; ${reason}.`),
+          recoveryContext.review,
+          reason,
+        )
+      }
       if (!recoveryContext.authorized || recoveryContext.missingEvidence !== null || recoveryContext.scope === null) {
         return recoveryFailure(
           {
@@ -3104,17 +3113,6 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           },
           recoveryContext.review,
           recoveryContext.missingEvidence,
-        )
-      }
-      if (input.mode === "limited-correction" && recoveryContext.evidence?.kind !== "stable") {
-        const reason =
-          recoveryContext.evidence?.kind === "missing"
-            ? recoveryContext.evidence.reason
-            : "fresh typed evidence is unavailable"
-        return recoveryFailure(
-          unsupported(`Limited correction needs verified fresh evidence; ${reason}.`),
-          recoveryContext.review,
-          reason,
         )
       }
       const confirmed = recoveryContext.ledger.confirmDelegatedRecovery({
