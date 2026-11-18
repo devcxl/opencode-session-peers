@@ -47,6 +47,7 @@ export interface WatchRecoveryFeedSource {
 
 export interface WatchRecoveryFeed {
   readonly state: () => RecoveryPaneState
+  readonly revision: () => number
   open(request: WatchRecoveryFeedRequest): void
   refresh(): void
   apply(payload: WatchRecoveryPayload): void
@@ -66,6 +67,7 @@ export function createWatchRecoveryFeed(
 ): WatchRecoveryFeed {
   const refreshMs = options.refreshMs ?? REFRESH_MS
   const [state, setState] = createSignal<RecoveryPaneState>({ kind: "loading" })
+  const [revision, setRevision] = createSignal(0)
 
   let currentRequest: WatchRecoveryFeedRequest | undefined
   let opened = false
@@ -80,6 +82,7 @@ export function createWatchRecoveryFeed(
     if (disposed || !opened || currentRequest === undefined) return
     if (source === undefined) {
       options.onInvalidate?.()
+      setRevision((r) => r + 1)
       setState({
         kind: "failed",
         reason: "Recovery view is unavailable in this host/build.",
@@ -111,20 +114,21 @@ export function createWatchRecoveryFeed(
         const payload = readWatchRecoveryPayload(answer)
         if (payload === undefined) {
           options.onInvalidate?.()
+          setRevision((r) => r + 1)
           setState({
             kind: "failed",
             reason: "The recovery view response was not understood.",
           })
           return
         }
-        if (!payload.ok || payload.missingEvidence !== null || payload.failure !== null) {
-          options.onInvalidate?.()
-        }
+        options.onInvalidate?.()
+        setRevision((r) => r + 1)
         setState({ kind: "payload", payload })
       })
       .catch(() => {
         if (disposed || !opened || requestEpoch !== epoch) return
         options.onInvalidate?.()
+        setRevision((r) => r + 1)
         setState({ kind: "failed", reason: "Could not read the recovery view." })
       })
       .finally(() => {
@@ -158,6 +162,7 @@ export function createWatchRecoveryFeed(
     if (!same) {
       epoch += 1
       options.onInvalidate?.()
+      setRevision((r) => r + 1)
       setState({ kind: "loading" })
     }
     if (options.onChange !== undefined && unsubscribeChange === undefined) {
@@ -171,6 +176,10 @@ export function createWatchRecoveryFeed(
 
   const refresh = (): void => {
     if (disposed || !opened) return
+    epoch += 1
+    options.onInvalidate?.()
+    setRevision((r) => r + 1)
+    setState({ kind: "loading" })
     read()
   }
 
@@ -178,6 +187,7 @@ export function createWatchRecoveryFeed(
     if (disposed) return
     epoch += 1
     options.onInvalidate?.()
+    setRevision((r) => r + 1)
     setState({ kind: "payload", payload })
   }
 
@@ -185,6 +195,7 @@ export function createWatchRecoveryFeed(
     opened = false
     epoch += 1
     options.onInvalidate?.()
+    setRevision((r) => r + 1)
     if (unsubscribeChange !== undefined) {
       unsubscribeChange()
       unsubscribeChange = undefined
@@ -204,6 +215,7 @@ export function createWatchRecoveryFeed(
 
   return {
     state,
+    revision,
     open,
     refresh,
     apply,

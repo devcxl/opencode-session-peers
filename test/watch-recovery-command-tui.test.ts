@@ -415,8 +415,9 @@ describe("watch command recovery integration", () => {
 
     let frame = setup.captureCharFrame().replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ").replace(/\s+/g, " ")
     expect(frame).toContain("recovery review")
-    expect(frame).toContain("Child task: task_child_88")
+    expect(frame).toContain("Child task (main): task_child_88")
     expect(frame).toContain("Parent task: task_parent_99")
+    expect(frame).toContain("Goal: Target business task")
 
     // 2. Prepare with 'y'
     setup.mockInput.pressKey("y")
@@ -468,6 +469,208 @@ describe("watch command recovery integration", () => {
     expect((confirmCall as unknown as Record<string, unknown>)["taskID"]).toBeUndefined()
 
     expect(fake.toasts.some((t) => t.variant === "success")).toBe(true)
+
+    stop()
+  })
+
+  test("watchChanged event listener clears prepared challenge and resets confirm stage before deferred read resolves", async () => {
+    let resolveDeferredView: ((val: unknown) => void) | undefined
+    const recoveryCalls: WatchRecoveryCallRequest[] = []
+
+    const recoverySource: WatchRecoverySource = {
+      call: async (req) => {
+        recoveryCalls.push(req)
+        if (req.operation === "view") {
+          // If deferred resolver exists, defer resolution
+          if (resolveDeferredView) {
+            return new Promise((resolve) => {
+              resolveDeferredView = resolve
+            })
+          }
+          return mockRecoveryPayload()
+        }
+        if (req.operation === "prepare") {
+          return mockRecoveryPayload({
+            challenge: {
+              challenge: "nonce-event-race-111",
+              branch: "ordinary",
+              taskID: "task_0001",
+              expectedTaskVersion: 3,
+              expectedParentVersion: null,
+              oldOwnerActivation: "act-old",
+              oldGeneration: 1,
+              newOwnerActivation: "act-new",
+              targetSessionID: SELF,
+              directory: "/work/alpha",
+              peerScope: "project-a",
+              mode: "alert",
+              intent: "transfer-only",
+              deployment: null,
+              parentTaskID: null,
+              childTaskID: null,
+              sourceGrantID: null,
+              sourceGrantVersion: null,
+              children: [],
+              sourceGrants: [],
+              termsDigest: "digest-event-111",
+              reviewSummary: WATCH_RECOVERY_TERMS,
+              expiresAt: Date.now() + 60_000,
+            },
+          })
+        }
+        return mockRecoveryPayload()
+      },
+    }
+
+    const fake = fakePort({
+      read: async () => payload({ task: { ...payload().task!, taskID: "task_0001", targetSessionID: SELF } }),
+    })
+
+    const stop = installWatch(fake.port, { recovery: recoverySource })
+    const command = fake.commands.find((c) => c.slash === "peers-watch")
+
+    // Open recovery
+    command?.run("recovery ordinary task_0001")
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const setup = await testRender(fake.shown()!, { width: 140, height: 50 })
+    await setup.flush()
+
+    // 1. Enter review stage
+    setup.mockInput.pressKey("r")
+    await setup.flush()
+
+    // 2. Prepare challenge
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    let frame = setup.captureCharFrame().replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ").replace(/\s+/g, " ")
+    expect(frame).toContain("recovery confirmation")
+
+    // Now server emits watchChanged event while in confirm stage
+    // Set up deferred view resolver so read is not yet resolved
+    resolveDeferredView = () => {}
+    fake.announce() // Triggers port.watch.onChange!
+    await setup.flush()
+
+    // Dialog must immediately drop back to inspect stage and clear confirm stage
+    frame = setup.captureCharFrame().replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ").replace(/\s+/g, " ")
+    expect(frame).not.toContain("recovery confirmation")
+    expect(frame).toContain("reading the recovery view…")
+
+    // User attempts to press 'y' to confirm
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+
+    // Must be 0 confirm calls!
+    const confirmCalls = recoveryCalls.filter((c) => c.operation === "confirm")
+    expect(confirmCalls).toHaveLength(0)
+
+    stop()
+  })
+
+  test("successful source-only change with same task version triggers watchChanged and clears confirm stage", async () => {
+    let sourceVersion = 1
+    const recoveryCalls: WatchRecoveryCallRequest[] = []
+
+    const recoverySource: WatchRecoverySource = {
+      call: async (req) => {
+        recoveryCalls.push(req)
+        if (req.operation === "view") {
+          return mockRecoveryPayload({
+            review: mockReview({
+              branch: "parent-cascade",
+              parentTaskID: "task_parent_01",
+              sourceGrants: [
+                { grantID: "g1", version: sourceVersion, targetSessionID: "ses_c1", mode: "alert" },
+              ],
+            }),
+          })
+        }
+        if (req.operation === "prepare") {
+          return mockRecoveryPayload({
+            challenge: {
+              challenge: "nonce-source-change-222",
+              branch: "parent-cascade",
+              taskID: "task_parent_01",
+              expectedTaskVersion: 3,
+              expectedParentVersion: null,
+              oldOwnerActivation: "act-old",
+              oldGeneration: 1,
+              newOwnerActivation: "act-new",
+              targetSessionID: SELF,
+              directory: "/work/alpha",
+              peerScope: "project-a",
+              mode: "alert",
+              intent: "transfer-only",
+              deployment: null,
+              parentTaskID: "task_parent_01",
+              childTaskID: null,
+              sourceGrantID: null,
+              sourceGrantVersion: null,
+              children: [],
+              sourceGrants: [
+                { grantID: "g1", version: 1, targetSessionID: "ses_c1", mode: "alert" },
+              ],
+              termsDigest: "digest-source-change-222",
+              reviewSummary: "Parent cascade transfer keeps the parent and every affected child task, goal, target session, attempt budget and episode window. It requires a persisted quiescence proof for the parent and every child, with no unresolved attempt, and binds the complete child/source-grant set and versions. Confirmation atomically revokes the old source and derived grants, pauses the unchanged children, and gives the parent one explicit new owner. It does not grant the new parent any delegation source; that needs a separate controlled delegation grant. No force, new child task, budget reset or silent inheritance exists.",
+              expiresAt: Date.now() + 60_000,
+            },
+          })
+        }
+        return mockRecoveryPayload()
+      },
+    }
+
+    const fake = fakePort({
+      read: async () => payload({ task: { ...payload().task!, taskID: "task_parent_01", targetSessionID: SELF } }),
+    })
+
+    const stop = installWatch(fake.port, { recovery: recoverySource })
+    const command = fake.commands.find((c) => c.slash === "peers-watch")
+
+    // Open cascade recovery
+    command?.run("recovery cascade task_parent_01")
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const setup = await testRender(fake.shown()!, { width: 140, height: 50 })
+    await setup.flush()
+
+    // 1. Enter review stage
+    setup.mockInput.pressKey("r")
+    await setup.flush()
+
+    // 2. Prepare challenge
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    let frame = setup.captureCharFrame().replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ").replace(/\s+/g, " ")
+    expect(frame).toContain("recovery confirmation")
+
+    // Server revokes source grant -> version changes from 1 to 2, task version unchanged
+    sourceVersion = 2
+    fake.announce() // watchChanged fires
+    await setup.flush()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Confirm stage must have been cleared, reverted to inspect
+    frame = setup.captureCharFrame().replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ").replace(/\s+/g, " ")
+    expect(frame).not.toContain("recovery confirmation")
+    expect(frame).toContain("Session watch — responsibility recovery")
+
+    // Pressing 'y' must NOT confirm
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+
+    const confirmCalls = recoveryCalls.filter((c) => c.operation === "confirm")
+    expect(confirmCalls).toHaveLength(0)
 
     stop()
   })

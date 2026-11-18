@@ -611,6 +611,7 @@ export function installWatch(port: TuiPort, options: WatchCommandOptions = {}): 
             const rev = s.kind === "payload" ? s.payload.review : null
             return rev?.expectedParentVersion ?? recoveryParentVersion()
           }}
+          feedRevision={() => recoveryFeed.revision()}
           initialBranch={initialBranch}
           initialMode={recoveryMode()}
           initialIntent={recoveryIntent()}

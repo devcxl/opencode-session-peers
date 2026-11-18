@@ -251,4 +251,38 @@ describe("createWatchRecoveryFeed", () => {
 
     feed.dispose()
   })
+
+  test("refresh increments revision and invokes onInvalidate synchronously before read resolves", async () => {
+    let invalidated = 0
+    let resolveRead: ((val: unknown) => void) | undefined
+    const source: WatchRecoveryFeedSource = {
+      call: async () =>
+        new Promise((resolve) => {
+          resolveRead = resolve
+        }),
+    }
+
+    const feed = createWatchRecoveryFeed(source, {
+      onInvalidate: () => {
+        invalidated += 1
+      },
+    })
+
+    feed.open({ sessionID: SELF, taskID: "task_01", mode: "alert", intent: "transfer-only" })
+    expect(invalidated).toBe(1) // onInvalidate called synchronously on open
+
+    // Resolve initial read
+    resolveRead?.(mockPayload())
+    await new Promise((r) => setTimeout(r, 10))
+    expect(feed.state().kind).toBe("payload")
+
+    // Call refresh() while in payload state
+    const revBeforeRefresh = feed.revision()
+    feed.refresh()
+    expect(feed.revision()).toBeGreaterThan(revBeforeRefresh)
+    expect(invalidated).toBeGreaterThanOrEqual(2) // onInvalidate called synchronously on refresh
+    expect(feed.state().kind).toBe("loading") // Entered loading synchronously
+
+    feed.dispose()
+  })
 })
