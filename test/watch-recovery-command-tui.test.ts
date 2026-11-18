@@ -295,4 +295,180 @@ describe("watch command recovery integration", () => {
 
     stop()
   })
+
+  test("installWatch with real render keys runs complete child-rebind view -> review -> prepare -> confirm flow", async () => {
+    const recoveryCalls: WatchRecoveryCallRequest[] = []
+    const recoverySource: WatchRecoverySource = {
+      call: async (req) => {
+        recoveryCalls.push(req)
+        if (req.operation === "view") {
+          return mockRecoveryPayload({
+            review: mockReview({
+              branch: "child-rebind",
+              parentTaskID: "task_parent_99",
+              childTaskID: "task_child_88",
+              expectedTaskVersion: 2,
+              expectedParentVersion: 5,
+            }),
+          })
+        }
+        if (req.operation === "prepare") {
+          return mockRecoveryPayload({
+            challenge: {
+              challenge: "nonce-child-rebind-9988",
+              branch: "child-rebind",
+              taskID: "task_child_88",
+              expectedTaskVersion: 2,
+              expectedParentVersion: 5,
+              oldOwnerActivation: "act-old",
+              oldGeneration: 1,
+              newOwnerActivation: "act-new",
+              targetSessionID: SELF,
+              directory: "/work/alpha",
+              peerScope: "project-a",
+              mode: "alert",
+              intent: "transfer-only",
+              deployment: null,
+              parentTaskID: "task_parent_99",
+              childTaskID: "task_child_88",
+              sourceGrantID: null,
+              sourceGrantVersion: null,
+              children: [],
+              sourceGrants: [],
+              termsDigest: "terms-digest-rebind-9988",
+              reviewSummary: "Delegated child recovery keeps the original child task, goal, target session and cumulative attempt budget. The new owner must be the current valid parent owner. A fresh one-hop parent identity, same location, known plugin scope and active source delegation grant must cover this exact child and mode. The old child executor must have a persisted quiescence proof for its owner and generation with no unresolved attempt; a pending, missing or timeout proof is safe pause only. The old source and derived grants are revoked, and a new derived grant is signed only from this review. No new child task, budget reset, model consent or force path exists.",
+              expiresAt: Date.now() + 60_000,
+            },
+            review: mockReview({
+              branch: "child-rebind",
+              parentTaskID: "task_parent_99",
+              childTaskID: "task_child_88",
+              expectedTaskVersion: 2,
+              expectedParentVersion: 5,
+            }),
+          })
+        }
+        if (req.operation === "confirm") {
+          return mockRecoveryPayload({
+            task: {
+              taskID: "task_child_88",
+              initiatorSessionID: SELF,
+              targetSessionID: SELF,
+              goal: "Target goal",
+              mode: "alert",
+              watchState: "active",
+              taskState: "in-progress",
+              version: 3,
+              generation: 2,
+              ownership: "this-instance",
+              participation: "seen",
+              attempts: { used: 0, limit: 3 },
+              correction: {
+                authorization: { mode: "alert", state: "not-granted", deployment: "unknown", version: 1, reviewSummary: null, grantedAt: null },
+                actual: "unavailable",
+                actualReason: "alert only",
+                attempts: { used: 0, limit: 3 },
+                executionPolicy: "bounded-three-attempt",
+                policy: { observationMs: 300000, windowMs: 1200000, windowStartedAt: null, windowEndsAt: null, nextAttemptAt: null },
+                phase: "idle",
+                pending: null,
+                last: null,
+                history: [],
+                stop: null,
+                gates: [],
+                businessCompleted: false,
+                controls: { grant: { enabled: true, reason: null }, downgrade: { enabled: false, reason: null } },
+              },
+              pause: null,
+              lastReport: null,
+              createdAt: 1000,
+              updatedAt: 2000,
+              completedAt: null,
+              endedAt: null,
+            },
+          })
+        }
+        return mockRecoveryPayload()
+      },
+    }
+
+    const fake = fakePort({
+      read: async () => payload({ task: { ...payload().task!, taskID: "task_parent_99", targetSessionID: SELF } }),
+    })
+
+    const stop = installWatch(fake.port, { recovery: recoverySource })
+    const command = fake.commands.find((c) => c.slash === "peers-watch")
+
+    // Open child-rebind
+    command?.run("recovery child-rebind task_parent_99 task_child_88")
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(fake.dialogShows()).toBe(1)
+    const render = fake.shown()!
+    const setup = await testRender(render, { width: 140, height: 50 })
+    await setup.flush()
+
+    // 1. Enter review stage with 'r'
+    setup.mockInput.pressKey("r")
+    await setup.flush()
+
+    let frame = setup.captureCharFrame().replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ").replace(/\s+/g, " ")
+    expect(frame).toContain("recovery review")
+    expect(frame).toContain("Child task: task_child_88")
+    expect(frame).toContain("Parent task: task_parent_99")
+
+    // 2. Prepare with 'y'
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const prepareCall = recoveryCalls.find((c) => c.operation === "prepare")
+    expect(prepareCall).toBeDefined()
+    expect(prepareCall).toEqual({
+      operation: "prepare",
+      sessionID: SELF,
+      branch: "child-rebind",
+      parentTaskID: "task_parent_99",
+      childTaskID: "task_child_88",
+      expectedVersion: 2,
+      expectedParentVersion: 5,
+      mode: "alert",
+      intent: "transfer-only",
+    })
+    expect((prepareCall as unknown as Record<string, unknown>)["taskID"]).toBeUndefined()
+
+    // 3. Confirm stage
+    frame = setup.captureCharFrame().replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ").replace(/\s+/g, " ")
+    expect(frame).toContain("recovery confirmation")
+    expect(frame).toContain("terms-digest-rebind-9988")
+
+    // Confirm with 'y'
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const confirmCall = recoveryCalls.find((c) => c.operation === "confirm")
+    expect(confirmCall).toBeDefined()
+    expect(confirmCall).toEqual({
+      operation: "confirm",
+      sessionID: SELF,
+      branch: "child-rebind",
+      parentTaskID: "task_parent_99",
+      childTaskID: "task_child_88",
+      expectedVersion: 2,
+      expectedParentVersion: 5,
+      mode: "alert",
+      intent: "transfer-only",
+      challenge: "nonce-child-rebind-9988",
+      termsDigest: "terms-digest-rebind-9988",
+    })
+    expect((confirmCall as unknown as Record<string, unknown>)["taskID"]).toBeUndefined()
+
+    expect(fake.toasts.some((t) => t.variant === "success")).toBe(true)
+
+    stop()
+  })
 })

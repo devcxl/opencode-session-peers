@@ -221,10 +221,13 @@ export function installWatch(port: TuiPort, options: WatchCommandOptions = {}): 
   })
 
   const recoverySource = options.recovery ?? port.watchRecovery
-  const recoveryFeed = createWatchRecoveryFeed(
-    recoverySource,
-    options.refreshMs !== undefined ? { refreshMs: options.refreshMs } : {},
-  )
+  const recoveryFeed = createWatchRecoveryFeed(recoverySource, {
+    refreshMs: options.refreshMs,
+    onChange: (listener) => port.watch.onChange(listener),
+    onInvalidate: () => {
+      recovery.cancel()
+    },
+  })
   let recoveryPanelOpen = false
   let recoveryTaskID: string | undefined
   let recoveryParentTaskID: string | undefined
@@ -240,22 +243,52 @@ export function installWatch(port: TuiPort, options: WatchCommandOptions = {}): 
     recoverySource,
     feed: recoveryFeed,
     isDisposed: () => disposed,
-    panel: () => ({
-      sessionID: panelSessionID,
-      branch: recoveryBranch(),
-      taskID: recoveryTaskID,
-      parentTaskID: recoveryParentTaskID,
-      childTaskID: recoveryChildTaskID,
-      expectedVersion: recoveryTaskVersion(),
-      expectedParentVersion: recoveryParentVersion(),
-      mode: recoveryMode(),
-      intent: recoveryIntent(),
-      open: recoveryPanelOpen,
-      review: (() => {
-        const s = recoveryFeed.state()
-        return s.kind === "payload" ? s.payload.review : null
-      })(),
-    }),
+    panel: () => {
+      const s = recoveryFeed.state()
+      const review = s.kind === "payload" ? s.payload.review : null
+      const currentBranch = recoveryBranch()
+      const matchesBranch = review !== null && review.branch === currentBranch
+
+      let expectedVersion = recoveryTaskVersion()
+      let expectedParentVersion = recoveryParentVersion()
+      let taskID = recoveryTaskID
+      let parentTaskID = recoveryParentTaskID
+      let childTaskID = recoveryChildTaskID
+
+      if (matchesBranch && review !== null) {
+        expectedVersion = review.expectedTaskVersion
+        expectedParentVersion =
+          currentBranch === "child-rebind"
+            ? (review.expectedParentVersion ?? undefined)
+            : undefined // Contract strictly forbids expectedParentVersion on ordinary and cascade!
+        if (currentBranch === "ordinary") {
+          parentTaskID = undefined
+          childTaskID = undefined
+        } else if (currentBranch === "parent-cascade") {
+          parentTaskID = review.parentTaskID ?? parentTaskID
+          taskID = undefined
+          childTaskID = undefined
+        } else if (currentBranch === "child-rebind") {
+          parentTaskID = review.parentTaskID ?? parentTaskID
+          childTaskID = review.childTaskID ?? childTaskID
+          taskID = undefined
+        }
+      }
+
+      return {
+        sessionID: panelSessionID,
+        branch: currentBranch,
+        taskID,
+        parentTaskID,
+        childTaskID,
+        expectedVersion,
+        expectedParentVersion,
+        mode: recoveryMode(),
+        intent: recoveryIntent(),
+        open: recoveryPanelOpen,
+        review,
+      }
+    },
     epoch: () => lifecycleEpoch,
     now,
   })
