@@ -240,4 +240,35 @@ describe("recovery contract", () => {
       }),
     ).toBeUndefined()
   })
+
+  test("nullable proof and redacted goal are explicit, not fake facts", () => {
+    const parsed = readWatchRecoveryPayload(
+      payload(
+        review({
+          branch: "parent-cascade",
+          parentTaskID: "task-parent",
+          goal: null,
+          children: [child({ stopClosedAt: null, goal: null })],
+          sourceGrants: [],
+        }),
+      ),
+    )
+    expect(parsed?.review).toMatchObject({
+      goal: null,
+      children: [{ stopClosedAt: null, goal: null }],
+    })
+    const invalid = child({ stopClosedAt: -1 })
+    expect(
+      readWatchRecoveryPayload(
+        payload(
+          review({
+            branch: "parent-cascade",
+            parentTaskID: "task-parent",
+            children: [invalid],
+            sourceGrants: [],
+          }),
+        ),
+      ),
+    ).toBeUndefined()
+  })
 })

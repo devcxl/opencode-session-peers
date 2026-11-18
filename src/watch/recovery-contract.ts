@@ -45,7 +45,8 @@ export interface RecoveryCascadeChildView {
   readonly version: number
   readonly watchState: WatchState
   readonly taskState: WatchedTaskState
-  readonly stopClosedAt: number
+  /** Null means no persisted closure; zero is a real epoch timestamp. */
+  readonly stopClosedAt: number | null
   readonly sourceGrantID: string
   readonly sourceGrantVersion: number
   readonly sourceGrantState: "granted" | "revoked"
@@ -71,7 +72,8 @@ export interface RecoveryReviewView {
   readonly intent: RecoveryIntent
   readonly resultingWatchState: "active" | "paused" | null
   readonly targetSessionID: string
-  readonly goal: string
+  /** Null means this caller may not see the child's content. */
+  readonly goal: string | null
   readonly mode: WatchMode
   readonly deployment: "single-host-same-location" | null
   readonly expectedTaskVersion: number
@@ -149,7 +151,7 @@ const cascadeChildSchema = {
       type: "string",
       enum: ["not-started", "in-progress", "waiting", "blocked", "completed"],
     },
-    stopClosedAt: { type: "integer", minimum: 0 },
+    stopClosedAt: { type: ["integer", "null"], minimum: 0 },
     sourceGrantID: { type: "string", minLength: 1 },
     sourceGrantVersion: { type: "integer", minimum: 1 },
     sourceGrantState: { type: "string", enum: ["granted", "revoked"] },
@@ -188,7 +190,7 @@ const reviewSchema = {
     intent: { type: "string", enum: ["transfer-only", "resume-monitoring"] },
     resultingWatchState: { type: ["string", "null"], enum: ["active", "paused", null] },
     targetSessionID: { type: "string", minLength: 1 },
-    goal: { type: "string" },
+    goal: { type: ["string", "null"] },
     mode: { type: "string", enum: ["alert", "limited-correction"] },
     deployment: { type: ["string", "null"], enum: ["single-host-same-location", null] },
     expectedTaskVersion: { type: "integer", minimum: 1 },
@@ -369,7 +371,8 @@ function readReview(value: unknown): RecoveryReviewView | undefined {
   if (resultingWatchState !== "active" && resultingWatchState !== "paused" && resultingWatchState !== null) {
     return undefined
   }
-  if (typeof goal !== "string" || (mode !== "alert" && mode !== "limited-correction")) return undefined
+  if (goal !== null && typeof goal !== "string") return undefined
+  if (mode !== "alert" && mode !== "limited-correction") return undefined
   if (deployment !== "single-host-same-location" && deployment !== null) return undefined
   if (!isPositiveInteger(expectedTaskVersion) || typeof oldOwnerActivation !== "string") return undefined
   if (!isPositiveInteger(oldGeneration)) return undefined
@@ -521,7 +524,10 @@ function readCascadeChildren(value: unknown): readonly RecoveryCascadeChildView[
     ) {
       return undefined
     }
-    if (typeof stopClosedAt !== "number" || !Number.isSafeInteger(stopClosedAt) || stopClosedAt < 0) {
+    if (
+      stopClosedAt !== null &&
+      (typeof stopClosedAt !== "number" || !Number.isSafeInteger(stopClosedAt) || stopClosedAt < 0)
+    ) {
       return undefined
     }
     if (typeof sourceGrantID !== "string" || !isPositiveInteger(sourceGrantVersion)) return undefined
