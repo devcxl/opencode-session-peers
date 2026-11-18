@@ -67,7 +67,7 @@ export interface JournalSentinel {
 
 export function openJournalSentinel(path: string): JournalSentinel {
   const db = new Database(path, { readonly: true, strict: true })
-  db.run("PRAGMA busy_timeout = 2_000")
+  db.run("PRAGMA busy_timeout = 2000")
   db.run("PRAGMA query_only = ON")
 
   const columns = (table: string): readonly string[] =>
