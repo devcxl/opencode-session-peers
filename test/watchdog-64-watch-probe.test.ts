@@ -21,7 +21,7 @@ import {
   captureSnapshotSummaries,
   snapshotMismatchSuspected,
 } from "../scripts/research/watchdog-64/safe-facts.ts"
-import { WATCH_RPC_ID } from "../scripts/research/watchdog-64/watch-plugin/protocol.ts"
+import { W1_CANDIDATE_TUPLE, WATCH_RPC_ID } from "../scripts/research/watchdog-64/watch-plugin/protocol.ts"
 import { setupWatchProbe } from "../scripts/research/watchdog-64/watch-plugin/index.ts"
 import { fakeHost } from "./fake-host.ts"
 
@@ -143,7 +143,9 @@ async function startHarness(options: HarnessOptions, name: string) {
           },
         }),
   })
-  if (options.appName !== undefined) (host.context.app as { name: string }).name = options.appName
+  // The actual candidate reports `cli`; the tests that need a foreign brand
+  // override it locally and never change the global fake host.
+  ;(host.context.app as { name: string }).name = options.appName ?? "cli"
   const cleanup = await setupWatchProbe(host.context, { sqliteVersion: "3.53.4" })
   const surface = host.rpcs.find((candidate) => candidate.id === WATCH_RPC_ID)
   if (surface === undefined) throw new Error("the watch probe did not register its private RPC")
@@ -213,6 +215,8 @@ describe("W1 actual host + actual modules composition", () => {
           close: async () => undefined,
         }),
       })
+      // Local fixture only: the real candidate host reports appName `cli`.
+      ;(host.context.app as { name: string }).name = "cli"
       const cleanup = await setupWatchProbe(host.context, { sqliteVersion: "3.53.4" })
       try {
         const surface = host.rpcs.find((candidate) => candidate.id === WATCH_RPC_ID)
@@ -224,7 +228,7 @@ describe("W1 actual host + actual modules composition", () => {
           ok: true,
           version: "2.3.0-watchdog-lifecycle.1",
           directory: LOCATION,
-          runtime: { appName: "opencode", appVersion: "2.3.0-watchdog-lifecycle.1" },
+          runtime: { appName: "cli", appVersion: "2.3.0-watchdog-lifecycle.1" },
         })
         const activationID = hello["activationID"] as string
 
@@ -373,7 +377,7 @@ describe("W1 actual host + actual modules composition", () => {
         expect(diagnostics["deliverySends"]).toBe(0)
         expect(diagnostics["counts"]).toMatchObject({ snapshots: 6, permissions: 6, asks: 6 })
         expect(diagnostics["portAvailable"]).toBe(true)
-        expect(diagnostics["runtime"]).toMatchObject({ appName: "opencode", appVersion: "2.3.0-watchdog-lifecycle.1" })
+        expect(diagnostics["runtime"]).toMatchObject({ appName: "cli", appVersion: "2.3.0-watchdog-lifecycle.1" })
 
         expect(host.prompts).toEqual([])
         expect(host.generations).toEqual([])
@@ -409,7 +413,7 @@ describe("W1 actual host + actual modules composition", () => {
       expect(facts.evidence).toBeNull()
       expect(facts.evidenceMissing).toBeNull()
       expect(facts.reads).toMatchObject({ snapshots: 0, permissions: 0, asks: 0 })
-      expect(facts.runtime).toMatchObject({ appName: "opencode", appVersion: "2.3.0-watchdog-location.1" })
+      expect(facts.runtime).toMatchObject({ appName: "cli", appVersion: "2.3.0-watchdog-location.1" })
       expect(snapshotMismatchSuspected(facts)).toBe(false)
       expect(JSON.stringify(facts)).not.toContain(GOAL)
     } finally {
@@ -417,20 +421,20 @@ describe("W1 actual host + actual modules composition", () => {
     }
   })
 
-  w1("a different runtime appName is reported, not guessed away", async () => {
+  w1("the old opencode brand is not an alias for the cli candidate", async () => {
     const h = await startHarness(
-      { appVersion: "2.3.0-watchdog-lifecycle.1", appName: "not-opencode", observation: "stable" },
+      { appVersion: "2.3.0-watchdog-lifecycle.1", appName: "opencode", observation: "stable" },
       "app-name-mismatch",
     )
     try {
       const hello = record(await h.surface.call("hello"))
-      expect(subrecord(hello["runtime"])["appName"]).toBe("not-opencode")
+      expect(subrecord(hello["runtime"])["appName"]).toBe("opencode")
       const prepared = record(await h.surface.call("recovery", prepareRequest(h)))
       const facts = refusalFacts(prepared, hello["runtime"])
       expect(facts.ok).toBe(false)
       expect(facts.portAvailable).toBe(false)
       expect(facts.runtime).toMatchObject({
-        appName: "not-opencode",
+        appName: "opencode",
         appVersion: "2.3.0-watchdog-lifecycle.1",
         platform: process.platform,
         arch: process.arch,
@@ -597,6 +601,16 @@ describe("W1 actual host + actual modules composition", () => {
     expect(capture).toBeGreaterThan(0)
     expect(challenge).toBeGreaterThan(0)
     expect(capture).toBeLessThan(challenge)
+  })
+
+  test("the W1 candidate literal is the exact static four-part identity", () => {
+    expect(W1_CANDIDATE_TUPLE).toBe("cli/2.3.0-watchdog-lifecycle.1/linux/x64")
+    expect(W1_CANDIDATE_TUPLE.split("/")).toEqual([
+      "cli",
+      "2.3.0-watchdog-lifecycle.1",
+      "linux",
+      "x64",
+    ])
   })
 
   test("snapshot summaries are allowlisted and capped at two", () => {

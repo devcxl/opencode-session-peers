@@ -491,9 +491,13 @@ the production `src/index.ts`, not a production RPC and not a whitelist/tuple
 change.
 
 The candidate evidence factory receives the source literal
-`2.3.0-watchdog-lifecycle.1/linux/x64`, not an echo of the runtime. The runner
-independently checks the artifact path, SHA-256 and version; production
-`VERIFIED_OBSERVATION_TUPLES` stays empty.
+`cli/2.3.0-watchdog-lifecycle.1/linux/x64`, not an echo of the runtime. The
+source-level gate matches the exact four-part **appName/version/platform/arch**
+identity with no brand alias or normalization; the older three-part tuple
+`2.3.0-watchdog-lifecycle.1/linux/x64` is rejected. The runner independently
+checks the artifact path, SHA-256 and version; production
+`VERIFIED_OBSERVATION_TUPLES` stays empty and the frozen artifact's appName is
+not disguised as `opencode`.
 
 Run only after parent authorization:
 
@@ -533,10 +537,11 @@ session can be paused/quiesced: W1 never starts or drains a model turn.
 ### Failed candidate run and diagnostic capture
 
 The first real candidate W1 run (artifact SHA-256
-`2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`) is a
-**failed run, not a pass**. It enrolled the ordinary task, reached
-`pause.quiesced=true` with `drained=true`, and then `recovery.prepare` returned
-`ok=false`. The runner checked `challenge` before saving the refusal and threw
+`2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`, report
+`/tmp/opencode/watch64-W1-report.yH8DSn.json`) is a **failed run, not a pass**.
+It enrolled the ordinary task, reached `pause.quiesced=true` with
+`drained=true`, and then `recovery.prepare` returned `ok=false`. The runner
+checked `challenge` before saving the refusal and threw
 `prepare.challenge is not a non-empty string`, so the actual gate reason was
 masked. No production source, artifact or tuple changed; the live service digest
 stayed `fe79ebf3151c4a3fdb132d6b3193fca2`.
@@ -561,12 +566,31 @@ reports the summaries only when the evidence reason can discriminate
 `snapshot-mismatch`; otherwise the single safe evidence summary and read counts
 are enough.
 
-The three hypotheses remain open and are not to be bypassed: H1 actual
-appName/runtime tuple mismatch making the candidate port undefined; H2 fresh A/B
-boot/incarnation/revision/inbox/idle fields changing into `snapshot-mismatch`;
-H3 actual scope/permission/ask reads being unknown. The parent reruns the real
-candidate after this diagnostic patch; the failed result above is not counted as
-acceptance.
+### Confirmed runtime identity (H1)
+
+The second real candidate W1 run is also a **failed run, not a pass**; its
+diagnostic report is `/tmp/opencode/watch64-W1-diagnostic-report.K44oVt.json`.
+It shows the actual runtime `appName='cli'`, version
+`2.3.0-watchdog-lifecycle.1`, platform `linux`, arch `x64`; view and prepare
+report `portAvailable=false`, zero snapshot/permission/ask/reply reads, and
+prepare `E_WATCH_UNSUPPORTED`, while the pause itself remained a real
+`quiesced=true` / `drained=true`. The isolated server (pid 3819758 / port 42311)
+was SIGTERM-stopped with the port closed, the live service digest stayed
+`fe79ebf3151c4a3fdb132d6b3193fca2`, and the scratch
+`/tmp/opencode/opencode/watchdog-64-watch-vV5n6R` was retained.
+
+**H1 is confirmed**: the candidate host reports appName `cli`, while the earlier
+candidate gate assumed the `opencode` brand. The parent fixed its owned source
+gate in `efa6355` (`src/watch/recovery-evidence-port.ts`) to require the exact
+four-part appName/version/platform/arch identity, with no hardcoded brand, no
+alias/normalization and no runtime echo. This corrects the gate assumption; it
+does not weaken the gate, and the production whitelist remains empty. The W1
+literal is now statically `cli/2.3.0-watchdog-lifecycle.1/linux/x64`.
+
+H2 (fresh A/B boot/incarnation/revision/inbox/idle stability) and H3 (actual
+scope/permission/ask reads) have **not** been executed against the corrected
+gate, so neither is claimed stable. The parent performs the next real candidate
+run and cleanup after reviewing this checkpoint.
 
 The pure composition test requires the runtime SQLite gate (Bun 1.4.4 / SQLite
 >= 3.51.3); under older Bun it skips rather than lowering the gate. W1 does not

@@ -285,10 +285,11 @@ try {
   facts = { ...facts, runtime: runtimeFacts }
   checks.equal("hello.version", hello["version"], WATCH64_ARTIFACT.version)
   checks.equal("hello.directory", hello["directory"], layout.projectA)
-  checks.equal("hello.appName", runtimeFacts.appName, "opencode")
+  checks.equal("hello.appName", runtimeFacts.appName, "cli")
   checks.equal("hello.appVersion", runtimeFacts.appVersion, WATCH64_ARTIFACT.version)
   checks.equal("hello.platform", runtimeFacts.platform, process.platform)
   checks.equal("hello.arch", runtimeFacts.arch, process.arch)
+  checks.equal("hello.candidateTuple", W1_CANDIDATE_TUPLE, `cli/${WATCH64_ARTIFACT.version}/linux/x64`)
 
   const initiator = await api.createSession({ directory: layout.projectA, title: "W1 watch A" })
   const bystander = await api.createSession({ directory: layout.projectA, title: "W1 watch B bystander" })
