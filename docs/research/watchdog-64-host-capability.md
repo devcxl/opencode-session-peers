@@ -224,8 +224,10 @@ database.
 
 ### Not covered
 
-- form pending/clear: this probe has no public host entry that creates a form
-  without a tool turn;
+- form pending/clear and permission pending/reply: the frozen source **does**
+  expose public no-model HTTP entries (see “Public no-model host entries”); the
+  core/journal/typed runs did not exercise their pending/clear matrix. That is
+  W2, not a claim that no entry exists;
 - delivery of a real user/compaction input for a turn: the control-only move
   `deliver` row is covered by core, but a user-input `deliver` is not;
 - model-work transitions, execution `starting`/`running`/`suspended`, and retry:
@@ -447,6 +449,84 @@ This is S1 adapter/lifetime/decoder evidence only. It does not add production
 recovery wiring, a whitelist or tuple support. Returning a snapshot's forms or
 retry metadata is not proof of form clear/retry transitions, and permission asks
 or execution `starting`/`running`/`suspended` recovery remain unknown.
+
+## Public no-model host entries
+
+The frozen candidate source has public HTTP entries that create and clear real
+permission and form facts without a model turn:
+
+- session permission: `PATCH /api/session/:id` accepts `permissions`
+  (`packages/protocol/src/groups/session.ts:306-325`, handler
+  `packages/server/src/handlers/session.ts:254-257`); `POST
+  /api/session/:id/permission` creates/evaluates one
+  (`packages/protocol/src/groups/permission.ts:88-112`, handler
+  `packages/server/src/handlers/permission.ts:40-58`); list/get/reply are
+  `:114-139`/`:142-160` and handler `:60-85`. An ask rule makes the request
+  pending; reply `reject`/`once` clears it. There is no pending-delete route.
+- session form: `POST /api/session/:id/form` creates a form
+  (`packages/protocol/src/groups/session.ts:740-754`, handler
+  `packages/server/src/handlers/session.ts:650-669`); list/get/reply/cancel are
+  `:725-738`/`:756-769`/`:771-786`/`:787-801` and handler `:643-700`.
+- session-peers ask/reply are plugin storage/actions, not host API
+  (`src/host/storage.ts:45-50`, `src/actions/ask.ts:44`,
+  `src/actions/reply.ts:41`); the model-facing tool path is not a public
+  no-model host entry.
+- retry and execution `starting`/`running`/`suspended` still have no public
+  no-model producer: retry is runner-only (`runner/llm.ts:311-341`,
+  `runner/retry.ts:70`), and the session routes only prompt/synthetic/interrupt/
+  wait (`packages/protocol/src/groups/session.ts:342-361,403-421,679-695,462-471`).
+  They remain blocked for a no-model matrix.
+
+## W1 private watch-host probe
+
+`scripts/research/watchdog-64/run-watch-probe.ts` is a separate, opt-in W1
+runner. It loads a private research plugin that imports the committed
+`createHost`, `createWatchApplication`, `createWatchObserver`,
+`createCorrectionExecutor`, `createTaskStopCoordinator`, `createScopeFactReader`,
+the candidate evidence factory and `watchRecoveryRpc`. This is **actual host +
+actual modules composition** through a private entry and wiring only; it is not
+the production `src/index.ts`, not a production RPC and not a whitelist/tuple
+change.
+
+The candidate evidence factory receives the source literal
+`2.3.0-watchdog-lifecycle.1/linux/x64`, not an echo of the runtime. The runner
+independently checks the artifact path, SHA-256 and version; production
+`VERIFIED_OBSERVATION_TUPLES` stays empty.
+
+Run only after parent authorization:
+
+```sh
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
+  bun scripts/research/watchdog-64/run-watch-probe.ts
+```
+
+The private RPC is `session-peers.watchdog-64.watch-probe.v1` (not
+`SESSION_PEERS_RPC`) with minimal methods: `hello`, `enroll`,
+`pauseAndAwait`, `recovery` (view/prepare/confirm through the actual
+`watchRecoveryRpc`), `show` and `diagnostics`. Inputs are strict; safe
+responses omit goals, business text and raw errors. A nonce exists only in the
+prepare response returned to harness memory; view/confirm return null and the
+JSON report/probe/server logs do not contain it.
+
+The scenario creates isolated scratch sessions A and B; A is the ordinary alert
+task target/initiator and B is a bystander. It enrolls A, pauses through the
+actual `watch.control`, awaits the actual `TaskStopReport` and requires
+`quiesced=true`, then prepares/confirms a same-activation `resume-monitoring`
+recovery with the fresh candidate collector. It captures the actual new
+generation, the actual old-generation finalizer refusal, `observer.observationFor`
+before/after confirm, a delegates-to-actual correction-delivery count (expected
+0), and the real S1 inbox cursor/ordinal before/after. The actual recovery
+collector runs two permission rounds, two ask rounds and two snapshots per
+evidence call; with empty asks the reply count is genuinely zero, not claimed as
+a non-empty ask matrix.
+
+This checkpoint implements the runner and a real-plugin-setup composition test.
+It has **not** run the candidate watch scenario; the parent runs it. W1 does not
+cover permission/form pending-clear, real ask/reply actions, revoke-pending,
+scope/boot negative variants, retry, execution states, blocked-init abort,
+subscriber count or production recovery. The pure composition test requires the
+runtime SQLite gate (Bun 1.4.4 / SQLite >= 3.51.3); under older Bun it skips
+rather than lowering the gate.
 
 ## Known limits
 

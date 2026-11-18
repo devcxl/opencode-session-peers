@@ -1,0 +1,474 @@
+/**
+ * W1 isolated watch-host probe: actual host + actual watchdog modules.
+ *
+ * The private watch plugin is not the production entry. It imports the
+ * committed host ports and watchdog modules; this runner supplies the isolated
+ * scratch host, creates only two idle sessions, and drives the private RPC.
+ * It never prompts, generates, interrupts, steers, starts a model or restarts a
+ * live service.
+ *
+ * Requires:
+ *   TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
+ *     bun scripts/research/watchdog-64/run-watch-probe.ts
+ */
+
+import { execFileSync } from "node:child_process"
+import { randomUUID } from "node:crypto"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { join } from "node:path"
+
+import { readLiveService, MISSING } from "../../harness/isolation.ts"
+import { prepareScratch, sleep, startInstance, type InstanceHandle } from "../../harness/instance.ts"
+import { candidateLayout } from "../watchdog-61/candidate-layout.ts"
+import { defaultScratchRoot, serviceJsonPath } from "../../harness/paths.ts"
+import {
+  WATCH64_ARTIFACT,
+  artifactPathFrom,
+  confirmationIssue,
+  hashFile,
+  hashMatches,
+  normalizeVersionOutput,
+  versionIssue,
+} from "./artifact.ts"
+import { Checks } from "./checks.ts"
+import { InstanceLedger, stopOrThrow } from "./cleanup.ts"
+import { verifiedCoverage, type CoverageClaim, type CoverageGroup } from "./coverage.ts"
+import { probeEnvironment, versionEnvironment } from "./environment.ts"
+import { createHostApi } from "./host-api.ts"
+import { readProbeLog } from "./probe-log.ts"
+import { createWatchRpc, type WatchRpc } from "./watch-rpc.ts"
+import { W1_CANDIDATE_TUPLE } from "./watch-plugin/protocol.ts"
+
+const WATCH_PLUGIN_DIR = join(import.meta.dir, "watch-plugin")
+const BOOT_TIMEOUT_MS = 30_000
+const W1_GOAL = "W1 ordinary watch goal"
+
+const confirmation = confirmationIssue(process.env)
+if (confirmation !== undefined) {
+  console.error(confirmation)
+  process.exit(2)
+}
+
+const artifactChoice = artifactPathFrom(process.env)
+if ("issue" in artifactChoice) {
+  console.error(artifactChoice.issue)
+  process.exit(2)
+}
+const artifactPath = artifactChoice.path
+const artifactHash = await hashFile(artifactPath)
+if (!hashMatches(artifactHash)) {
+  console.error(`artifact sha256 ${artifactHash} does not match ${WATCH64_ARTIFACT.sha256}`)
+  process.exit(2)
+}
+let versionOutput = ""
+try {
+  versionOutput = normalizeVersionOutput(
+    execFileSync(artifactPath, ["--version"], {
+      encoding: "utf8",
+      timeout: 15_000,
+      env: versionEnvironment(process.env),
+    }),
+  )
+} catch (error) {
+  console.error(`artifact --version failed: ${error instanceof Error ? error.message : String(error)}`)
+  process.exit(2)
+}
+const versionProblem = versionIssue(versionOutput)
+if (versionProblem !== undefined) {
+  console.error(versionProblem)
+  process.exit(2)
+}
+
+const checks = new Checks()
+const claims: readonly CoverageClaim[] = [
+  {
+    name: "actual host + actual modules private composition",
+    group: "watch",
+    prefixes: ["hello.", "enroll."],
+    requires: ["hello.ok", "enroll.ok"],
+  },
+  {
+    name: "ordinary pause reached actual quiesced proof",
+    group: "watch",
+    prefixes: ["pause."],
+    requires: ["pause.quiesced"],
+  },
+  {
+    name: "candidate factory fresh evidence and typed recovery prepare/confirm",
+    group: "watch",
+    prefixes: ["recovery."],
+    requires: ["recovery.prepare", "recovery.confirm"],
+  },
+  {
+    name: "new generation, old finalizer rejection and no extra queue",
+    group: "watch",
+    prefixes: ["generation.", "queue.", "inbox."],
+    requires: ["generation.new", "queue.zero", "inbox.unchanged"],
+  },
+  {
+    name: "live service registry untouched",
+    group: "isolation",
+    prefixes: ["isolation."],
+    requires: ["isolation.liveServiceUntouched", "isolation.allServersStopped"],
+  },
+]
+const notCovered = [
+  "real ask/reply plugin actions: W1 uses the actual empty ask/reply stores",
+  "permission/form pending and clear matrix: public HTTP entries exist, but W2",
+  "retry, execution starting/running/suspended, blocked-init abort and subscriber count",
+  "revoke pending, cross-owner transfer and scope/boot negative variants",
+  "production recovery wiring, whitelist/tuple support and full #64 recovery",
+]
+
+const scratchRoot = mkdtempSync(join(ensureScratchRoot(), "watchdog-64-watch-"))
+const layout = candidateLayout(scratchRoot, "watch", WATCH64_ARTIFACT.channel)
+mkdirSync(join(layout.root, "home"), { recursive: true, mode: 0o700 })
+mkdirSync(join(layout.root, "tmp"), { recursive: true, mode: 0o700 })
+prepareScratch(layout, { plugins: [WATCH_PLUGIN_DIR] })
+const probeLogPath = join(layout.root, "watch-probe.jsonl")
+const baseEnvironment = probeEnvironment(process.env, layout.root, probeLogPath)
+const liveServicePath = serviceJsonPath()
+const liveBefore = readLiveService(liveServicePath)
+const ledger = new InstanceLedger<InstanceHandle>((handle) => handle.stop())
+
+interface SafeFacts {
+  readonly taskID: string | null
+  readonly pausedGeneration: number | null
+  readonly newGeneration: number | null
+  readonly stop: Readonly<Record<string, unknown>> | null
+  readonly prepareEvidence: Readonly<Record<string, unknown>> | null
+  readonly confirmEvidence: Readonly<Record<string, unknown>> | null
+  readonly reads: Readonly<Record<string, unknown>> | null
+  readonly oldFinalizer: Readonly<Record<string, unknown>> | null
+  readonly observerBefore: Readonly<Record<string, unknown>> | null
+  readonly observerAfter: Readonly<Record<string, unknown>> | null
+  readonly deliverySends: number | null
+}
+
+let instance: InstanceHandle | undefined
+let rpc: WatchRpc | undefined
+let scenarioError: string | null = null
+let watchCompleted = false
+let sensitiveChallenge: string | null = null
+let facts: SafeFacts = {
+  taskID: null,
+  pausedGeneration: null,
+  newGeneration: null,
+  stop: null,
+  prepareEvidence: null,
+  confirmEvidence: null,
+  reads: null,
+  oldFinalizer: null,
+  observerBefore: null,
+  observerAfter: null,
+  deliverySends: null,
+}
+let initiatorID = ""
+let bystanderID = ""
+
+const record = (value: unknown, label: string): Record<string, unknown> => {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    throw new Error(`${label} is not an object`)
+  return value as Record<string, unknown>
+}
+const string = (value: unknown, label: string): string => {
+  if (typeof value !== "string" || value.length === 0) throw new Error(`${label} is not a non-empty string`)
+  return value
+}
+const number = (value: unknown, label: string): number => {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+    throw new Error(`${label} is not a non-negative safe integer`)
+  return value
+}
+const boolean = (value: unknown, label: string): boolean => {
+  if (typeof value !== "boolean") throw new Error(`${label} is not a boolean`)
+  return value
+}
+
+try {
+  const password = `watch64-${randomUUID()}`
+  instance = await startInstance({
+    layout,
+    password,
+    opencodeBin: artifactPath,
+    bootTimeoutMs: BOOT_TIMEOUT_MS,
+    env: baseEnvironment,
+  })
+  ledger.add("phase-1", instance)
+  const api = createHostApi(instance.url, password)
+  rpc = createWatchRpc(instance.url, password, layout.projectA)
+  await api.loadLocation(layout.projectA)
+
+  const deadline = Date.now() + 15_000
+  let hello: Record<string, unknown> | undefined
+  while (Date.now() < deadline) {
+    try {
+      const candidate = record(await rpc.call("hello", {}), "hello")
+      if (candidate["ok"] === true) {
+        hello = candidate
+        break
+      }
+    } catch {
+      // The private plugin is still activating.
+    }
+    await sleep(100)
+  }
+  if (hello === undefined) throw new Error("the W1 watch plugin did not answer hello")
+  checks.add("hello.ok", true)
+  checks.equal("hello.version", hello["version"], WATCH64_ARTIFACT.version)
+  checks.equal("hello.directory", hello["directory"], layout.projectA)
+
+  const initiator = await api.createSession({ directory: layout.projectA, title: "W1 watch A" })
+  const bystander = await api.createSession({ directory: layout.projectA, title: "W1 watch B bystander" })
+  initiatorID = initiator.id
+  bystanderID = bystander.id
+  checks.add("sessions.created", initiatorID.length > 0 && bystanderID.length > 0)
+
+  const enrolled = record(
+    await rpc.call("enroll", {
+      callerSessionID: initiatorID,
+      targetSessionID: initiatorID,
+      requestID: "w1-enroll",
+      goal: W1_GOAL,
+      mode: "alert",
+    }),
+    "enroll",
+  )
+  const enrollOutcome = record(enrolled["outcome"], "enroll.outcome")
+  checks.equal("enroll.ok", boolean(enrollOutcome["ok"], "enroll.ok"), true)
+  const task = record(enrollOutcome["task"], "enroll.task")
+  const taskID = string(task["taskID"], "taskID")
+  facts = { ...facts, taskID, pausedGeneration: number(task["generation"], "generation") }
+  checks.equal("enroll.target", task["targetSessionID"], initiatorID)
+  checks.equal("enroll.state", task["watchState"], "active")
+
+  const paused = record(
+    await rpc.call("pauseAndAwait", {
+      callerSessionID: initiatorID,
+      taskID,
+      expectedVersion: number(task["version"], "version"),
+    }),
+    "pause",
+  )
+  const pauseOutcome = record(paused["outcome"], "pause.outcome")
+  checks.equal("pause.outcome", boolean(pauseOutcome["ok"], "pause.outcome"), true)
+  if (paused["stop"] === null) {
+    checks.fail("pause.quiesced", "no actual TaskStopReport")
+    throw new Error("pause did not produce a TaskStopReport")
+  }
+  const stop = record(paused["stop"], "pause.stop")
+  facts = { ...facts, stop }
+  checks.equal("pause.barrier", stop["barrier"], "stored")
+  checks.equal("pause.drained", boolean(stop["drained"], "pause.drained"), true)
+  checks.equal("pause.timedOut", boolean(stop["timedOut"], "pause.timedOut"), false)
+  checks.equal("pause.quiesced", boolean(stop["quiesced"], "pause.quiesced"), true)
+  const pausedTask = record(pauseOutcome["task"], "pause.task")
+  facts = { ...facts, pausedGeneration: number(pausedTask["generation"], "paused.generation") }
+
+  const viewed = record(
+    await rpc.call("recovery", {
+      operation: "view",
+      sessionID: initiatorID,
+      taskID,
+      mode: "alert",
+      intent: "resume-monitoring",
+    }),
+    "view",
+  )
+  checks.equal("recovery.view", boolean(record(viewed["payload"], "view.payload")["ok"], "view.ok"), true)
+  checks.equal("recovery.view.challenge", viewed["challenge"], null)
+
+  const prepared = record(
+    await rpc.call("recovery", {
+      operation: "prepare",
+      sessionID: initiatorID,
+      taskID,
+      mode: "alert",
+      intent: "resume-monitoring",
+      expectedVersion: number(pausedTask["version"], "paused.version"),
+    }),
+    "prepare",
+  )
+  const preparePayload = record(prepared["payload"], "prepare.payload")
+  checks.equal("recovery.prepare", boolean(preparePayload["ok"], "prepare.ok"), true)
+  const challenge = string(prepared["challenge"], "prepare.challenge")
+  const termsDigest = string(prepared["termsDigest"], "prepare.termsDigest")
+  sensitiveChallenge = challenge
+  checks.add("recovery.prepare.challenge", challenge.length > 0)
+  checks.add("recovery.prepare.terms", termsDigest.length > 0)
+  const prepareEvidence = prepared["evidence"] === null ? null : record(prepared["evidence"], "prepare.evidence")
+  facts = { ...facts, prepareEvidence }
+  checks.equal("recovery.prepare.evidence", prepareEvidence?.["kind"], "stable")
+  const prepareReads = record(prepared["reads"], "prepare.reads")
+  checks.equal("recovery.prepare.snapshots", prepareReads["snapshots"], 2)
+  checks.equal("recovery.prepare.permissions", prepareReads["permissions"], 2)
+  checks.equal("recovery.prepare.asks", prepareReads["asks"], 2)
+
+  const preparedTask = record(preparePayload["task"], "prepare.task")
+  const confirmed = record(
+    await rpc.call("recovery", {
+      operation: "confirm",
+      sessionID: initiatorID,
+      taskID,
+      mode: "alert",
+      intent: "resume-monitoring",
+      expectedVersion: number(preparedTask["version"], "prepare.version"),
+      challenge,
+      termsDigest,
+    }),
+    "confirm",
+  )
+  const confirmPayload = record(confirmed["payload"], "confirm.payload")
+  checks.equal("recovery.confirm", boolean(confirmPayload["ok"], "confirm.ok"), true)
+  checks.equal("recovery.confirm.challenge", confirmed["challenge"], null)
+  checks.equal("recovery.confirm.terms", confirmed["termsDigest"], null)
+  const confirmTask = record(confirmPayload["task"], "confirm.task")
+  const newGeneration = number(confirmTask["generation"], "new.generation")
+  facts = { ...facts, newGeneration }
+  checks.add("generation.new", newGeneration > number(pausedTask["generation"], "paused.generation"))
+  checks.equal("generation.state", confirmTask["watchState"], "active")
+  const confirmEvidence = confirmed["evidence"] === null ? null : record(confirmed["evidence"], "confirm.evidence")
+  facts = { ...facts, confirmEvidence }
+  checks.equal("recovery.confirm.evidence", confirmEvidence?.["kind"], "stable")
+  checks.equal("inbox.unchanged", confirmEvidence?.["inboxCursor"] === prepareEvidence?.["inboxCursor"] && confirmEvidence?.["inboxOrdinal"] === prepareEvidence?.["inboxOrdinal"], true)
+  const oldFinalizer = confirmed["oldFinalizer"] === null ? null : record(confirmed["oldFinalizer"], "oldFinalizer")
+  facts = { ...facts, oldFinalizer }
+  checks.equal("oldFinalizer.rejected", oldFinalizer?.["quiesced"], false)
+  checks.add("oldFinalizer.reason", typeof oldFinalizer?.["reason"] === "string" && String(oldFinalizer["reason"]).length > 0)
+  facts = {
+    ...facts,
+    reads: record(confirmed["reads"], "confirm.reads"),
+    observerBefore: confirmed["observerBefore"] === null ? null : record(confirmed["observerBefore"], "observerBefore"),
+    observerAfter: confirmed["observerAfter"] === null ? null : record(confirmed["observerAfter"], "observerAfter"),
+  }
+
+  const diagnostics = record(await rpc.call("diagnostics", {}), "diagnostics")
+  const deliverySends = number(diagnostics["deliverySends"], "deliverySends")
+  facts = { ...facts, deliverySends }
+  checks.equal("queue.zero", deliverySends, 0)
+  checks.equal("diagnostics.snapshots", record(diagnostics["counts"], "counts")["snapshots"], 6)
+  checks.equal("diagnostics.permissions", record(diagnostics["counts"], "counts")["permissions"], 6)
+  checks.equal("diagnostics.asks", record(diagnostics["counts"], "counts")["asks"], 6)
+
+  const inboxBefore = await api.inbox(initiatorID)
+  const bystanderShow = record(await rpc.call("show", { sessionID: bystanderID }), "show.bystander")
+  const bystanderOutcome = record(bystanderShow["outcome"], "show.bystander.outcome")
+  checks.equal("bystander.noTask", bystanderOutcome["task"], null)
+  checks.equal("inbox.empty", inboxBefore, [])
+
+  const logText = readFileSync(probeLogPath, "utf8")
+  checks.equal("log.noGoal", logText.includes(W1_GOAL), false)
+  checks.equal("log.noChallenge", logText.includes(challenge), false)
+
+  watchCompleted = true
+  await stopOrThrow(ledger, instance, "phase-1")
+  instance = undefined
+} catch (error) {
+  scenarioError = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+  checks.add("scenario.completed", false, scenarioError)
+} finally {
+  const finalCleanup = await ledger.stopUnconfirmed()
+  instance = undefined
+  if (!finalCleanup.confirmed) {
+    scenarioError ??= "the W1 server did not stop"
+    checks.add("isolation.cleanupConfirmed", false)
+  } else {
+    checks.add("isolation.cleanupConfirmed", true)
+  }
+}
+
+const serverRecords = ledger.records.map((entry) => ({
+  phase: entry.phase,
+  pid: entry.handle.pid,
+  port: entry.handle.port,
+  stopped: entry.last?.stopped ?? false,
+  portClosed: entry.last?.portClosed ?? false,
+  observed: entry.last?.observed ?? "not stopped",
+  attempts: entry.attempts,
+  confirmed: entry.state === "stopped",
+}))
+const liveAfter = readLiveService(liveServicePath)
+const liveUntouched = liveBefore.digest === liveAfter.digest
+for (const server of serverRecords)
+  checks.add(`isolation.stop.${server.phase}`, server.confirmed, server.observed)
+checks.add("isolation.liveServiceUntouched", liveUntouched, {
+  before: liveBefore.digest,
+  after: liveAfter.digest,
+})
+checks.add("isolation.allServersStopped", ledger.unconfirmed.length === 0)
+try {
+  const serverLog = readFileSync(layout.serverLog, "utf8")
+  checks.add("log.serverNoChallenge", sensitiveChallenge === null || !serverLog.includes(sensitiveChallenge))
+} catch {
+  checks.add("log.serverNoChallenge", false, "server log unreadable")
+}
+const cleanupEntries = readProbeLog(probeLogPath).filter((entry) => entry.kind === "cleanup")
+checks.add("watch.cleanup", cleanupEntries.length > 0, cleanupEntries.length)
+let cleanupLog = ""
+try {
+  cleanupLog = readFileSync(probeLogPath, "utf8")
+} catch {
+  cleanupLog = ""
+}
+checks.add(
+  "watch.cleanup.drained",
+  cleanupLog.includes('"kind":"cleanup"') && cleanupLog.includes('"outcome":"drained"'),
+)
+const completedGroups = new Set<CoverageGroup>(["isolation"])
+if (watchCompleted) completedGroups.add("watch")
+const failed = checks.failed
+const ok = failed.length === 0 && scenarioError === null
+const keepScratch = process.env["WATCH64_KEEP_SCRATCH"] === "1"
+const retained = keepScratch || !ok
+const verified = verifiedCoverage(claims, completedGroups, checks.entries)
+
+const report = {
+  ok,
+  failure: scenarioError ?? (failed.length === 0 ? null : `failed checks: ${failed.map((entry) => entry.name).join(", ")}`),
+  guard: { confirmation: true, composition: "actual-host-actual-modules-private" },
+  artifact: {
+    path: artifactPath,
+    sha256: artifactHash,
+    versionOutput,
+    version: WATCH64_ARTIFACT.version,
+    channel: WATCH64_ARTIFACT.channel,
+    candidateTuple: W1_CANDIDATE_TUPLE,
+  },
+  isolation: {
+    liveServiceDigestBefore: liveBefore.digest,
+    liveServiceDigestAfter: liveAfter.digest,
+    liveServiceUntouched: liveUntouched,
+    serviceJsonState: liveBefore.digest === MISSING ? "missing" : "present",
+    servers: serverRecords,
+  },
+  resources: {
+    scratchRoot,
+    database: layout.database,
+    probeLog: probeLogPath,
+    serverLog: layout.serverLog,
+    retained,
+  },
+  sessions: { initiator: initiatorID, bystander: bystanderID },
+  checks: checks.entries,
+  failed: failed.map((entry) => entry.name),
+  coverage: { planned: claims.map((claim) => claim.name), verified, notCovered },
+  manifest: {
+    productionEntry: false,
+    productionWhitelist: false,
+    productionTuple: false,
+    promptAdmission: "none",
+    modelRequestMeasured: false,
+    externalModelEndpointMeasured: false,
+  },
+  facts,
+  scenarioError,
+}
+console.log(JSON.stringify(report, null, 2))
+if (!ok) process.exitCode = 1
+if (!retained) rmSync(scratchRoot, { recursive: true, force: true })
+
+function ensureScratchRoot(): string {
+  const root = defaultScratchRoot()
+  mkdirSync(root, { recursive: true, mode: 0o700 })
+  return root
+}
