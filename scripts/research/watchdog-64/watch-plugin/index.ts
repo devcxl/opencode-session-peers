@@ -477,7 +477,7 @@ function safeDelegationView(view: WatchDelegationViewPayload): SafeDelegationVie
 
 interface PendingDelegatedReview {
   readonly available: boolean
-  readonly pendingReview: boolean
+  readonly pendingReview: boolean | null
   readonly expiresAt: number | null
   readonly ownerActivation: string | null
   readonly parentTaskID: string | null
@@ -492,7 +492,7 @@ interface PendingDelegatedReview {
 
 const emptyDelegatedReview = (available: boolean): PendingDelegatedReview => ({
   available,
-  pendingReview: false,
+  pendingReview: available ? false : null,
   expiresAt: null,
   ownerActivation: null,
   parentTaskID: null,
@@ -556,6 +556,15 @@ function readPendingDelegatedReview(path: string, taskID: string): PendingDelega
   }
 }
 
+const emptyChildBinding = (): ChildBindingRead => ({
+  available: false,
+  watchState: null,
+  taskState: null,
+  version: null,
+  generation: null,
+  attemptsUsed: null,
+})
+
 interface ChildBindingRead {
   readonly available: boolean
   readonly watchState: string | null
@@ -577,16 +586,7 @@ function readChildBinding(path: string, taskID: string): ChildBindingRead {
          FROM watch_tasks WHERE task_id = ?`,
       )
       .get(taskID) as Record<string, unknown> | null
-    if (row === null) {
-      return {
-        available: false,
-        watchState: null,
-        taskState: null,
-        version: null,
-        generation: null,
-        attemptsUsed: null,
-      }
-    }
+    if (row === null) return emptyChildBinding()
     return {
       available: true,
       watchState: safeString(row["watch_state"]),
@@ -596,14 +596,7 @@ function readChildBinding(path: string, taskID: string): ChildBindingRead {
       attemptsUsed: safeInteger(row["attempts_used"]),
     }
   } catch {
-    return {
-      available: false,
-      watchState: null,
-      taskState: null,
-      version: null,
-      generation: null,
-      attemptsUsed: null,
-    }
+    return emptyChildBinding()
   } finally {
     try {
       database?.close()
@@ -1466,7 +1459,39 @@ export async function setupWatchProbe(
           const parentTaskID = requiredString(source, "parentTaskID")
           const childTaskID = requiredString(source, "childTaskID")
           const view = await watch.delegationView({ sessionID, parentTaskID })
-          const child = view.children.find((entry) => entry.taskID === childTaskID)?.task ?? null
+          const childEntry = view.children.find((entry) => entry.taskID === childTaskID)
+          // The delegation view is the visibility boundary. Do not touch the
+          // ledger for a caller/parent/child the view does not show.
+          if (!view.ok || view.parentTaskID !== parentTaskID || childEntry === undefined) {
+            log({
+              kind: "watch-op",
+              op: "inspect-child",
+              ok: false,
+              taskID: childTaskID,
+              pendingReview: null,
+            })
+            return {
+              ok: true,
+              view: null,
+              child: null,
+              binding: emptyChildBinding(),
+              inspection: {
+                available: false,
+                pendingReview: null,
+                expiresAt: null,
+                ownerMatches: null,
+                parentTaskID: null,
+                childTaskID: null,
+                sourceGrantID: null,
+                sourceGrantVersion: null,
+                sourceGrantMode: null,
+                intent: null,
+                hostInboxOrdinal: null,
+                hostRevision: null,
+              },
+            }
+          }
+          const child = childEntry.task
           const pending = readPendingDelegatedReview(ledgerPath, childTaskID)
           const binding = readChildBinding(ledgerPath, childTaskID)
           const pendingReview = pending.available ? pending.pendingReview : null
@@ -1477,7 +1502,7 @@ export async function setupWatchProbe(
           log({
             kind: "watch-op",
             op: "inspect-child",
-            ok: view.ok,
+            ok: true,
             taskID: childTaskID,
             pendingReview,
           })

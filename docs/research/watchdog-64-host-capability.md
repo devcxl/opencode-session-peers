@@ -781,22 +781,41 @@ delegation and child-recovery previews return a nonce only from prepare; view
 and confirm return null. The private `show`/`inspect` path is not used to read a
 delegated child, because the actual view redacts it for the parent.
 
-`inspectChild` opens its own short-lived read-only SQLite connections to the
-watch ledger (500 ms busy timeout, closed in `finally`). It reads the
-unconsumed `watch_delegated_recovery_challenges` row and the child task's
-`watch_state/task_state/version/generation/attempts_used`, plus the actual
-delegation view. It returns parent/source/child bindings, intent and the stored
-host ordinal/revision; never the nonce, terms, goal or raw rows. An unavailable
-read leaves `pendingReview` null, not false. The child task itself is read from
-the authorized delegation view, not from `show`.
+`inspectChild` first requires the actual delegation view to be `ok`, to name
+the requested parent task, and to contain an entry for the requested child. A
+wrong caller or a foreign parent task is rejected **before any ledger query**
+with `inspection.available=false`/`binding.available=false` and no view, child,
+source-grant id or pending bit. A legitimately visible parent whose source was
+revoked still sees its own child entry and safe binding; visibility requires the
+child entry, not `authorized=true`.
 
-Every child-recovery call is pinned to two available snapshots, two permission
-rounds and two ask rounds; the runner records the actual revision/ordinal and
-inbox counts and fails on unknown or missing snapshots instead of treating them
-as empty. Every delegation and child-recovery prepare nonce is kept in an
-in-memory set and scanned literally in the probe log, server log and serialized
-report; accidental report output is redacted and marked failed. Task pause uses
-the actual closed/drained/timeout facts; unknown cannot become quiesced.
+After that visibility gate it opens its own short-lived read-only SQLite
+connections to the watch ledger (500 ms busy timeout, closed in `finally`). It
+reads the unconsumed `watch_delegated_recovery_challenges` row and the child
+task's `watch_state/task_state/version/generation/attempts_used`, plus the
+actual delegation view. It returns parent/source/child bindings, intent and the
+stored host ordinal/revision; never the nonce, terms, goal or raw rows. An
+unavailable read leaves `pendingReview` null, not false. The child task itself
+is read from the delegation view, not from `show`.
+
+The minimal child chain must have exactly three actual calls (view, prepare,
+confirm), each with two available snapshots, two permission rounds and two ask
+rounds; every snapshot must name the actual child session and have an empty
+inbox item list. An early failure with fewer calls is not a vacuous pass. The
+runner records the actual revision/ordinal and inbox counts. Every delegation
+and child-recovery prepare nonce is kept in an in-memory set and scanned
+literally in the probe log, server log and serialized report; accidental report
+output is redacted and marked failed. Delegation prepare/confirm ok and typed
+failure facts are captured before any nonce access, so a refusal keeps its code
+in the report. View and confirm are explicitly checked to carry no nonce. Task
+pause uses the actual closed/drained/timeout facts; unknown cannot become
+quiesced.
+
+The parent and source are compared as full **safe projections** before/after:
+the parent task projection covers task identity, version, generation, watch and
+task state and attempts; the grant projection covers grant/parent bindings,
+mode, state, version, generation, target and both scope fields. This is not a
+whole-database-row comparison.
 
 Run only after parent authorization:
 
@@ -806,11 +825,14 @@ TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
 ```
 
 This is an offline checkpoint: the payload and actual-module composition tests
-use the fake host transport. No real W3 run is recorded yet; the parent performs
-it. W3 does not cover parent cascade/S4b, limited correction, cross-owner
-transfer, sibling child matrices, a running child stop, permission/form pending
-on the child, or production entry/whitelist support. The production observation
-tuple list remains empty.
+use the fake host transport. The negative fixtures include a non-direct child
+row (the fake child's `parentID` is not the parent session), which the actual
+delegation gate refuses before any child task or queue exists, plus wrong-caller
+and stale-parent-version refusals and a real source revoke. No real W3 run is
+recorded yet; the parent performs it. W3 does not cover parent cascade/S4b,
+limited correction, cross-owner transfer, sibling child matrices, a running
+child stop, permission/form pending on the child, or production entry/whitelist
+support. The production observation tuple list remains empty.
 
 ## Known limits
 

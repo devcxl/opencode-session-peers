@@ -10,6 +10,7 @@
 
 import { afterAll, describe, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
+import { spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -99,13 +100,20 @@ function setState(name: string): void {
   process.env[PROBE_LOG_ENV] = join(scratch, `${name}.jsonl`)
 }
 
-async function startHarness(name: string) {
+async function startHarness(
+  name: string,
+  options: { readonly childParentID?: string | null } = {},
+) {
   setState(name)
+  const childSession =
+    options.childParentID === null
+      ? { id: CHILD }
+      : { id: CHILD, parentID: options.childParentID ?? PARENT }
   const host = fakeHost({
     appVersion: "2.3.0-watchdog-lifecycle.1",
     now: 1_000_000,
     location: LOCATION,
-    sessions: [{ id: PARENT }, { id: CHILD, parentID: PARENT }],
+    sessions: [{ id: PARENT }, childSession],
     observation: async (input) => ({ snapshot: snapshot(input.sessionID), close: async () => undefined }),
   })
   ;(host.context.app as { name: string }).name = "cli"
@@ -297,6 +305,40 @@ describe("W3 actual-module child composition", () => {
       })
       expect(paused.task.watchState).toBe("paused")
 
+      // inspectChild is gated by the actual delegation view: an incorrect
+      // caller or parent gets no child binding, source grant or pending bit.
+      const wrongCallerInspectResponse = record(
+        await h.surface.call("inspectChild", {
+          sessionID: CHILD,
+          parentTaskID: h.parentTask.taskID,
+          childTaskID: delegated.task.taskID,
+        }),
+      )
+      const wrongCallerInspect = captureChildInspection(wrongCallerInspectResponse)
+      expect(wrongCallerInspectResponse["view"]).toBeNull()
+      expect(wrongCallerInspect).toMatchObject({
+        available: false,
+        pendingReview: null,
+        ownerMatches: null,
+        sourceGrantID: null,
+      })
+      expect(wrongCallerInspect.binding.available).toBe(false)
+      const foreignInspectResponse = record(
+        await h.surface.call("inspectChild", {
+          sessionID: PARENT,
+          parentTaskID: "tsk_w3_foreign",
+          childTaskID: delegated.task.taskID,
+        }),
+      )
+      const foreignInspect = captureChildInspection(foreignInspectResponse)
+      expect(foreignInspectResponse["view"]).toBeNull()
+      expect(foreignInspect).toMatchObject({
+        available: false,
+        pendingReview: null,
+        sourceGrantID: null,
+      })
+      expect(foreignInspect.binding.available).toBe(false)
+
       // Wrong caller is refused before any challenge is issued.
       const wrongCaller = record(
         await h.surface.call(
@@ -365,6 +407,20 @@ describe("W3 actual-module child composition", () => {
       const termsDigest = preparedChild["termsDigest"] as string
       expect(challenge.length).toBeGreaterThan(0)
       expect(termsDigest.length).toBeGreaterThan(0)
+
+      // Even with a real prepared challenge, a wrong caller sees no pending
+      // bit, source grant id or child binding.
+      const wrongCallerAfterPrepare = captureChildInspection(
+        await h.surface.call("inspectChild", {
+          sessionID: CHILD,
+          parentTaskID: h.parentTask.taskID,
+          childTaskID: delegated.task.taskID,
+        }),
+      )
+      expect(wrongCallerAfterPrepare.available).toBe(false)
+      expect(wrongCallerAfterPrepare.pendingReview).toBeNull()
+      expect(wrongCallerAfterPrepare.sourceGrantID).toBeNull()
+      expect(wrongCallerAfterPrepare.binding.available).toBe(false)
 
       const inspection = captureChildInspection(
         await h.surface.call("inspectChild", {
@@ -475,6 +531,40 @@ describe("W3 actual-module child composition", () => {
     }
   })
 
+  w3("a non-direct child is refused by the actual delegation gate", async () => {
+    const h = await startHarness("foreign-child", { childParentID: "ses_w3_foreign" })
+    try {
+      const prepared = await prepareDelegation(h.surface, h.parentTask)
+      expect(prepared.response["delegationOk"]).toBe(false)
+      expect(prepared.response["challenge"]).toBeNull()
+      expect(String(subrecord(prepared.response["failure"])["code"]).length).toBeGreaterThan(0)
+      const view = record(
+        await h.surface.call("delegation", {
+          operation: "view",
+          sessionID: PARENT,
+          parentTaskID: h.parentTask.taskID,
+        }),
+      )
+      const viewPayload = subrecord(view["view"])
+      expect((viewPayload["children"] as readonly unknown[]).length).toBe(0)
+      const diagnostics = record(await h.surface.call("diagnostics", {}))
+      expect(diagnostics["deliverySends"]).toBe(0)
+    } finally {
+      await h.cleanup()
+    }
+  })
+
+  test("the W3 runner refuses to start without confirmation", () => {
+    const runner = join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "run-child-probe.ts")
+    const result = spawnSync(process.execPath, [runner], {
+      encoding: "utf8",
+      timeout: 15_000,
+      env: { ...process.env, WATCH64_PROBE_CONFIRM: "" },
+    })
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain("WATCH64_PROBE_CONFIRM")
+  })
+
   w3("revoking the source grant refuses the prepared child confirm", async () => {
     const h = await startHarness("source-revoke")
     try {
@@ -525,15 +615,21 @@ describe("W3 actual-module child composition", () => {
       )
       expect(subrecord(refused["payload"])["ok"]).toBe(false)
       expect(refused["challenge"]).toBeNull()
-      const inspection = captureChildInspection(
+      const inspectionResponse = record(
         await h.surface.call("inspectChild", {
           sessionID: PARENT,
           parentTaskID: h.parentTask.taskID,
           childTaskID: delegated.task.taskID,
         }),
       )
+      const inspection = captureChildInspection(inspectionResponse)
+      expect(inspection.available).toBe(true)
       expect(inspection.pendingReview).toBe(true)
       expect(inspection.binding.available).toBe(true)
+      const revokedView = subrecord(inspectionResponse["view"])
+      const revokedGrant = subrecord((revokedView["grants"] as readonly unknown[])[0])
+      expect(revokedGrant["state"]).toBe("revoked")
+      expect((revokedView["children"] as readonly unknown[]).length).toBe(1)
       expect(inspection.binding.watchState).toBe("paused")
       expect(inspection.binding.generation).toBe(delegated.task.generation)
       const diagnostics = record(await h.surface.call("diagnostics", {}))

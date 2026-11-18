@@ -197,6 +197,19 @@ interface CallReport {
   readonly snapshots: readonly SafeSnapshotSummary[]
 }
 
+interface DelegationCallFacts {
+  readonly operation: string
+  readonly ok: boolean
+  readonly failure: { readonly code: string; readonly reason: string } | null
+  readonly grant: Record<string, unknown> | null
+  readonly task: SafeWaitTask | null
+  readonly review: {
+    readonly deploymentRequired: boolean
+    readonly derivesCorrectionGrant: boolean
+  } | null
+  readonly challengePresent: boolean
+}
+
 let instance: InstanceHandle | undefined
 let rpc: WatchRpc | undefined
 let api: HostApi | undefined
@@ -222,6 +235,8 @@ const observed: {
   childSessionID: string | null
   parentTaskID: string | null
   childTaskID: string | null
+  delegationPrepare: DelegationCallFacts | null
+  delegationConfirm: DelegationCallFacts | null
 } = {
   parentBefore: null,
   parentAfter: null,
@@ -237,6 +252,8 @@ const observed: {
   childSessionID: null,
   parentTaskID: null,
   childTaskID: null,
+  delegationPrepare: null,
+  delegationConfirm: null,
 }
 
 const record = (value: unknown, label: string): Record<string, unknown> => {
@@ -281,6 +298,42 @@ function factsOf(value: unknown, phase: string): CallReport {
   }
 }
 
+function delegationCallFacts(
+  response: Record<string, unknown>,
+  operation: string,
+): DelegationCallFacts {
+  const failure = isRecord(response["failure"]) ? response["failure"] : null
+  const review = isRecord(response["review"]) ? response["review"] : null
+  return {
+    operation,
+    ok: response["delegationOk"] === true,
+    failure:
+      failure === null
+        ? null
+        : {
+            code: typeof failure["code"] === "string" ? failure["code"] : "",
+            reason: typeof failure["reason"] === "string" ? failure["reason"] : "",
+          },
+    grant: isRecord(response["grant"]) ? response["grant"] : null,
+    task: safeTask(response["task"]),
+    review:
+      review === null
+        ? null
+        : {
+            deploymentRequired: review["deploymentRequired"] === true,
+            derivesCorrectionGrant: review["derivesCorrectionGrant"] === true,
+          },
+    challengePresent: isRecord(response["challenge"]),
+  }
+}
+
+function recoveryFailureCode(value: unknown): string {
+  const payload = isRecord(value) ? value : null
+  const failure = payload !== null && isRecord(payload["failure"]) ? payload["failure"] : null
+  const code = failure !== null && typeof failure["code"] === "string" ? failure["code"] : null
+  return code ?? "reason-unrecorded"
+}
+
 function challengeOf(value: unknown): Record<string, unknown> | null {
   return isRecord(value) && isRecord(value["challenge"]) ? value["challenge"] : null
 }
@@ -295,13 +348,16 @@ async function showTask(sessionID: string, taskID: string): Promise<SafeWaitTask
   return safeTask(record(response["outcome"], "show.outcome")["task"])
 }
 
-async function delegationView(sessionID: string, parentTaskID: string): Promise<Record<string, unknown>> {
-  if (rpc === undefined) return {}
+async function delegationView(
+  sessionID: string,
+  parentTaskID: string,
+): Promise<{ readonly response: Record<string, unknown>; readonly view: Record<string, unknown> }> {
+  if (rpc === undefined) return { response: {}, view: {} }
   const response = record(
     await rpc.call("delegation", { operation: "view", sessionID, parentTaskID }),
     "delegation-view",
   )
-  return isRecord(response["view"]) ? response["view"] : {}
+  return { response, view: isRecord(response["view"]) ? response["view"] : {} }
 }
 
 function grantFacts(view: Record<string, unknown>): Record<string, unknown> | null {
@@ -407,9 +463,15 @@ try {
     }),
     "delegation-prepare",
   )
-  checks.equal("delegation.prepare", delegationPrepare["delegationOk"], true)
+  const prepareFacts = delegationCallFacts(delegationPrepare, "prepare")
+  observed.delegationPrepare = prepareFacts
+  checks.equal("delegation.prepare", prepareFacts.ok, true)
+  if (!prepareFacts.ok) {
+    throw new Error(`delegation.prepare refused: ${prepareFacts.failure?.code ?? "reason-unrecorded"}`)
+  }
   const delegationChallenge = challengeOf(delegationPrepare)
   if (delegationChallenge === null) throw new Error("delegation prepare returned no challenge")
+  checks.add("delegation.prepareChallenge", true)
   const delegationNonce = string(delegationChallenge["challenge"], "delegation.challenge")
   nonces.add(delegationNonce)
   const delegationFacts: DelegationChallengeFacts = {
@@ -443,7 +505,13 @@ try {
     }),
     "delegation-confirm",
   )
-  checks.equal("delegation.confirm", delegationConfirm["delegationOk"], true)
+  const confirmFacts = delegationCallFacts(delegationConfirm, "confirm")
+  observed.delegationConfirm = confirmFacts
+  checks.equal("delegation.confirm", confirmFacts.ok, true)
+  if (!confirmFacts.ok) {
+    throw new Error(`delegation.confirm refused: ${confirmFacts.failure?.code ?? "reason-unrecorded"}`)
+  }
+  checks.add("delegation.confirmNoChallenge", challengeOf(delegationConfirm) === null)
   const grant = isRecord(delegationConfirm["grant"]) ? delegationConfirm["grant"] : null
   checks.equal("delegation.grant", grant?.["state"], "granted")
   checks.equal("delegation.grant.target", grant?.["targetSessionID"], childSession.id)
@@ -484,7 +552,8 @@ try {
   }
   observed.childSessionID = child.sessionID
   observed.childTaskID = child.taskID
-  const parentBeforeView = await delegationView(parent.sessionID, parent.taskID)
+  const parentViewCall = await delegationView(parent.sessionID, parent.taskID)
+  const parentBeforeView = parentViewCall.view
   const parentBefore = await showTask(parent.sessionID, parent.taskID)
   const grantBefore = grantFacts(parentBeforeView)
   const childBeforeView = childFromView(parentBeforeView, child.taskID)
@@ -509,7 +578,8 @@ try {
   checks.equal("child.pause.drained", stop?.["drained"], true)
   checks.equal("child.pause.timedOut", stop?.["timedOut"], false)
   checks.equal("child.pause.barrier", stop?.["barrier"], "stored")
-  const pausedView = await delegationView(parent.sessionID, parent.taskID)
+  const pausedViewCall = await delegationView(parent.sessionID, parent.taskID)
+  const pausedView = pausedViewCall.view
   const pausedChild = childFromView(pausedView, child.taskID)
   if (pausedChild === null) throw new Error("child pause returned no view")
   checks.equal("child.pause.state", pausedChild.watchState, "paused")
@@ -530,6 +600,10 @@ try {
   calls.push(factsOf(childView, "view"))
   const childViewPayload = record(childView["payload"], "child.view.payload")
   checks.equal("child.recovery.view", childViewPayload["ok"], true)
+  if (childViewPayload["ok"] !== true) {
+    throw new Error(`child recovery view refused: ${recoveryFailureCode(childViewPayload)}`)
+  }
+  checks.add("child.recovery.viewNoChallenge", childView["challenge"] === null)
   checks.equal("child.recovery.view.branch", record(childViewPayload["review"], "view.review")["branch"], "child-rebind")
   checks.equal("child.recovery.view.parent", record(childViewPayload["review"], "view.review")["parentTaskID"], parent.taskID)
   checks.equal("child.recovery.view.child", record(childViewPayload["review"], "view.review")["childTaskID"], child.taskID)
@@ -550,6 +624,9 @@ try {
   calls.push(factsOf(childPrepare, "prepare"))
   const childPreparePayload = record(childPrepare["payload"], "child.prepare.payload")
   checks.equal("child.recovery.prepare", childPreparePayload["ok"], true)
+  if (childPreparePayload["ok"] !== true) {
+    throw new Error(`child recovery prepare refused: ${recoveryFailureCode(childPreparePayload)}`)
+  }
   const childChallenge = string(childPrepare["challenge"], "child.challenge")
   const childTerms = string(childPrepare["termsDigest"], "child.termsDigest")
   nonces.add(childChallenge)
@@ -599,6 +676,10 @@ try {
   calls.push(factsOf(childConfirm, "confirm"))
   const childConfirmPayload = record(childConfirm["payload"], "child.confirm.payload")
   checks.equal("child.recovery.confirm", childConfirmPayload["ok"], true)
+  if (childConfirmPayload["ok"] !== true) {
+    throw new Error(`child recovery confirm refused: ${recoveryFailureCode(childConfirmPayload)}`)
+  }
+  checks.add("child.recovery.confirmNoChallenge", childConfirm["challenge"] === null)
   const confirmedChild = taskOf(childConfirm)
   if (confirmedChild === null) throw new Error("child confirm returned no task")
   const confirmedRaw = record(childConfirmPayload["task"], "child.confirm.task")
@@ -643,19 +724,18 @@ try {
 
   // 7. Parent, source and sibling facts must not change.
   const parentAfter = await showTask(parent.sessionID, parent.taskID)
-  const parentAfterView = await delegationView(parent.sessionID, parent.taskID)
+  const parentAfterViewCall = await delegationView(parent.sessionID, parent.taskID)
+  const parentAfterView = parentAfterViewCall.view
   const grantAfter = grantFacts(parentAfterView)
-  checks.equal("parent.unchanged", binding(parentAfter), binding(parentBefore))
+  checks.add(
+    "delegation.viewNoChallenge",
+    [parentViewCall, pausedViewCall, parentAfterViewCall].every(
+      (call) => call.response["challenge"] === null,
+    ),
+  )
+  checks.equal("parent.unchanged", JSON.stringify(parentAfter), JSON.stringify(parentBefore))
   checks.equal("parent.active", parentAfter?.watchState, "active")
-  const grantSame =
-    grantBefore !== null &&
-    grantAfter !== null &&
-    grantBefore["grantID"] === grantAfter["grantID"] &&
-    grantBefore["version"] === grantAfter["version"] &&
-    grantBefore["state"] === "granted" &&
-    grantAfter["state"] === "granted" &&
-    grantBefore["targetSessionID"] === grantAfter["targetSessionID"]
-  checks.equal("source.unchanged", grantSame, true)
+  checks.equal("source.unchanged", JSON.stringify(grantAfter), JSON.stringify(grantBefore))
   const childrenAfter = childrenFacts(parentAfterView)
   checks.equal("siblings.none", childrenAfter.length, 1)
   checks.equal("child.recovery.parentUnchanged", parentAfter?.generation, parent.generation)
@@ -724,26 +804,39 @@ try {
 } catch {
   checks.add("log.serverNoNonce", false, "server log unreadable")
 }
-const perCallReads = calls.every(
-  (call) =>
-    call.facts.reads.snapshots === 2 &&
-    call.facts.reads.permissions === 2 &&
-    call.facts.reads.asks === 2,
-)
+const expectedChildCalls = 3
+const childCallCount = calls.length === expectedChildCalls
+checks.add("child.recovery.callCount", childCallCount, calls.length)
+const perCallReads =
+  childCallCount &&
+  calls.every(
+    (call) =>
+      call.facts.reads.snapshots === 2 &&
+      call.facts.reads.permissions === 2 &&
+      call.facts.reads.asks === 2,
+  )
 checks.add("reads.perCall222", perCallReads)
-const noInboxItems = calls.every(
-  (call) =>
-    call.snapshots.length === 2 &&
-    call.snapshots.every(
-      (snapshot) => snapshot.kind === "available" && snapshot.inboxCount === 0,
-    ),
-)
+const noInboxItems =
+  childCallCount &&
+  calls.every(
+    (call) =>
+      call.snapshots.length === 2 &&
+      call.snapshots.every(
+        (snapshot) =>
+          snapshot.kind === "available" &&
+          snapshot.inboxCount === 0 &&
+          snapshot.sessionID === observed.childSessionID &&
+          snapshot.requestedSessionID === observed.childSessionID,
+      ),
+  )
 checks.add("queue.noInboxItems", noInboxItems)
-const partialSnapshots = calls.every(
-  (call) =>
-    call.snapshots.length === 2 &&
-    call.snapshots.every((snapshot) => snapshot.kind === "available"),
-)
+const partialSnapshots =
+  childCallCount &&
+  calls.every(
+    (call) =>
+      call.snapshots.length === 2 &&
+      call.snapshots.every((snapshot) => snapshot.kind === "available"),
+  )
 checks.add("child.recovery.snapshotAvailable", partialSnapshots)
 
 const completedGroups = new Set<CoverageGroup>(["isolation"])
@@ -809,6 +902,8 @@ const reportFor = (
       after: observed.childAfter,
     },
     delegation: {
+      prepare: observed.delegationPrepare,
+      confirm: observed.delegationConfirm,
       before: observed.grantBefore,
       after: observed.grantAfter,
       scopeDirectory: observed.scopeDirectory,
