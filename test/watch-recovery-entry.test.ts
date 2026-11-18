@@ -1,0 +1,418 @@
+/**
+ * The delegated recovery flow through the real plugin entry and the controlled
+ * watchRecovery sibling: parent cascade, explicit new parent source, then the
+ * original child same-task rebind.
+ */
+
+import { afterEach, describe, expect, test } from "bun:test"
+import { Database } from "bun:sqlite"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import plugin from "../src/index.ts"
+import { WATCH_STATE_DIR_ENV } from "../src/host/watch.ts"
+import {
+  readWatchDelegationGrantPayload,
+  readWatchRecoveryPayload,
+} from "../src/rpc.ts"
+import { openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
+import { fakeHost, type FakeHost } from "./fake-host.ts"
+
+const runtimeVersion = (() => {
+  const db = new Database(":memory:")
+  const row = db.query("SELECT sqlite_version() AS version").get() as { version: string }
+  db.close()
+  return row.version
+})()
+const safeRuntime = (() => {
+  const left = runtimeVersion.split(".").map((part) => Number.parseInt(part, 10))
+  const right = [3, 51, 3]
+  for (let index = 0; index < 3; index += 1) {
+    const a = left[index] ?? 0
+    const b = right[index] ?? 0
+    if (a !== b) return a > b
+  }
+  return true
+})()
+const describeEntry = safeRuntime ? describe : describe.skip
+
+const scratch: string[] = []
+afterEach(() => {
+  for (const directory of scratch.splice(0)) rmSync(directory, { recursive: true, force: true })
+})
+
+const PARENT = "ses_parent"
+const CHILD = "ses_child"
+const DIRECTORY = "/tmp/opencode/delegated-recovery-entry"
+
+function stateDirectory(): string {
+  const directory = mkdtempSync(join(tmpdir(), "session-peers-delegated-recovery-entry-"))
+  scratch.push(directory)
+  return directory
+}
+
+interface Loaded {
+  readonly host: FakeHost
+  readonly rpc: NonNullable<FakeHost["rpcs"][number]>
+  readonly unload: () => Promise<void>
+}
+
+async function loaded(state: string, caller = PARENT): Promise<Loaded> {
+  const host = fakeHost({
+    options: {
+      watch: {
+        idleMs: 1_000,
+        runningSilentMs: 5_000,
+        waitOverdueMs: 60_000,
+        tickMs: 250,
+        correctionObservationMs: 300_000,
+        correctionWindowMs: 1_200_000,
+      },
+    },
+    caller,
+    location: DIRECTORY,
+    appVersion: "2.3.0-watchdog-lifecycle.1",
+    sessions: [
+      { id: PARENT, directory: DIRECTORY },
+      { id: CHILD, parentID: PARENT, directory: DIRECTORY },
+    ],
+  })
+  const previous = process.env[WATCH_STATE_DIR_ENV]
+  process.env[WATCH_STATE_DIR_ENV] = state
+  let dispose: (() => Promise<void> | void) | undefined
+  try {
+    dispose = await plugin.setup(host.context)
+  } finally {
+    if (previous === undefined) delete process.env[WATCH_STATE_DIR_ENV]
+    else process.env[WATCH_STATE_DIR_ENV] = previous
+  }
+  const rpc = host.rpcs[0]
+  if (rpc === undefined) throw new Error("the plugin registered no RPC surface")
+  return { host, rpc, async unload() { await dispose?.() } }
+}
+
+function watchDetails(result: Awaited<ReturnType<FakeHost["call"]>>): Record<string, unknown> {
+  return (result.details as Record<string, unknown>).watch as Record<string, unknown>
+}
+
+async function enrollParent(host: FakeHost): Promise<{ taskID: string; version: number }> {
+  const result = await host.call(
+    "peers",
+    { action: "watch", watch: { operation: "enroll", requestId: "delegated-recovery-parent", goal: "Ship the parent" } },
+    PARENT,
+  )
+  const task = watchDetails(result).task as Record<string, unknown> | null
+  if (task === null) throw new Error("parent enrollment failed")
+  return { taskID: task["taskID"] as string, version: task["version"] as number }
+}
+
+async function delegate(
+  loadedInstance: Loaded,
+  parentTaskID: string,
+  expectedVersion: number,
+): Promise<{ childTaskID: string }> {
+  const preparedRaw = await loadedInstance.rpc.call("watchDelegation", {
+    operation: "prepare",
+    sessionID: PARENT,
+    parentTaskID,
+    expectedVersion,
+    targetSessionID: CHILD,
+    mode: "limited-correction",
+    deployment: "single-host-same-location",
+  })
+  const prepared = readWatchDelegationGrantPayload(preparedRaw)
+  if (prepared === undefined || prepared.challenge === null) throw new Error("delegation prepare failed")
+  const confirmedRaw = await loadedInstance.rpc.call("watchDelegation", {
+    operation: "confirm",
+    sessionID: PARENT,
+    parentTaskID,
+    expectedVersion: prepared.challenge.expectedVersion,
+    generation: prepared.challenge.generation,
+    targetSessionID: prepared.challenge.targetSessionID,
+    mode: prepared.challenge.mode,
+    scopeDirectory: prepared.challenge.scopeDirectory,
+    scopePeerScope: prepared.challenge.scopePeerScope,
+    termsDigest: prepared.challenge.termsDigest,
+    challenge: prepared.challenge.challenge,
+    deployment: "single-host-same-location",
+  })
+  const confirmed = readWatchDelegationGrantPayload(confirmedRaw)
+  if (confirmed === undefined || confirmed.grant === null) throw new Error(`delegation confirm failed: ${JSON.stringify(confirmedRaw)}`)
+
+  const enrolled = await loadedInstance.host.call(
+    "peers",
+    {
+      action: "watch",
+      watch: {
+        operation: "delegate",
+        taskID: parentTaskID,
+        targetSessionID: CHILD,
+        requestId: "delegated-recovery-child",
+        goal: "Deliver the child",
+        mode: "limited-correction",
+        expectedVersion,
+      },
+    },
+    PARENT,
+  )
+  const delegated = watchDetails(enrolled).task as Record<string, unknown> | null
+  if (delegated === null) throw new Error("child delegation failed")
+  return { childTaskID: delegated["taskID"] as string }
+}
+
+function show(ledger: WatchLedger, taskID: string) {
+  const shown = ledger.show({ taskID, sessionID: PARENT })
+  if (!shown.ok || shown.value === null) throw new Error("task missing")
+  return shown.value
+}
+
+function quiesce(ledger: WatchLedger, taskID: string, generation: number, owner: string, at: number): void {
+  const began = ledger.beginExecutorStop({
+    tasks: [{ taskID, generation, ownerActivation: owner }],
+    at,
+    inFlightAtStop: 0,
+  })
+  if (!began.ok) throw new Error(`${began.code}: ${began.detail}`)
+  const completed = ledger.completeExecutorStop({
+    taskID,
+    generation,
+    ownerActivation: owner,
+    at,
+    inFlightAtStop: 0,
+  })
+  if (!completed.ok) throw new Error(`${completed.code}: ${completed.detail}`)
+}
+
+describeEntry("delegated recovery entry", () => {
+  test("parent cascade, explicit new parent source and original-child rebind keep identity and budget", async () => {
+    const state = stateDirectory()
+    const oldInstance = await loaded(state)
+    const newInstance = await loaded(state)
+    const path = join(state, "watch-ledger.sqlite3")
+    const ledger = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => oldInstance.host.now() })
+    if (!ledger.ok) throw new Error(`${ledger.code}: ${ledger.detail}`)
+    try {
+      const parent = await enrollParent(oldInstance.host)
+      const { childTaskID } = await delegate(oldInstance, parent.taskID, parent.version)
+      const parentTask = show(ledger.ledger, parent.taskID)
+      const childTask = show(ledger.ledger, childTaskID)
+      quiesce(ledger.ledger, parentTask.taskID, parentTask.generation, parentTask.ownerActivation, oldInstance.host.now())
+      quiesce(ledger.ledger, childTask.taskID, childTask.generation, childTask.ownerActivation, oldInstance.host.now())
+
+      const viewRaw = await newInstance.rpc.call("watchRecovery", {
+        operation: "view",
+        branch: "parent-cascade",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      const view = readWatchRecoveryPayload(viewRaw)
+      if (view === undefined || view.review === null) throw new Error("cascade view not understood")
+      expect(view.review).toMatchObject({
+        branch: "parent-cascade",
+        parentTaskID: parentTask.taskID,
+        childTaskID: null,
+        children: [{ taskID: childTask.taskID, goal: null }],
+      })
+      expect(view.challenge).toBeNull()
+
+      const preparedRaw = await newInstance.rpc.call("watchRecovery", {
+        operation: "prepare",
+        branch: "parent-cascade",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        expectedVersion: parentTask.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      const prepared = readWatchRecoveryPayload(preparedRaw)
+      if (prepared === undefined || prepared.challenge === null) throw new Error(`cascade prepare failed: ${JSON.stringify(preparedRaw)}`)
+      const nonce = prepared.challenge.challenge
+      expect(prepared.challenge.branch).toBe("parent-cascade")
+      expect(JSON.stringify(view)).not.toContain(nonce)
+
+      const confirmedRaw = await newInstance.rpc.call("watchRecovery", {
+        operation: "confirm",
+        branch: "parent-cascade",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        expectedVersion: parentTask.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      const confirmed = readWatchRecoveryPayload(confirmedRaw)
+      if (confirmed === undefined || confirmed.task === null) throw new Error("cascade confirm failed")
+      expect(confirmed.task).toMatchObject({
+        taskID: parentTask.taskID,
+        generation: parentTask.generation + 1,
+        ownership: "this-instance",
+      })
+      const newParentTask = show(ledger.ledger, parentTask.taskID)
+      const newParentOwner = newParentTask.ownerActivation
+      expect(newParentOwner).not.toBe(parentTask.ownerActivation)
+
+      // The new parent needs its own explicit delegation source.
+      const sourcePreparedRaw = await newInstance.rpc.call("watchDelegation", {
+        operation: "prepare",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        expectedVersion: newParentTask.version,
+        targetSessionID: CHILD,
+        mode: "limited-correction",
+        deployment: "single-host-same-location",
+      })
+      const sourcePrepared = readWatchDelegationGrantPayload(sourcePreparedRaw)
+      if (sourcePrepared === undefined || sourcePrepared.challenge === null) throw new Error("new source prepare failed")
+      const sourceConfirmedRaw = await newInstance.rpc.call("watchDelegation", {
+        operation: "confirm",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        expectedVersion: sourcePrepared.challenge.expectedVersion,
+        generation: sourcePrepared.challenge.generation,
+        targetSessionID: sourcePrepared.challenge.targetSessionID,
+        mode: sourcePrepared.challenge.mode,
+        scopeDirectory: sourcePrepared.challenge.scopeDirectory,
+        scopePeerScope: sourcePrepared.challenge.scopePeerScope,
+        termsDigest: sourcePrepared.challenge.termsDigest,
+        challenge: sourcePrepared.challenge.challenge,
+        deployment: "single-host-same-location",
+      })
+      const sourceConfirmed = readWatchDelegationGrantPayload(sourceConfirmedRaw)
+      if (sourceConfirmed === undefined || sourceConfirmed.grant === null) {
+        throw new Error(`new source confirm failed: ${JSON.stringify(sourceConfirmedRaw)}`)
+      }
+
+      const pausedChild = show(ledger.ledger, childTask.taskID)
+      const childViewRaw = await newInstance.rpc.call("watchRecovery", {
+        operation: "view",
+        branch: "child-rebind",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        childTaskID: childTask.taskID,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      const childView = readWatchRecoveryPayload(childViewRaw)
+      expect(childView?.review).toMatchObject({
+        branch: "child-rebind",
+        parentTaskID: parentTask.taskID,
+        childTaskID: childTask.taskID,
+        sourceGrants: [{ targetSessionID: CHILD }],
+      })
+      expect(childView?.challenge).toBeNull()
+
+      const childPreparedRaw = await newInstance.rpc.call("watchRecovery", {
+        operation: "prepare",
+        branch: "child-rebind",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        childTaskID: childTask.taskID,
+        expectedVersion: pausedChild.version,
+        expectedParentVersion: newParentTask.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      const childPrepared = readWatchRecoveryPayload(childPreparedRaw)
+      if (childPrepared === undefined || childPrepared.challenge === null) throw new Error(`child prepare failed: ${JSON.stringify(childPreparedRaw)}`)
+      expect(childPrepared.challenge).toMatchObject({
+        branch: "child-rebind",
+        parentTaskID: parentTask.taskID,
+        childTaskID: childTask.taskID,
+      })
+      const childConfirmedRaw = await newInstance.rpc.call("watchRecovery", {
+        operation: "confirm",
+        branch: "child-rebind",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        childTaskID: childTask.taskID,
+        expectedVersion: pausedChild.version,
+        expectedParentVersion: newParentTask.version,
+        challenge: childPrepared.challenge.challenge,
+        termsDigest: childPrepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      const childConfirmed = readWatchRecoveryPayload(childConfirmedRaw)
+      if (childConfirmed === undefined || childConfirmed.task === null) throw new Error("child confirm failed")
+      expect(childConfirmed.task).toMatchObject({
+        taskID: childTask.taskID,
+        goal: childTask.goal,
+        targetSessionID: CHILD,
+        generation: pausedChild.generation + 1,
+        watchState: "paused",
+        attempts: { used: 0, limit: 3 },
+      })
+      expect(show(ledger.ledger, childTask.taskID)).toMatchObject({
+        ownerActivation: newParentOwner,
+        generation: pausedChild.generation + 1,
+        watchState: "paused",
+      })
+
+      for (const host of [oldInstance.host, newInstance.host]) {
+        expect(host.prompts).toEqual([])
+        expect(host.generations).toEqual([])
+        expect(host.interrupts).toEqual([])
+      }
+      const raw = new Database(path)
+      const auditRows = raw.query("SELECT * FROM watch_delegated_recovery_audit").all()
+      const cascadeRows = raw.query("SELECT * FROM watch_parent_cascade_challenges").all()
+      raw.close()
+      expect(JSON.stringify(auditRows)).not.toContain(nonce)
+      expect(JSON.stringify(cascadeRows)).toContain(nonce)
+    } finally {
+      ledger.ledger.close()
+      await newInstance.unload()
+      await oldInstance.unload()
+    }
+  })
+
+  test("ambiguous branch fields and stale UI confirm are refused before mutation", async () => {
+    const state = stateDirectory()
+    const instance = await loaded(state)
+    try {
+      const parent = await enrollParent(instance.host)
+      const ambiguous = await instance.rpc.call("watchRecovery", {
+        operation: "view",
+        branch: "child-rebind",
+        sessionID: PARENT,
+        taskID: parent.taskID,
+        parentTaskID: parent.taskID,
+        childTaskID: parent.taskID,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      const parsed = readWatchRecoveryPayload(ambiguous)
+      expect(parsed).toMatchObject({ ok: false, failure: { code: "E_WATCH_INVALID" } })
+      const unknownBranch = await instance.rpc.call("watchRecovery", {
+        operation: "view",
+        branch: "typo",
+        sessionID: PARENT,
+        taskID: parent.taskID,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(readWatchRecoveryPayload(unknownBranch)).toMatchObject({
+        ok: false,
+        failure: { code: "E_WATCH_INVALID" },
+      })
+      const revoked = await instance.rpc.call("watchRecovery", {
+        operation: "confirm",
+        branch: "ordinary",
+        sessionID: PARENT,
+        taskID: parent.taskID,
+        expectedVersion: parent.version,
+        challenge: "not-a-real-challenge",
+        termsDigest: "digest",
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(readWatchRecoveryPayload(revoked)).toMatchObject({ ok: false, challenge: null })
+    } finally {
+      await instance.unload()
+    }
+  })
+})

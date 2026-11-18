@@ -333,14 +333,19 @@ export function readWatchRecoveryPayload(value: unknown): WatchRecoveryPayload |
   return { ok, challenge, task, capability, controls, review, missingEvidence, failure }
 }
 
-function readBranch(value: unknown): RecoveryBranch {
-  return value === "child-rebind" || value === "parent-cascade" ? value : "ordinary"
+function readBranch(value: unknown): RecoveryBranch | undefined {
+  if (value === undefined) return "ordinary"
+  if (value === "ordinary" || value === "child-rebind" || value === "parent-cascade") {
+    return value
+  }
+  return undefined
 }
 
 function readReview(value: unknown): RecoveryReviewView | undefined {
   const record = asRecord(value)
   if (record === undefined) return undefined
   const branch = readBranch(record["branch"])
+  if (branch === undefined) return undefined
   const terms = record["terms"]
   const newOwnerActivation = record["newOwnerActivation"]
   const newOwnerDescription = record["newOwnerDescription"]
@@ -372,6 +377,9 @@ function readReview(value: unknown): RecoveryReviewView | undefined {
   if (parentTaskID !== null && typeof parentTaskID !== "string") return undefined
   if (childTaskID !== null && typeof childTaskID !== "string") return undefined
   if (children === undefined || sourceGrants === undefined) return undefined
+  if (!branchConsistent(branch, parentTaskID, childTaskID, expectedParentVersion, children, sourceGrants, null, null)) {
+    return undefined
+  }
   return {
     terms,
     branch,
@@ -398,6 +406,7 @@ function readChallenge(value: unknown): RecoveryChallengeView | undefined {
   const record = asRecord(value)
   if (record === undefined) return undefined
   const branch = readBranch(record["branch"])
+  if (branch === undefined) return undefined
   const challenge = record["challenge"]
   const taskID = record["taskID"]
   const expectedTaskVersion = record["expectedTaskVersion"]
@@ -435,6 +444,22 @@ function readChallenge(value: unknown): RecoveryChallengeView | undefined {
   if (children === undefined || sourceGrants === undefined) return undefined
   if (typeof termsDigest !== "string" || typeof reviewSummary !== "string") return undefined
   if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt < 0) return undefined
+  if (
+    !branchConsistent(
+      branch,
+      parentTaskID,
+      childTaskID,
+      expectedParentVersion,
+      children,
+      sourceGrants,
+      taskID,
+      sourceGrantID === null || sourceGrantVersion === null
+        ? null
+        : { grantID: sourceGrantID, version: sourceGrantVersion },
+    )
+  ) {
+    return undefined
+  }
   return {
     challenge,
     branch,
@@ -501,15 +526,13 @@ function readCascadeChildren(value: unknown): readonly RecoveryCascadeChildView[
     }
     if (typeof sourceGrantID !== "string" || !isPositiveInteger(sourceGrantVersion)) return undefined
     if (sourceGrantState !== "granted" && sourceGrantState !== "revoked") return undefined
-    if (derivedGrantID !== null && typeof derivedGrantID !== "string") return undefined
-    if (derivedGrantVersion !== null && !isPositiveInteger(derivedGrantVersion)) return undefined
-    if (
-      derivedGrantState !== null &&
-      derivedGrantState !== "granted" &&
-      derivedGrantState !== "revoked"
-    ) {
-      return undefined
-    }
+    const derivedAllNull =
+      derivedGrantID === null && derivedGrantVersion === null && derivedGrantState === null
+    const derivedAllPresent =
+      typeof derivedGrantID === "string" &&
+      isPositiveInteger(derivedGrantVersion) &&
+      (derivedGrantState === "granted" || derivedGrantState === "revoked")
+    if (!derivedAllNull && !derivedAllPresent) return undefined
     if (goal !== null && typeof goal !== "string") return undefined
     children.push({
       taskID,
@@ -548,6 +571,48 @@ function readSourceGrants(value: unknown): readonly RecoverySourceGrantView[] | 
     grants.push({ grantID, version, targetSessionID, mode })
   }
   return grants
+}
+
+function branchConsistent(
+  branch: RecoveryBranch,
+  parentTaskID: string | null,
+  childTaskID: string | null,
+  expectedParentVersion: number | null,
+  children: readonly RecoveryCascadeChildView[],
+  sourceGrants: readonly RecoverySourceGrantView[],
+  taskID: string | null,
+  sourceGrant: { readonly grantID: string; readonly version: number } | null,
+): boolean {
+  if (branch === "ordinary") {
+    return (
+      parentTaskID === null &&
+      childTaskID === null &&
+      expectedParentVersion === null &&
+      children.length === 0 &&
+      sourceGrants.length === 0 &&
+      sourceGrant === null
+    )
+  }
+  if (branch === "child-rebind") {
+    return (
+      parentTaskID !== null &&
+      childTaskID !== null &&
+      expectedParentVersion !== null &&
+      (taskID === null || taskID === childTaskID) &&
+      children.length === 0 &&
+      sourceGrants.length <= 1 &&
+      (sourceGrant === null ||
+        sourceGrants.length === 0 ||
+        sourceGrants[0]?.grantID === sourceGrant.grantID)
+    )
+  }
+  return (
+    parentTaskID !== null &&
+    childTaskID === null &&
+    expectedParentVersion === null &&
+    (taskID === null || taskID === parentTaskID) &&
+    sourceGrant === null
+  )
 }
 
 function isPositiveInteger(value: unknown): value is number {

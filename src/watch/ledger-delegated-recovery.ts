@@ -346,6 +346,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_open_parent_cascade_challenge
 CREATE TABLE IF NOT EXISTS watch_parent_cascade_children (
   challenge TEXT NOT NULL REFERENCES watch_parent_cascade_challenges(challenge),
   task_id TEXT NOT NULL,
+  target_session_id TEXT NOT NULL,
   owner_activation TEXT NOT NULL,
   generation INTEGER NOT NULL CHECK (generation >= 1),
   task_version INTEGER NOT NULL CHECK (task_version >= 1),
@@ -456,7 +457,7 @@ export const REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS = [
 ] as const
 
 export const REQUIRED_PARENT_CASCADE_CHILD_COLUMNS = [
-  "challenge", "task_id", "owner_activation", "generation", "task_version", "watch_state",
+  "challenge", "task_id", "target_session_id", "owner_activation", "generation", "task_version", "watch_state",
   "task_state", "stop_closed_at", "source_grant_id", "source_grant_version", "source_grant_state",
   "derived_grant_id", "derived_grant_version", "derived_grant_state",
 ] as const
@@ -596,6 +597,7 @@ interface CascadeChallengeRow {
 interface CascadeChildRow {
   readonly challenge: string
   readonly task_id: string
+  readonly target_session_id: string
   readonly owner_activation: string
   readonly generation: number
   readonly task_version: number
@@ -1036,14 +1038,15 @@ export function prepareParentCascade(
     host.db
       .query(
         `INSERT INTO watch_parent_cascade_children (
-          challenge, task_id, owner_activation, generation, task_version, watch_state, task_state,
+          challenge, task_id, target_session_id, owner_activation, generation, task_version, watch_state, task_state,
           stop_closed_at, source_grant_id, source_grant_version, source_grant_state,
           derived_grant_id, derived_grant_version, derived_grant_state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         challenge,
         child.task.task_id,
+        child.task.target_session_id,
         child.task.owner_activation,
         child.task.generation,
         child.task.version,
@@ -1741,6 +1744,7 @@ function sameFence(left: RecoveryHostFence | null, right: RecoveryHostFence | nu
 function childSnapshot(child: CascadeChildValidation): DelegatedRecoveryChildSnapshot {
   return {
     taskID: child.task.task_id,
+    targetSessionID: child.task.target_session_id,
     ownerActivation: child.task.owner_activation,
     generation: child.task.generation,
     version: child.task.version,
@@ -1784,6 +1788,7 @@ function sameChildSet(
     if (child === undefined) return false
     return (
       row.task_id === child.task.task_id &&
+      row.target_session_id === child.task.target_session_id &&
       row.owner_activation === child.task.owner_activation &&
       row.generation === child.task.generation &&
       row.task_version === child.task.version &&

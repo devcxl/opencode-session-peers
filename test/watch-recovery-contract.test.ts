@@ -139,4 +139,105 @@ describe("recovery contract", () => {
     expect(cascadeReview?.review?.sourceGrants).toHaveLength(2)
     expect(cascadeReview?.review?.children[0]?.goal).toBeNull()
   })
+
+  test("explicit unknown branches and inconsistent branch fields are rejected", () => {
+    const unknown = { ...review(), branch: "typo" as never }
+    expect(readWatchRecoveryPayload(payload(unknown))).toBeUndefined()
+    const nullBranch = { ...review(), branch: null as never }
+    expect(readWatchRecoveryPayload(payload(nullBranch))).toBeUndefined()
+
+    expect(
+      readWatchRecoveryPayload(
+        payload(review({ branch: "child-rebind", parentTaskID: "task-parent", childTaskID: null })),
+      ),
+    ).toBeUndefined()
+    expect(
+      readWatchRecoveryPayload(
+        payload(
+          review({
+            branch: "child-rebind",
+            parentTaskID: "task-parent",
+            childTaskID: "task-child",
+            expectedParentVersion: null,
+          }),
+        ),
+      ),
+    ).toBeUndefined()
+    expect(
+      readWatchRecoveryPayload(payload(review({ parentTaskID: "task-parent" }))),
+    ).toBeUndefined()
+    expect(
+      readWatchRecoveryPayload(
+        payload(
+          review({
+            branch: "parent-cascade",
+            parentTaskID: "task-parent",
+            childTaskID: "task-child",
+            children: [],
+            sourceGrants: [],
+          }),
+        ),
+      ),
+    ).toBeUndefined()
+
+    const partial = child({ derivedGrantVersion: null })
+    const partialReview = readWatchRecoveryPayload(
+      payload(
+        review({
+          branch: "parent-cascade",
+          parentTaskID: "task-parent",
+          children: [partial],
+          sourceGrants: [],
+        }),
+      ),
+    )
+    expect(partialReview).toBeUndefined()
+  })
+
+  test("challenge reader also enforces branch ids and derived pairs", () => {
+    const base = {
+      challenge: "nonce",
+      branch: "ordinary",
+      taskID: "task-child",
+      expectedTaskVersion: 3,
+      expectedParentVersion: null,
+      oldOwnerActivation: "act-old",
+      oldGeneration: 1,
+      newOwnerActivation: "act-new",
+      targetSessionID: "ses_child",
+      directory: "/tmp/project",
+      peerScope: "scope",
+      mode: "alert",
+      intent: "transfer-only",
+      deployment: null,
+      parentTaskID: null,
+      childTaskID: null,
+      sourceGrantID: null,
+      sourceGrantVersion: null,
+      children: [],
+      sourceGrants: [],
+      termsDigest: "digest",
+      reviewSummary: "terms",
+      expiresAt: 2_000,
+    }
+    const valid = { ...payload(review()), challenge: base }
+    expect(readWatchRecoveryPayload(valid)).toBeDefined()
+    expect(
+      readWatchRecoveryPayload({
+        ...valid,
+        challenge: { ...base, branch: "child-rebind", parentTaskID: "task-parent", childTaskID: "task-child" },
+      }),
+    ).toBeUndefined()
+    expect(
+      readWatchRecoveryPayload({
+        ...valid,
+        challenge: {
+          ...base,
+          branch: "parent-cascade",
+          parentTaskID: "task-parent",
+          taskID: "task-child",
+        },
+      }),
+    ).toBeUndefined()
+  })
 })

@@ -98,7 +98,17 @@ export default {
           // Fresh scope for recovery. No observation adapter is wired: this
           // build has no verified host runtime tuple, so limited/resume stay
           // unavailable instead of trusting contractVersion 1 or caller facts.
-          recoveryPort: () => ({ scope: recoveryScopeFor }),
+          recoveryPort: () => ({
+            scope: recoveryScopeFor,
+            sessionFacts: async (sessionID) => {
+              try {
+                const session = await host.sessions.get(sessionID)
+                return { parentID: session.parentID ?? null, directory: session.directory }
+              } catch {
+                return null
+              }
+            },
+          }),
         })
       : undefined
     watchRef = watch

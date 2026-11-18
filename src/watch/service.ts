@@ -35,8 +35,11 @@ import {
   readDelegationMode,
   readDelegationScope,
   WATCH_DELEGATION_TERMS,
+  type DelegatedChildRecord,
   type DelegationChallenge,
+  type DelegationGrantRecord,
   type DelegationStopReason,
+  type DelegatedTaskLink,
 } from "./delegation.ts"
 import { delegatedChildView, delegationGrantView, type WatchDelegationView } from "./delegation-view.ts"
 import type { DelegatedAuthorityCheck, DelegationAuthority } from "./delegation-authority.ts"
@@ -44,6 +47,8 @@ import type { CorrectionExecutorAuthority } from "./executor.ts"
 import {
   openWatchLedger,
   type CorrectionGrantChallenge,
+  type DelegatedRecoveryChallengeRecord,
+  type ParentCascadeChallengeRecord,
   type RecoveryChallengeRecord,
   type RecoveryFacts,
   type UpsertWatchAlertInput,
@@ -61,7 +66,14 @@ import {
   type RecoveryScopeFacts,
   type RecoveryStopReason,
 } from "./recovery.ts"
-import type { RecoveryReviewView } from "./recovery-contract.ts"
+import {
+  RECOVERY_CHILD_LIMIT,
+  RECOVERY_SOURCE_GRANT_LIMIT,
+  type RecoveryCascadeChildView,
+  type RecoveryReviewView,
+  type RecoverySourceGrantView,
+} from "./recovery-contract.ts"
+import { WATCH_DELEGATED_RECOVERY_TERMS, WATCH_PARENT_CASCADE_TERMS } from "./delegation-recovery.ts"
 import { watchAlertView, watchCapability, watchControls, watchTaskView } from "./view.ts"
 
 export interface WatchOutcome {
@@ -113,9 +125,14 @@ export interface WatchGrantOutcome {
  * challenge; view/confirm payloads keep it null. The review is what the caller
  * shows a person; it is not an authority claim.
  */
+export type WatchRecoveryChallenge =
+  | RecoveryChallengeRecord
+  | DelegatedRecoveryChallengeRecord
+  | ParentCascadeChallengeRecord
+
 export interface WatchRecoveryOutcome {
   readonly ok: boolean
-  readonly challenge: RecoveryChallengeRecord | null
+  readonly challenge: WatchRecoveryChallenge | null
   readonly task: WatchTaskView | null
   readonly capability: ReturnType<typeof watchCapability>
   readonly controls: ReturnType<typeof watchControls>
@@ -127,6 +144,11 @@ export interface WatchRecoveryOutcome {
 /** Fresh location/scope plus an optional verified observation adapter. */
 export interface WatchRecoveryPort {
   readonly scope: (sessionID: string) => Promise<RecoveryScopeFacts | null>
+  /** Fresh one-hop parent and directory facts; never a cached link. */
+  readonly sessionFacts?: (sessionID: string) => Promise<{
+    readonly parentID: string | null
+    readonly directory: string
+  } | null>
   /**
    * Present only when this build has a verified observation runtime tuple.
    * A production port is wired deliberately; no environment/model flag makes
@@ -315,6 +337,64 @@ export interface WatchApplication {
   confirmRecovery(input: {
     readonly callerSessionID: string
     readonly taskID: string
+    readonly expectedVersion: number
+    readonly challenge: string
+    readonly termsDigest: string
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<WatchRecoveryOutcome>
+  viewDelegatedRecovery(input: {
+    readonly callerSessionID: string
+    readonly parentTaskID: string
+    readonly childTaskID: string
+    readonly expectedChildVersion?: number
+    readonly expectedParentVersion?: number
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<WatchRecoveryOutcome>
+  prepareDelegatedRecovery(input: {
+    readonly callerSessionID: string
+    readonly parentTaskID: string
+    readonly childTaskID: string
+    readonly expectedVersion: number
+    readonly expectedParentVersion: number
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<WatchRecoveryOutcome>
+  confirmDelegatedRecovery(input: {
+    readonly callerSessionID: string
+    readonly parentTaskID: string
+    readonly childTaskID: string
+    readonly expectedVersion: number
+    readonly expectedParentVersion: number
+    readonly challenge: string
+    readonly termsDigest: string
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<WatchRecoveryOutcome>
+  viewParentCascade(input: {
+    readonly callerSessionID: string
+    readonly parentTaskID: string
+    readonly expectedParentVersion?: number
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<WatchRecoveryOutcome>
+  prepareParentCascade(input: {
+    readonly callerSessionID: string
+    readonly parentTaskID: string
+    readonly expectedVersion: number
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<WatchRecoveryOutcome>
+  confirmParentCascade(input: {
+    readonly callerSessionID: string
+    readonly parentTaskID: string
     readonly expectedVersion: number
     readonly challenge: string
     readonly termsDigest: string
@@ -797,6 +877,643 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     missingEvidence,
     failure,
   })
+
+  interface DelegatedRead {
+    readonly ledger: WatchLedger
+    readonly parent: WatchTaskRecord
+    readonly child: WatchTaskRecord
+    readonly link: DelegatedTaskLink
+    readonly source: DelegationGrantRecord | null
+    readonly childFacts: RecoveryFacts
+    readonly parentFacts: RecoveryFacts
+    readonly scope: RecoveryScopeFacts | null
+    readonly parentScope: RecoveryScopeFacts | null
+    readonly parentSession: { readonly parentID: string | null; readonly directory: string } | null
+    readonly childSession: { readonly parentID: string | null; readonly directory: string } | null
+    readonly observation: RecoveryObservation | null
+    readonly host: RecoveryHostFacts
+    readonly gate: RecoveryGateResult
+    readonly missingEvidence: string | null
+    readonly review: RecoveryReviewView
+    readonly authorized: boolean
+  }
+
+  const recoveryScopeRead = async (sessionID: string): Promise<RecoveryScopeFacts | null> => {
+    const port = recoveryPortFor()
+    if (port === undefined) return null
+    try {
+      return await port.scope(sessionID)
+    } catch {
+      return null
+    }
+  }
+  const recoverySessionRead = async (
+    sessionID: string,
+  ): Promise<{ readonly parentID: string | null; readonly directory: string } | null> => {
+    const port = recoveryPortFor()
+    if (port?.sessionFacts === undefined) return null
+    try {
+      return await port.sessionFacts(sessionID)
+    } catch {
+      return null
+    }
+  }
+
+  const readDelegatedRecovery = async (input: {
+    readonly callerSessionID: string
+    readonly parentTaskID: string
+    readonly childTaskID: string
+    readonly expectedChildVersion?: number
+    readonly expectedParentVersion?: number
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<
+    { readonly ok: true; readonly value: DelegatedRead } | { readonly ok: false; readonly failure: WatchFailure }
+  > => {
+    if (closing) return { ok: false, failure: closingFailure() }
+    const current = ensure()
+    if (current.ledger === undefined) {
+      return {
+        ok: false,
+        failure: mapLedgerFailure(current.failure?.code ?? "ledger_error", current.failure?.detail ?? "unknown"),
+      }
+    }
+    const ledger = current.ledger
+    const load = ():
+      | {
+          readonly ok: true
+          readonly parent: WatchTaskRecord
+          readonly child: WatchTaskRecord
+          readonly link: DelegatedTaskLink
+          readonly source: DelegationGrantRecord | null
+          readonly childFacts: RecoveryFacts
+          readonly parentFacts: RecoveryFacts
+        }
+      | { readonly ok: false; readonly failure: WatchFailure } => {
+      const parentShown = ledger.show({ taskID: input.parentTaskID, sessionID: input.callerSessionID })
+      if (!parentShown.ok) return { ok: false, failure: mapLedgerFailure(parentShown.code, parentShown.detail) }
+      if (parentShown.value === null || parentShown.value.initiatorSessionID !== input.callerSessionID) {
+        return { ok: false, failure: { code: "E_WATCH_NOT_FOUND", reason: "No delegated parent matches this session." } }
+      }
+      const childShown = ledger.show({ taskID: input.childTaskID, sessionID: input.callerSessionID })
+      if (!childShown.ok) return { ok: false, failure: mapLedgerFailure(childShown.code, childShown.detail) }
+      if (childShown.value === null || childShown.value.initiatorSessionID !== input.callerSessionID) {
+        return { ok: false, failure: { code: "E_WATCH_NOT_FOUND", reason: "No delegated child matches this session." } }
+      }
+      const link = ledger.delegatedTaskLink(input.childTaskID)
+      if (!link.ok) return { ok: false, failure: mapLedgerFailure(link.code, link.detail) }
+      if (link.value === null || link.value.parentTaskID !== input.parentTaskID) {
+        return {
+          ok: false,
+          failure: { code: "E_WATCH_INVALID_TRANSITION", reason: "This task is not a child of the named parent." },
+        }
+      }
+      const grants = ledger.delegationGrantsFor(input.parentTaskID)
+      if (!grants.ok) return { ok: false, failure: mapLedgerFailure(grants.code, grants.detail) }
+      const source = grants.value.find(
+        (grant) =>
+          grant.state === "granted" &&
+          grant.scopeTargetSessionID === childShown.value!.targetSessionID,
+      ) ?? null
+      const childFacts = ledger.recoveryFacts(input.childTaskID)
+      if (!childFacts.ok) return { ok: false, failure: mapLedgerFailure(childFacts.code, childFacts.detail) }
+      const parentFacts = ledger.recoveryFacts(input.parentTaskID)
+      if (!parentFacts.ok) return { ok: false, failure: mapLedgerFailure(parentFacts.code, parentFacts.detail) }
+      return {
+        ok: true,
+        parent: parentShown.value,
+        child: childShown.value,
+        link: link.value,
+        source,
+        childFacts: childFacts.value,
+        parentFacts: parentFacts.value,
+      }
+    }
+    const first = load()
+    if (!first.ok) return first
+    const port = recoveryPortFor()
+    const readObservation = async (): Promise<RecoveryObservation | null> => {
+      if (port?.observe === undefined) return null
+      try {
+        return await port.observe({ sessionID: first.child.targetSessionID, taskID: first.child.taskID })
+      } catch {
+        return null
+      }
+    }
+    const [parentScopeA, childScopeA, parentSessionA, childSessionA, observation] = await Promise.all([
+      recoveryScopeRead(first.parent.targetSessionID),
+      recoveryScopeRead(first.child.targetSessionID),
+      recoverySessionRead(first.parent.targetSessionID),
+      recoverySessionRead(first.child.targetSessionID),
+      input.mode === "limited-correction" || input.intent === "resume-monitoring"
+        ? readObservation()
+        : Promise.resolve(null),
+    ])
+    if (closing) return { ok: false, failure: closingFailure() }
+    const second = load()
+    if (!second.ok) return second
+    if (!sameDelegatedBinding(first, second)) {
+      return {
+        ok: false,
+        failure: {
+          code: "E_WATCH_STALE",
+          reason: "The parent/child/source binding changed during the review.",
+          detail: "binding-changed",
+        },
+      }
+    }
+    const [parentScopeB, childScopeB, parentSessionB, childSessionB] = await Promise.all([
+      recoveryScopeRead(second.parent.targetSessionID),
+      recoveryScopeRead(second.child.targetSessionID),
+      recoverySessionRead(second.parent.targetSessionID),
+      recoverySessionRead(second.child.targetSessionID),
+    ])
+    if (closing) return { ok: false, failure: closingFailure() }
+    const third = load()
+    if (!third.ok) return third
+    if (!sameDelegatedBinding(second, third)) {
+      return {
+        ok: false,
+        failure: {
+          code: "E_WATCH_STALE",
+          reason: "The parent/child/source binding changed during the review.",
+          detail: "binding-changed",
+        },
+      }
+    }
+    if (
+      !sameRecoveryScope(parentScopeA, parentScopeB) ||
+      !sameRecoveryScope(childScopeA, childScopeB) ||
+      !sameSessionFact(parentSessionA, parentSessionB) ||
+      !sameSessionFact(childSessionA, childSessionB)
+    ) {
+      return {
+        ok: false,
+        failure: {
+          code: "E_WATCH_STALE",
+          reason: "The current location or one-hop parent fact changed during the review.",
+          detail: "scope-changed",
+        },
+      }
+    }
+    const parent = third.parent
+    const child = third.child
+    const link = third.link
+    const source = third.source
+    const parentScope = parentScopeB
+    const childScope = childScopeB
+    const host: RecoveryHostFacts = {
+      contractVersion: observation?.contractVersion ?? null,
+      location: childScope?.directory ?? null,
+      peerScope: childScope?.peerScope ?? null,
+      bootID: observation?.bootID ?? null,
+      incarnation: observation?.incarnation ?? null,
+      revision: observation?.revision ?? null,
+      inboxFrontier: observation?.inboxFrontier ?? null,
+      inboxCoverage: observation?.inboxCoverage ?? null,
+      trusted: observation?.trusted ?? false,
+      gap: observation?.gap ?? false,
+      reason: observation?.reason ?? null,
+    }
+    const gate = recoveryGate({
+      task: child,
+      oldOwnerActivation: child.ownerActivation,
+      oldGeneration: child.generation,
+      expectedTaskVersion: input.expectedChildVersion ?? child.version,
+      newOwnerActivation: options.activationID,
+      targetSessionID: child.targetSessionID,
+      mode: input.mode,
+      intent: input.intent,
+      ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      stop: third.childFacts.stop,
+      taskAttemptOpen: third.childFacts.attemptOpen,
+      sessionUnresolved: third.childFacts.sessionUnresolved,
+      host,
+      directory: childScope?.directory ?? null,
+      peerScope: childScope?.peerScope ?? null,
+      closing,
+      now: options.now?.() ?? Date.now(),
+    })
+    const missing: string[] = []
+    if (parent.ownerActivation !== options.activationID) {
+      missing.push("the current parent owner is another activation")
+    }
+    if (parent.watchState !== "active" || parent.taskState === "completed") {
+      missing.push("the parent task is not active and unfinished")
+    }
+    if (input.expectedParentVersion !== undefined && parent.version !== input.expectedParentVersion) {
+      missing.push("the parent version changed")
+    }
+    if (input.expectedChildVersion !== undefined && child.version !== input.expectedChildVersion) {
+      missing.push("the child version changed")
+    }
+    if (link.parentSessionID !== parent.targetSessionID || link.targetSessionID !== child.targetSessionID) {
+      missing.push("the delegated link no longer matches this parent and child")
+    }
+    if (source === null || source.state !== "granted") {
+      missing.push("no active source delegation grant covers this child")
+    } else {
+      if (source.ownerActivation !== parent.ownerActivation || source.generation !== parent.generation) {
+        missing.push("the source grant belongs to another parent owner or generation")
+      }
+      if (source.scopeTargetSessionID !== child.targetSessionID) {
+        missing.push("the source grant targets another child")
+      }
+      if (source.parentTaskVersion > parent.version) {
+        missing.push("the source grant is newer than the parent task")
+      }
+      if (source.mode === "alert" && input.mode === "limited-correction") {
+        missing.push("the requested mode is wider than the source grant")
+      }
+      if (input.mode === "limited-correction" && source.deployment !== "single-host-same-location") {
+        missing.push("limited recovery needs the source deployment declaration")
+      }
+      if (
+        source.scopeDirectory !== (childScope?.directory ?? null) ||
+        source.scopePeerScope !== (childScope?.peerScope ?? null)
+      ) {
+        missing.push("the source grant location or scope differs from the current child session")
+      }
+    }
+    if (parentSessionA === null) {
+      missing.push("the parent session's fresh one-hop fact is unavailable")
+    } else if (parentSessionA.parentID !== null) {
+      missing.push("the parent is not a top-level task")
+    }
+    if (childSessionA === null || childSessionA.parentID !== parent.targetSessionID) {
+      missing.push("the child's fresh one-hop parent does not match the parent task")
+    }
+    if (parentScope === null || childScope === null) {
+      missing.push("the current location and plugin scope cannot be verified")
+    } else if (
+      parentScope.directory !== childScope.directory ||
+      parentScope.peerScope !== childScope.peerScope ||
+      parentScope.directory !== link.verifiedDirectory ||
+      parentScope.peerScope !== link.verifiedScope
+    ) {
+      missing.push("the current location or plugin scope differs from the delegated link")
+    }
+    if (!gate.allowed) missing.push(gate.missingEvidence ?? "the child recovery gate is closed")
+    const authorized = missing.length === 0
+    const baseReview = delegatedReviewFor(
+      parent,
+      child,
+      source,
+      input.mode,
+      input.intent,
+      input.deployment,
+      options.activationID,
+      authorized ? gate.resultingWatchState : null,
+    )
+    const review: RecoveryReviewView = { ...baseReview, goal: authorized ? child.goal : "" }
+    return {
+      ok: true,
+      value: {
+        ledger,
+        parent,
+        child,
+        link,
+        source,
+        childFacts: third.childFacts,
+        parentFacts: third.parentFacts,
+        scope: childScope,
+        parentScope,
+        parentSession: parentSessionB,
+        childSession: childSessionB,
+        observation,
+        host,
+        gate,
+        missingEvidence: missing[0] ?? null,
+        review,
+        authorized,
+      },
+    }
+  }
+
+  interface CascadeChildRead {
+    readonly child: DelegatedChildRecord
+    readonly facts: RecoveryFacts
+    readonly scope: RecoveryScopeFacts | null
+    readonly session: { readonly parentID: string | null; readonly directory: string } | null
+    readonly sourceGrantState: "granted" | "revoked"
+  }
+  interface CascadeRead {
+    readonly ledger: WatchLedger
+    readonly parent: WatchTaskRecord
+    readonly parentFacts: RecoveryFacts
+    readonly parentScope: RecoveryScopeFacts | null
+    readonly parentSession: { readonly parentID: string | null; readonly directory: string } | null
+    readonly children: readonly CascadeChildRead[]
+    readonly grants: readonly DelegationGrantRecord[]
+    readonly observation: RecoveryObservation | null
+    readonly host: RecoveryHostFacts
+    readonly gate: RecoveryGateResult
+    readonly missingEvidence: string | null
+    readonly review: RecoveryReviewView
+    readonly authorized: boolean
+  }
+
+  const readParentCascade = async (input: {
+    readonly callerSessionID: string
+    readonly parentTaskID: string
+    readonly expectedParentVersion?: number
+    readonly mode: WatchMode
+    readonly intent: RecoveryIntent
+    readonly deployment?: "single-host-same-location"
+  }): Promise<{ readonly ok: true; readonly value: CascadeRead } | { readonly ok: false; readonly failure: WatchFailure }> => {
+    if (closing) return { ok: false, failure: closingFailure() }
+    const current = ensure()
+    if (current.ledger === undefined) {
+      return {
+        ok: false,
+        failure: mapLedgerFailure(current.failure?.code ?? "ledger_error", current.failure?.detail ?? "unknown"),
+      }
+    }
+    const ledger = current.ledger
+    const load = ():
+      | {
+          readonly ok: true
+          readonly parent: WatchTaskRecord
+          readonly parentFacts: RecoveryFacts
+          readonly children: readonly DelegatedChildRecord[]
+          readonly grants: readonly DelegationGrantRecord[]
+          readonly childFacts: ReadonlyMap<string, RecoveryFacts>
+        }
+      | { readonly ok: false; readonly failure: WatchFailure } => {
+      const shown = ledger.show({ taskID: input.parentTaskID, sessionID: input.callerSessionID })
+      if (!shown.ok) return { ok: false, failure: mapLedgerFailure(shown.code, shown.detail) }
+      if (shown.value === null || shown.value.initiatorSessionID !== input.callerSessionID) {
+        return { ok: false, failure: { code: "E_WATCH_NOT_FOUND", reason: "No cascading parent matches this session." } }
+      }
+      const children = ledger.listDelegatedChildren(input.parentTaskID)
+      if (!children.ok) return { ok: false, failure: mapLedgerFailure(children.code, children.detail) }
+      const grants = ledger.delegationGrantsFor(input.parentTaskID)
+      if (!grants.ok) return { ok: false, failure: mapLedgerFailure(grants.code, grants.detail) }
+      const parentFacts = ledger.recoveryFacts(input.parentTaskID)
+      if (!parentFacts.ok) return { ok: false, failure: mapLedgerFailure(parentFacts.code, parentFacts.detail) }
+      const childFacts = new Map<string, RecoveryFacts>()
+      for (const child of children.value) {
+        const facts = ledger.recoveryFacts(child.task.taskID)
+        if (!facts.ok) return { ok: false, failure: mapLedgerFailure(facts.code, facts.detail) }
+        childFacts.set(child.task.taskID, facts.value)
+      }
+      return { ok: true, parent: shown.value, parentFacts: parentFacts.value, children: children.value, grants: grants.value, childFacts }
+    }
+    const first = load()
+    if (!first.ok) return first
+    if (first.children.length > RECOVERY_CHILD_LIMIT || first.grants.filter((grant) => grant.state === "granted").length > RECOVERY_SOURCE_GRANT_LIMIT) {
+      return {
+        ok: false,
+        failure: {
+          code: "E_WATCH_UNSUPPORTED",
+          reason: "The parent cascade review set exceeds the bounded child/source limit.",
+        },
+      }
+    }
+    const port = recoveryPortFor()
+    const readObservation = async (): Promise<RecoveryObservation | null> => {
+      if (port?.observe === undefined) return null
+      try {
+        return await port.observe({ sessionID: first.parent.targetSessionID, taskID: first.parent.taskID })
+      } catch {
+        return null
+      }
+    }
+    const childSessions = [...first.children.map((child) => child.task.targetSessionID)]
+    const [parentScopeA, parentSessionA, childFactsA, observation] = await Promise.all([
+      recoveryScopeRead(first.parent.targetSessionID),
+      recoverySessionRead(first.parent.targetSessionID),
+      Promise.all(
+        childSessions.map(async (sessionID) => ({
+          scope: await recoveryScopeRead(sessionID),
+          session: await recoverySessionRead(sessionID),
+        })),
+      ),
+      input.mode === "limited-correction" || input.intent === "resume-monitoring"
+        ? readObservation()
+        : Promise.resolve(null),
+    ])
+    if (closing) return { ok: false, failure: closingFailure() }
+    const second = load()
+    if (!second.ok) return second
+    if (!sameCascadeBinding(first, second)) {
+      return {
+        ok: false,
+        failure: {
+          code: "E_WATCH_STALE",
+          reason: "The parent cascade child/source set changed during the review.",
+          detail: "binding-changed",
+        },
+      }
+    }
+    const [parentScopeB, parentSessionB, childFactsB] = await Promise.all([
+      recoveryScopeRead(second.parent.targetSessionID),
+      recoverySessionRead(second.parent.targetSessionID),
+      Promise.all(
+        [...second.children].map(async (child) => ({
+          scope: await recoveryScopeRead(child.task.targetSessionID),
+          session: await recoverySessionRead(child.task.targetSessionID),
+        })),
+      ),
+    ])
+    if (closing) return { ok: false, failure: closingFailure() }
+    const third = load()
+    if (!third.ok) return third
+    if (!sameCascadeBinding(second, third)) {
+      return {
+        ok: false,
+        failure: {
+          code: "E_WATCH_STALE",
+          reason: "The parent cascade child/source set changed during the review.",
+          detail: "binding-changed",
+        },
+      }
+    }
+    if (!sameRecoveryScope(parentScopeA, parentScopeB) || !sameSessionFact(parentSessionA, parentSessionB)) {
+      return {
+        ok: false,
+        failure: {
+          code: "E_WATCH_STALE",
+          reason: "The parent location/scope changed during the review.",
+          detail: "scope-changed",
+        },
+      }
+    }
+    if (childFactsA.length !== childFactsB.length) {
+      return {
+        ok: false,
+        failure: { code: "E_WATCH_STALE", reason: "The child set changed during the review.", detail: "binding-changed" },
+      }
+    }
+    for (let index = 0; index < childFactsA.length; index += 1) {
+      const before = childFactsA[index]
+      const after = childFactsB[index]
+      if (
+        before === undefined ||
+        after === undefined ||
+        !sameRecoveryScope(before.scope, after.scope) ||
+        !sameSessionFact(before.session, after.session)
+      ) {
+        return {
+          ok: false,
+          failure: {
+            code: "E_WATCH_STALE",
+            reason: "A child location/scope or one-hop fact changed during the review.",
+            detail: "scope-changed",
+          },
+        }
+      }
+    }
+    const parent = third.parent
+    const grants = third.grants
+    const activeGrants = grants.filter((grant) => grant.state === "granted")
+    const sourceViews: RecoverySourceGrantView[] = activeGrants.map(recoverySourceGrantView)
+    const parentScope = parentScopeB
+    const childReads: CascadeChildRead[] = third.children.map((child, index) => {
+      const linkGrant = grants.find((grant) => grant.grantID === child.link.grantID)
+      return {
+        child,
+        facts: third.childFacts.get(child.task.taskID)!,
+        scope: childFactsB[index]?.scope ?? null,
+        session: childFactsB[index]?.session ?? null,
+        sourceGrantState: linkGrant?.state === "granted" ? "granted" : "revoked",
+      }
+    })
+    const host: RecoveryHostFacts = {
+      contractVersion: observation?.contractVersion ?? null,
+      location: parentScope?.directory ?? null,
+      peerScope: parentScope?.peerScope ?? null,
+      bootID: observation?.bootID ?? null,
+      incarnation: observation?.incarnation ?? null,
+      revision: observation?.revision ?? null,
+      inboxFrontier: observation?.inboxFrontier ?? null,
+      inboxCoverage: observation?.inboxCoverage ?? null,
+      trusted: observation?.trusted ?? false,
+      gap: observation?.gap ?? false,
+      reason: observation?.reason ?? null,
+    }
+    const gate = recoveryGate({
+      task: parent,
+      oldOwnerActivation: parent.ownerActivation,
+      oldGeneration: parent.generation,
+      expectedTaskVersion: input.expectedParentVersion ?? parent.version,
+      newOwnerActivation: options.activationID,
+      targetSessionID: parent.targetSessionID,
+      mode: input.mode,
+      intent: input.intent,
+      ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      stop: third.parentFacts.stop,
+      taskAttemptOpen: third.parentFacts.attemptOpen,
+      sessionUnresolved: third.parentFacts.sessionUnresolved,
+      host,
+      directory: parentScope?.directory ?? null,
+      peerScope: parentScope?.peerScope ?? null,
+      closing,
+      now: options.now?.() ?? Date.now(),
+    })
+    const missing: string[] = []
+    if (input.expectedParentVersion !== undefined && parent.version !== input.expectedParentVersion) {
+      missing.push("the parent version changed")
+    }
+    if (third.children.length === 0 && activeGrants.length === 0) {
+      missing.push("the parent has no delegated children or active source grants; use ordinary recovery")
+    }
+    if (parentScope === null) {
+      missing.push("the current parent location and plugin scope cannot be verified")
+    }
+    if (parentSessionB === null) {
+      missing.push("the parent session's fresh one-hop fact is unavailable")
+    } else if (parentSessionB.parentID !== null) {
+      missing.push("the parent is not a top-level task")
+    }
+    for (const child of childReads) {
+      if (child.facts.stop.state !== "quiesced" || child.facts.stop.closedAt === null) {
+        missing.push(`the child ${child.child.task.taskID} has no closed quiescence proof`)
+      }
+      if (child.facts.attemptOpen) {
+        missing.push(`the child ${child.child.task.taskID} has an unresolved attempt`)
+      }
+      if (child.facts.sessionUnresolved) {
+        missing.push(`another task for child ${child.child.task.taskID} is unresolved`)
+      }
+      if (
+        child.scope === null ||
+        child.scope.directory !== parentScope?.directory ||
+        child.scope.peerScope !== parentScope?.peerScope ||
+        child.child.link.verifiedDirectory !== parentScope?.directory ||
+        child.child.link.verifiedScope !== parentScope?.peerScope
+      ) {
+        missing.push(`the child ${child.child.task.taskID} is at another location or scope`)
+      }
+      if (child.session === null || child.session.parentID !== parent.targetSessionID) {
+        missing.push(`the child ${child.child.task.taskID} has no fresh one-hop parent match`)
+      }
+    }
+    for (const grant of activeGrants) {
+      if (grant.ownerActivation !== parent.ownerActivation || grant.generation !== parent.generation) {
+        missing.push("an active source grant belongs to another parent owner or generation")
+      }
+      if (grant.scopeDirectory !== parentScope?.directory || grant.scopePeerScope !== parentScope?.peerScope) {
+        missing.push("an active source grant is at another location or scope")
+      }
+    }
+    if (!gate.allowed) missing.push(gate.missingEvidence ?? "the parent recovery gate is closed")
+    const authorized = missing.length === 0
+    const review = cascadeReviewFor(
+      parent,
+      input.mode,
+      input.intent,
+      input.deployment,
+      options.activationID,
+      childReads.map((child) => recoveryChildView(child.child, child.facts, child.sourceGrantState)),
+      sourceViews,
+    )
+    return {
+      ok: true,
+      value: {
+        ledger,
+        parent,
+        parentFacts: third.parentFacts,
+        parentScope,
+        parentSession: parentSessionB,
+        children: childReads,
+        grants,
+        observation,
+        host,
+        gate,
+        missingEvidence: missing[0] ?? null,
+        review,
+        authorized,
+      },
+    }
+  }
+
+  const sameDelegatedBinding = (
+    left: {
+      readonly parent: WatchTaskRecord
+      readonly child: WatchTaskRecord
+      readonly link: DelegatedTaskLink
+      readonly source: DelegationGrantRecord | null
+    },
+    right: {
+      readonly parent: WatchTaskRecord
+      readonly child: WatchTaskRecord
+      readonly link: DelegatedTaskLink
+      readonly source: DelegationGrantRecord | null
+    },
+  ): boolean =>
+    sameTaskBinding(left.parent, right.parent) &&
+    sameTaskBinding(left.child, right.child) &&
+    left.link.grantID === right.link.grantID &&
+    left.link.grantVersion === right.link.grantVersion &&
+    left.link.parentTaskID === right.link.parentTaskID &&
+    left.link.targetSessionID === right.link.targetSessionID &&
+    (left.source === null || right.source === null
+      ? left.source === right.source
+      : left.source.grantID === right.source.grantID &&
+        left.source.version === right.source.version &&
+        left.source.state === right.source.state)
 
   const application: Omit<WatchApplication, "settled" | "whenSettled"> = {
     status() {
@@ -1984,6 +2701,432 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       }
     },
 
+    async viewDelegatedRecovery(input) {
+      if (closing) return recoveryFailure(closingFailure())
+      const parentID = readIdentifier(input.parentTaskID, "parentTaskID")
+      if (!parentID.ok) return recoveryFailure(invalid(parentID.reason))
+      const childID = readIdentifier(input.childTaskID, "childTaskID")
+      if (!childID.ok) return recoveryFailure(invalid(childID.reason))
+      if (input.deployment !== undefined && input.mode !== "limited-correction") {
+        return recoveryFailure(invalid("alert recovery has no deployment declaration"))
+      }
+      if (input.mode === "limited-correction" && input.deployment === undefined) {
+        return recoveryFailure(invalid("limited recovery needs the deployment declaration"))
+      }
+      const read = await readDelegatedRecovery({
+        callerSessionID: input.callerSessionID,
+        parentTaskID: parentID.value,
+        childTaskID: childID.value,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      })
+      if (!read.ok) return recoveryFailure(read.failure)
+      const { review, authorized, child, ledger } = read.value
+      const built = authorized ? taskView(child, ledger) : undefined
+      return {
+        ok: true,
+        challenge: null,
+        task: built !== undefined && !("failure" in built) ? built.view : null,
+        capability: watchCapability(),
+        controls: watchControls(null),
+        review,
+        missingEvidence: read.value.missingEvidence,
+        failure: null,
+      }
+    },
+
+    async prepareDelegatedRecovery(input) {
+      if (closing) return recoveryFailure(closingFailure())
+      if (input.intent === "resume-monitoring") {
+        return recoveryFailure(
+          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
+          null,
+          "a verified new observation baseline",
+        )
+      }
+      const parentID = readIdentifier(input.parentTaskID, "parentTaskID")
+      if (!parentID.ok) return recoveryFailure(invalid(parentID.reason))
+      const childID = readIdentifier(input.childTaskID, "childTaskID")
+      if (!childID.ok) return recoveryFailure(invalid(childID.reason))
+      if (input.deployment !== undefined && input.mode !== "limited-correction") {
+        return recoveryFailure(invalid("alert recovery has no deployment declaration"))
+      }
+      if (input.mode === "limited-correction" && input.deployment === undefined) {
+        return recoveryFailure(invalid("limited recovery needs the deployment declaration"))
+      }
+      const read = await readDelegatedRecovery({
+        callerSessionID: input.callerSessionID,
+        parentTaskID: parentID.value,
+        childTaskID: childID.value,
+        expectedChildVersion: input.expectedVersion,
+        expectedParentVersion: input.expectedParentVersion,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      })
+      if (!read.ok) return recoveryFailure(read.failure)
+      const context = read.value
+      if (!context.authorized || context.missingEvidence !== null || context.scope === null) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_INVALID_TRANSITION",
+            reason: `Delegated recovery is not ready: ${context.missingEvidence ?? "missing facts"}.`,
+          },
+          context.review,
+          context.missingEvidence,
+        )
+      }
+      if (input.mode === "limited-correction" && context.observation === null) {
+        return recoveryFailure(
+          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
+          context.review,
+          "a verified host observation adapter",
+        )
+      }
+      const prepared = context.ledger.prepareDelegatedRecovery({
+        taskId: context.child.taskID,
+        callerSessionId: input.callerSessionID,
+        oldOwnerActivation: context.child.ownerActivation,
+        oldGeneration: context.child.generation,
+        expectedVersion: input.expectedVersion,
+        expectedParentVersion: input.expectedParentVersion,
+        newOwnerActivation: context.parent.ownerActivation,
+        targetSessionId: context.child.targetSessionID,
+        directory: context.scope.directory,
+        peerScope: context.scope.peerScope,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+        ...(context.observation === null
+          ? {}
+          : {
+              hostContractVersion: context.observation.contractVersion ?? undefined,
+              hostBootID: context.observation.bootID ?? undefined,
+              hostIncarnation: context.observation.incarnation ?? undefined,
+              hostRevision: context.observation.revision ?? undefined,
+              hostInboxFrontier: context.observation.inboxFrontier ?? undefined,
+              hostInboxCoverage: context.observation.inboxCoverage,
+            }),
+        at: options.now?.() ?? Date.now(),
+      })
+      if (!prepared.ok) return recoveryFailure(mapLedgerFailure(prepared.code, prepared.detail), context.review)
+      const built = taskView(context.child, context.ledger)
+      return {
+        ok: true,
+        challenge: prepared.value,
+        task: "failure" in built ? null : built.view,
+        capability: watchCapability(),
+        controls: watchControls(null),
+        review: context.review,
+        missingEvidence: null,
+        failure: null,
+      }
+    },
+
+    async confirmDelegatedRecovery(input) {
+      if (closing) return recoveryFailure(closingFailure())
+      if (input.intent === "resume-monitoring") {
+        return recoveryFailure(
+          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
+          null,
+          "a verified new observation baseline",
+        )
+      }
+      const parentID = readIdentifier(input.parentTaskID, "parentTaskID")
+      if (!parentID.ok) return recoveryFailure(invalid(parentID.reason))
+      const childID = readIdentifier(input.childTaskID, "childTaskID")
+      if (!childID.ok) return recoveryFailure(invalid(childID.reason))
+      const challenge = readIdentifier(input.challenge, "challenge")
+      if (!challenge.ok) return recoveryFailure(invalid(challenge.reason))
+      const termsDigest = readIdentifier(input.termsDigest, "termsDigest")
+      if (!termsDigest.ok) return recoveryFailure(invalid(termsDigest.reason))
+      if (input.deployment !== undefined && input.mode !== "limited-correction") {
+        return recoveryFailure(invalid("alert recovery has no deployment declaration"))
+      }
+      if (input.mode === "limited-correction" && input.deployment === undefined) {
+        return recoveryFailure(invalid("limited recovery needs the deployment declaration"))
+      }
+      const read = await readDelegatedRecovery({
+        callerSessionID: input.callerSessionID,
+        parentTaskID: parentID.value,
+        childTaskID: childID.value,
+        expectedChildVersion: input.expectedVersion,
+        expectedParentVersion: input.expectedParentVersion,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      })
+      if (!read.ok) return recoveryFailure(read.failure)
+      const context = read.value
+      if (!context.authorized || context.missingEvidence !== null || context.scope === null) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_INVALID_TRANSITION",
+            reason: `Delegated recovery is not ready: ${context.missingEvidence ?? "missing facts"}.`,
+          },
+          context.review,
+          context.missingEvidence,
+        )
+      }
+      if (input.mode === "limited-correction" && context.observation === null) {
+        return recoveryFailure(
+          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
+          context.review,
+          "a verified host observation adapter",
+        )
+      }
+      const confirmed = context.ledger.confirmDelegatedRecovery({
+        taskId: context.child.taskID,
+        callerSessionId: input.callerSessionID,
+        oldOwnerActivation: context.child.ownerActivation,
+        oldGeneration: context.child.generation,
+        expectedVersion: input.expectedVersion,
+        expectedParentVersion: input.expectedParentVersion,
+        newOwnerActivation: context.parent.ownerActivation,
+        targetSessionId: context.child.targetSessionID,
+        directory: context.scope.directory,
+        peerScope: context.scope.peerScope,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+        challenge: challenge.value,
+        termsDigest: termsDigest.value,
+        ...(context.observation === null
+          ? {}
+          : {
+              hostContractVersion: context.observation.contractVersion ?? undefined,
+              hostBootID: context.observation.bootID ?? undefined,
+              hostIncarnation: context.observation.incarnation ?? undefined,
+              hostRevision: context.observation.revision ?? undefined,
+              hostInboxFrontier: context.observation.inboxFrontier ?? undefined,
+              hostInboxCoverage: context.observation.inboxCoverage,
+            }),
+        at: options.now?.() ?? Date.now(),
+      })
+      if (!confirmed.ok) return recoveryFailure(mapLedgerFailure(confirmed.code, confirmed.detail), context.review)
+      notify()
+      const built = taskView(confirmed.value.task, context.ledger)
+      return {
+        ok: true,
+        challenge: null,
+        task: "failure" in built ? null : built.view,
+        capability: watchCapability(),
+        controls: watchControls(null),
+        review: context.review,
+        missingEvidence: null,
+        failure: null,
+      }
+    },
+
+    async viewParentCascade(input) {
+      if (closing) return recoveryFailure(closingFailure())
+      const parentID = readIdentifier(input.parentTaskID, "parentTaskID")
+      if (!parentID.ok) return recoveryFailure(invalid(parentID.reason))
+      if (input.deployment !== undefined && input.mode !== "limited-correction") {
+        return recoveryFailure(invalid("alert recovery has no deployment declaration"))
+      }
+      if (input.mode === "limited-correction" && input.deployment === undefined) {
+        return recoveryFailure(invalid("limited recovery needs the deployment declaration"))
+      }
+      const read = await readParentCascade({
+        callerSessionID: input.callerSessionID,
+        parentTaskID: parentID.value,
+        ...(input.expectedParentVersion === undefined
+          ? {}
+          : { expectedParentVersion: input.expectedParentVersion }),
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      })
+      if (!read.ok) return recoveryFailure(read.failure)
+      const context = read.value
+      const built = context.authorized ? taskView(context.parent, context.ledger) : undefined
+      return {
+        ok: true,
+        challenge: null,
+        task: built !== undefined && !("failure" in built) ? built.view : null,
+        capability: watchCapability(),
+        controls: watchControls(null),
+        review: context.review,
+        missingEvidence: context.missingEvidence,
+        failure: null,
+      }
+    },
+
+    async prepareParentCascade(input) {
+      if (closing) return recoveryFailure(closingFailure())
+      if (input.intent === "resume-monitoring") {
+        return recoveryFailure(
+          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
+          null,
+          "a verified new observation baseline",
+        )
+      }
+      const parentID = readIdentifier(input.parentTaskID, "parentTaskID")
+      if (!parentID.ok) return recoveryFailure(invalid(parentID.reason))
+      if (input.deployment !== undefined && input.mode !== "limited-correction") {
+        return recoveryFailure(invalid("alert recovery has no deployment declaration"))
+      }
+      if (input.mode === "limited-correction" && input.deployment === undefined) {
+        return recoveryFailure(invalid("limited recovery needs the deployment declaration"))
+      }
+      const read = await readParentCascade({
+        callerSessionID: input.callerSessionID,
+        parentTaskID: parentID.value,
+        expectedParentVersion: input.expectedVersion,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      })
+      if (!read.ok) return recoveryFailure(read.failure)
+      const context = read.value
+      if (!context.authorized || context.missingEvidence !== null || context.parentScope === null) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_INVALID_TRANSITION",
+            reason: `Parent cascade is not ready: ${context.missingEvidence ?? "missing facts"}.`,
+          },
+          context.review,
+          context.missingEvidence,
+        )
+      }
+      if (input.mode === "limited-correction" && context.observation === null) {
+        return recoveryFailure(
+          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
+          context.review,
+          "a verified host observation adapter",
+        )
+      }
+      const prepared = context.ledger.prepareParentCascade({
+        parentTaskId: context.parent.taskID,
+        callerSessionId: input.callerSessionID,
+        oldOwnerActivation: context.parent.ownerActivation,
+        oldGeneration: context.parent.generation,
+        expectedVersion: input.expectedVersion,
+        newOwnerActivation: options.activationID,
+        targetSessionId: context.parent.targetSessionID,
+        directory: context.parentScope.directory,
+        peerScope: context.parentScope.peerScope,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+        ...(context.observation === null
+          ? {}
+          : {
+              hostContractVersion: context.observation.contractVersion ?? undefined,
+              hostBootID: context.observation.bootID ?? undefined,
+              hostIncarnation: context.observation.incarnation ?? undefined,
+              hostRevision: context.observation.revision ?? undefined,
+              hostInboxFrontier: context.observation.inboxFrontier ?? undefined,
+              hostInboxCoverage: context.observation.inboxCoverage,
+            }),
+        at: options.now?.() ?? Date.now(),
+      })
+      if (!prepared.ok) return recoveryFailure(mapLedgerFailure(prepared.code, prepared.detail), context.review)
+      const built = taskView(context.parent, context.ledger)
+      return {
+        ok: true,
+        challenge: prepared.value,
+        task: "failure" in built ? null : built.view,
+        capability: watchCapability(),
+        controls: watchControls(null),
+        review: context.review,
+        missingEvidence: null,
+        failure: null,
+      }
+    },
+
+    async confirmParentCascade(input) {
+      if (closing) return recoveryFailure(closingFailure())
+      if (input.intent === "resume-monitoring") {
+        return recoveryFailure(
+          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
+          null,
+          "a verified new observation baseline",
+        )
+      }
+      const parentID = readIdentifier(input.parentTaskID, "parentTaskID")
+      if (!parentID.ok) return recoveryFailure(invalid(parentID.reason))
+      const challenge = readIdentifier(input.challenge, "challenge")
+      if (!challenge.ok) return recoveryFailure(invalid(challenge.reason))
+      const termsDigest = readIdentifier(input.termsDigest, "termsDigest")
+      if (!termsDigest.ok) return recoveryFailure(invalid(termsDigest.reason))
+      if (input.deployment !== undefined && input.mode !== "limited-correction") {
+        return recoveryFailure(invalid("alert recovery has no deployment declaration"))
+      }
+      if (input.mode === "limited-correction" && input.deployment === undefined) {
+        return recoveryFailure(invalid("limited recovery needs the deployment declaration"))
+      }
+      const read = await readParentCascade({
+        callerSessionID: input.callerSessionID,
+        parentTaskID: parentID.value,
+        expectedParentVersion: input.expectedVersion,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+      })
+      if (!read.ok) return recoveryFailure(read.failure)
+      const context = read.value
+      if (!context.authorized || context.missingEvidence !== null || context.parentScope === null) {
+        return recoveryFailure(
+          {
+            code: "E_WATCH_INVALID_TRANSITION",
+            reason: `Parent cascade is not ready: ${context.missingEvidence ?? "missing facts"}.`,
+          },
+          context.review,
+          context.missingEvidence,
+        )
+      }
+      if (input.mode === "limited-correction" && context.observation === null) {
+        return recoveryFailure(
+          unsupported("Limited correction needs a verified host observation adapter; none is wired."),
+          context.review,
+          "a verified host observation adapter",
+        )
+      }
+      const confirmed = context.ledger.confirmParentCascade({
+        parentTaskId: context.parent.taskID,
+        callerSessionId: input.callerSessionID,
+        oldOwnerActivation: context.parent.ownerActivation,
+        oldGeneration: context.parent.generation,
+        expectedVersion: input.expectedVersion,
+        newOwnerActivation: options.activationID,
+        targetSessionId: context.parent.targetSessionID,
+        directory: context.parentScope.directory,
+        peerScope: context.parentScope.peerScope,
+        mode: input.mode,
+        intent: input.intent,
+        ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
+        challenge: challenge.value,
+        termsDigest: termsDigest.value,
+        ...(context.observation === null
+          ? {}
+          : {
+              hostContractVersion: context.observation.contractVersion ?? undefined,
+              hostBootID: context.observation.bootID ?? undefined,
+              hostIncarnation: context.observation.incarnation ?? undefined,
+              hostRevision: context.observation.revision ?? undefined,
+              hostInboxFrontier: context.observation.inboxFrontier ?? undefined,
+              hostInboxCoverage: context.observation.inboxCoverage,
+            }),
+        at: options.now?.() ?? Date.now(),
+      })
+      if (!confirmed.ok) return recoveryFailure(mapLedgerFailure(confirmed.code, confirmed.detail), context.review)
+      notify()
+      const built = taskView(confirmed.value.parent, context.ledger)
+      return {
+        ok: true,
+        challenge: null,
+        task: "failure" in built ? null : built.view,
+        capability: watchCapability(),
+        controls: watchControls(null),
+        review: context.review,
+        missingEvidence: null,
+        failure: null,
+      }
+    },
+
     liveTasks() {
       const current = ensure()
       if (current.ledger === undefined) return []
@@ -2041,6 +3184,12 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     viewRecovery: (input) => track(application.viewRecovery(input)),
     prepareRecovery: (input) => track(application.prepareRecovery(input)),
     confirmRecovery: (input) => track(application.confirmRecovery(input)),
+    viewDelegatedRecovery: (input) => track(application.viewDelegatedRecovery(input)),
+    prepareDelegatedRecovery: (input) => track(application.prepareDelegatedRecovery(input)),
+    confirmDelegatedRecovery: (input) => track(application.confirmDelegatedRecovery(input)),
+    viewParentCascade: (input) => track(application.viewParentCascade(input)),
+    prepareParentCascade: (input) => track(application.prepareParentCascade(input)),
+    confirmParentCascade: (input) => track(application.confirmParentCascade(input)),
     receipt: (input) => track(application.receipt(input)),
     async settled(timeoutMs = 10_000) {
       const pending = [...inFlight]
@@ -2101,6 +3250,189 @@ function invalid(reason: string): WatchFailure {
 
 function unsupported(reason: string): WatchFailure {
   return { code: "E_WATCH_UNSUPPORTED", reason }
+}
+
+function recoveryChildView(
+  child: DelegatedChildRecord,
+  facts: RecoveryFacts,
+  sourceGrantState: "granted" | "revoked",
+): RecoveryCascadeChildView {
+  const derived = facts.grant
+  return {
+    taskID: child.task.taskID,
+    targetSessionID: child.task.targetSessionID,
+    ownerActivation: child.task.ownerActivation,
+    generation: child.task.generation,
+    version: child.task.version,
+    watchState: child.task.watchState,
+    taskState: child.task.taskState,
+    stopClosedAt: facts.stop.closedAt ?? 0,
+    sourceGrantID: child.link.grantID,
+    sourceGrantVersion: child.link.grantVersion,
+    sourceGrantState,
+    derivedGrantID: derived?.grantID ?? null,
+    derivedGrantVersion: derived?.version ?? null,
+    derivedGrantState: derived?.state ?? null,
+    goal: null,
+  }
+}
+
+function recoverySourceGrantView(grant: DelegationGrantRecord): RecoverySourceGrantView {
+  return {
+    grantID: grant.grantID,
+    version: grant.version,
+    targetSessionID: grant.scopeTargetSessionID,
+    mode: grant.mode,
+  }
+}
+
+function delegatedReviewFor(
+  parent: WatchTaskRecord,
+  child: WatchTaskRecord,
+  source: DelegationGrantRecord | null,
+  mode: WatchMode,
+  intent: RecoveryIntent,
+  deployment: "single-host-same-location" | undefined,
+  ownerActivation: string,
+  resultingWatchState: "active" | "paused" | null,
+): RecoveryReviewView {
+  return {
+    terms: WATCH_DELEGATED_RECOVERY_TERMS,
+    branch: "child-rebind",
+    newOwnerActivation: ownerActivation,
+    newOwnerDescription: "this plugin instance at this location",
+    intent,
+    resultingWatchState,
+    targetSessionID: child.targetSessionID,
+    goal: child.goal,
+    mode,
+    deployment: deployment ?? null,
+    expectedTaskVersion: child.version,
+    expectedParentVersion: parent.version,
+    oldOwnerActivation: child.ownerActivation,
+    oldGeneration: child.generation,
+    parentTaskID: parent.taskID,
+    childTaskID: child.taskID,
+    children: [],
+    sourceGrants: source === null ? [] : [recoverySourceGrantView(source)],
+  }
+}
+
+function cascadeReviewFor(
+  parent: WatchTaskRecord,
+  mode: WatchMode,
+  intent: RecoveryIntent,
+  deployment: "single-host-same-location" | undefined,
+  ownerActivation: string,
+  children: readonly RecoveryCascadeChildView[],
+  sourceGrants: readonly RecoverySourceGrantView[],
+): RecoveryReviewView {
+  return {
+    terms: WATCH_PARENT_CASCADE_TERMS,
+    branch: "parent-cascade",
+    newOwnerActivation: ownerActivation,
+    newOwnerDescription: "this plugin instance at this location",
+    intent,
+    resultingWatchState: parent.watchState === "paused" ? "paused" : "active",
+    targetSessionID: parent.targetSessionID,
+    goal: parent.goal,
+    mode,
+    deployment: deployment ?? null,
+    expectedTaskVersion: parent.version,
+    expectedParentVersion: null,
+    oldOwnerActivation: parent.ownerActivation,
+    oldGeneration: parent.generation,
+    parentTaskID: parent.taskID,
+    childTaskID: null,
+    children,
+    sourceGrants,
+  }
+}
+
+function sameCascadeBinding(
+  left: {
+    readonly parent: WatchTaskRecord
+    readonly parentFacts: RecoveryFacts
+    readonly children: readonly DelegatedChildRecord[]
+    readonly grants: readonly DelegationGrantRecord[]
+    readonly childFacts: ReadonlyMap<string, RecoveryFacts>
+  },
+  right: {
+    readonly parent: WatchTaskRecord
+    readonly parentFacts: RecoveryFacts
+    readonly children: readonly DelegatedChildRecord[]
+    readonly grants: readonly DelegationGrantRecord[]
+    readonly childFacts: ReadonlyMap<string, RecoveryFacts>
+  },
+): boolean {
+  if (!sameTaskBinding(left.parent, right.parent)) return false
+  if (!sameRecoveryFacts(left.parentFacts, right.parentFacts)) return false
+  if (left.children.length !== right.children.length) return false
+  for (let index = 0; index < left.children.length; index += 1) {
+    const before = left.children[index]
+    const after = right.children[index]
+    if (before === undefined || after === undefined) return false
+    if (!sameTaskBinding(before.task, after.task)) return false
+    if (before.link.grantID !== after.link.grantID || before.link.grantVersion !== after.link.grantVersion) {
+      return false
+    }
+    const beforeFacts = left.childFacts.get(before.task.taskID)
+    const afterFacts = right.childFacts.get(after.task.taskID)
+    if (beforeFacts === undefined || afterFacts === undefined) return false
+    if (!sameRecoveryFacts(beforeFacts, afterFacts)) return false
+  }
+  const leftGrants = left.grants.filter((grant) => grant.state === "granted")
+  const rightGrants = right.grants.filter((grant) => grant.state === "granted")
+  if (leftGrants.length !== rightGrants.length) return false
+  for (let index = 0; index < leftGrants.length; index += 1) {
+    const before = leftGrants[index]
+    const after = rightGrants[index]
+    if (before === undefined || after === undefined) return false
+    if (
+      before.grantID !== after.grantID ||
+      before.version !== after.version ||
+      before.scopeTargetSessionID !== after.scopeTargetSessionID ||
+      before.mode !== after.mode
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function sameRecoveryFacts(left: RecoveryFacts, right: RecoveryFacts): boolean {
+  return (
+    left.stop.state === right.stop.state &&
+    left.stop.ownerActivation === right.stop.ownerActivation &&
+    left.stop.generation === right.stop.generation &&
+    left.stop.closedAt === right.stop.closedAt &&
+    left.attemptOpen === right.attemptOpen &&
+    left.sessionUnresolved === right.sessionUnresolved &&
+    (left.grant === null || right.grant === null
+      ? left.grant === right.grant
+      : left.grant.grantID === right.grant.grantID &&
+        left.grant.version === right.grant.version &&
+        left.grant.state === right.grant.state)
+  )
+}
+
+function sameTaskBinding(left: WatchTaskRecord, right: WatchTaskRecord): boolean {
+  return (
+    left.taskID === right.taskID &&
+    left.initiatorSessionID === right.initiatorSessionID &&
+    left.targetSessionID === right.targetSessionID &&
+    left.ownerActivation === right.ownerActivation &&
+    left.generation === right.generation &&
+    left.version === right.version
+  )
+}
+
+function sameSessionFact(
+  left: { readonly parentID: string | null; readonly directory: string } | null,
+  right: { readonly parentID: string | null; readonly directory: string } | null,
+): boolean {
+  if (left === null || right === null) return left === right
+  return left.parentID === right.parentID && left.directory === right.directory
 }
 
 function sameRecoveryScope(left: RecoveryScopeFacts | null, right: RecoveryScopeFacts | null): boolean {
