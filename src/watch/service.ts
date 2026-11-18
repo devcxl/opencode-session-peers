@@ -2582,7 +2582,14 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       // A delegated child's content is not returned by the ordinary recovery
       // view; its authority belongs to the delegated branch.
       const taskResult = delegated !== null || "failure" in built ? null : built.view
-      const missingEvidence = delegated ?? (gate.allowed ? null : gate.missingEvidence)
+      const typedEvidence = read.value.evidenceMissing
+      const missingEvidence =
+        delegated ??
+        (gate.allowed
+          ? null
+          : typedEvidence !== null && isHostEvidenceGate(gate.stopReason)
+            ? typedEvidence
+            : gate.missingEvidence)
       // A read that found the task is a successful view even when recovery is
       // not ready: the caller needs the review and the missing fact, not an
       // empty error state.
@@ -2620,11 +2627,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       })
       if (!read.ok) return recoveryFailure(read.failure)
       const { task, facts, gate, evidence, scope } = read.value
-      const hostEvidence =
-        evidence?.kind === "stable" &&
-        (input.mode === "limited-correction" || input.intent === "resume-monitoring")
-          ? evidence
-          : null
+      const needsHost = input.mode === "limited-correction" || input.intent === "resume-monitoring"
+      const hostEvidence = needsHost && evidence?.kind === "stable" ? evidence : null
       const review = recoveryReviewFor(
         task,
         input.mode,
@@ -2652,6 +2656,13 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         )
       }
       if (!gate.allowed) {
+        if (read.value.evidenceMissing !== null && isHostEvidenceGate(gate.stopReason)) {
+          return recoveryFailure(
+            unsupported(`Resume needs verified fresh evidence; ${read.value.evidenceMissing}.`),
+            review,
+            read.value.evidenceMissing,
+          )
+        }
         return recoveryFailure(recoveryGateFailure(gate.stopReason), review, gate.missingEvidence)
       }
       if (scope === null) {
@@ -2727,11 +2738,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       })
       if (!read.ok) return recoveryFailure(read.failure)
       const { task, facts, gate, evidence, scope } = read.value
-      const hostEvidence =
-        evidence?.kind === "stable" &&
-        (input.mode === "limited-correction" || input.intent === "resume-monitoring")
-          ? evidence
-          : null
+      const needsHost = input.mode === "limited-correction" || input.intent === "resume-monitoring"
+      const hostEvidence = needsHost && evidence?.kind === "stable" ? evidence : null
       const review = recoveryReviewFor(
         task,
         input.mode,
@@ -2759,6 +2767,13 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         )
       }
       if (!gate.allowed) {
+        if (read.value.evidenceMissing !== null && isHostEvidenceGate(gate.stopReason)) {
+          return recoveryFailure(
+            unsupported(`Resume needs verified fresh evidence; ${read.value.evidenceMissing}.`),
+            review,
+            read.value.evidenceMissing,
+          )
+        }
         return recoveryFailure(recoveryGateFailure(gate.stopReason), review, gate.missingEvidence)
       }
       if (scope === null || facts.stop.closedAt === null) {
@@ -3820,6 +3835,13 @@ function sameRecoveryScope(left: RecoveryScopeFacts | null, right: RecoveryScope
   return left.directory === right.directory && left.peerScope === right.peerScope
 }
 
+const isHostEvidenceGate = (reason: RecoveryStopReason | null): boolean =>
+  reason === "host-contract-missing" ||
+  reason === "host-untrusted" ||
+  reason === "host-gap" ||
+  reason === "host-incarnation-mismatch" ||
+  reason === "resume-host-unready"
+
 function recoveryGateFailure(reason: RecoveryStopReason | null): WatchFailure {
   switch (reason) {
     case null:
@@ -3865,6 +3887,11 @@ function recoveryGateFailure(reason: RecoveryStopReason | null): WatchFailure {
       return {
         code: "E_WATCH_INVALID_TRANSITION",
         reason: "A same-activation resume requires an already paused task.",
+      }
+    case "reported-wait-open":
+      return {
+        code: "E_WATCH_INVALID_TRANSITION",
+        reason: "An uncleared reported wait still blocks resume; clear the matching wait and review again.",
       }
     case "target-mismatch":
     case "location-mismatch":

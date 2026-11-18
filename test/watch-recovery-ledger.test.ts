@@ -124,6 +124,55 @@ function quiesce(ledger: WatchLedger, task: WatchTaskRecord, clock: { value: num
   if (!completed.ok) throw new Error(`${completed.code}: ${completed.detail}`)
 }
 
+function reportWait(
+  ledger: WatchLedger,
+  task: WatchTaskRecord,
+  waitID: string,
+  reportID: string,
+  waitUntil?: number,
+): WatchTaskRecord {
+  const reported = ledger.report({
+    taskId: task.taskID,
+    callerSessionId: "ses_a",
+    expectedVersion: task.version,
+    reportId: reportID,
+    kind: "waiting",
+    evidence: {
+      waitKind: "human",
+      waitFor: "a reply",
+      reason: "waiting for the user",
+      reference: `ref-${waitID}`,
+      waitID,
+      ...(waitUntil === undefined ? {} : { waitUntil }),
+    },
+  })
+  if (!reported.ok) throw new Error(`${reported.code}: ${reported.detail}`)
+  return reported.value.task
+}
+
+function clearWait(
+  ledger: WatchLedger,
+  task: WatchTaskRecord,
+  waitID: string,
+  reportID: string,
+): WatchTaskRecord {
+  const cleared = ledger.report({
+    taskId: task.taskID,
+    callerSessionId: "ses_a",
+    expectedVersion: task.version,
+    reportId: reportID,
+    kind: "progress",
+    evidence: {
+      summary: "reply arrived",
+      reference: "ref-clear",
+      clearsWaitID: waitID,
+      clearEvidence: "the user replied",
+    },
+  })
+  if (!cleared.ok) throw new Error(`${cleared.code}: ${cleared.detail}`)
+  return cleared.value.task
+}
+
 function prepare(
   ledger: WatchLedger,
   task: WatchTaskRecord,
@@ -1154,9 +1203,11 @@ describeRecovery("recovery ledger", () => {
         mode: "alert",
         hostFence: { inboxOrdinal: 8 },
       })
-      const rawBefore = new Database(ledger.path)
+      const rawBeforeDb = new Database(ledger.path)
+      const rawBefore = rawBeforeDb
         .query("SELECT attempts_used, created_at FROM watch_tasks WHERE task_id = ?")
         .get(task.taskID) as { attempts_used: number; created_at: number }
+      rawBeforeDb.close()
       const before = ledger.show({ taskID: task.taskID, sessionID: "ses_a" })
       clock.value += 1
       const changed = confirm(ledger, paused.value.task, "alert", prepared.value, clock, {
@@ -1198,9 +1249,11 @@ describeRecovery("recovery ledger", () => {
           ownerActivation: OWNER,
         }),
       ).toMatchObject({ ok: true, value: { state: "quiesced" } })
-      const rawAfter = new Database(ledger.path)
+      const rawAfterDb = new Database(ledger.path)
+      const rawAfter = rawAfterDb
         .query("SELECT attempts_used, created_at FROM watch_tasks WHERE task_id = ?")
         .get(task.taskID) as { attempts_used: number; created_at: number }
+      rawAfterDb.close()
       expect(rawAfter).toEqual(rawBefore)
     } finally {
       ledger.close()
@@ -1477,6 +1530,191 @@ describeRecovery("recovery ledger", () => {
       })
     } finally {
       limited.close()
+    }
+  })
+
+  test("resume refuses an uncleared reported wait and succeeds only after its matching clear", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      let task = seed(ledger, clock)
+      task = reportWait(ledger, task, "wait-1", "wait-report-1")
+      const paused = ledger.control({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(ledger, paused.value.task, clock)
+      const host = {
+        intent: "resume-monitoring",
+        newOwnerActivation: OWNER,
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxOrdinal: 8,
+        hostInboxCoverage: "exact",
+      }
+      expect(prepare(ledger, paused.value.task, "alert", clock, host)).toMatchObject({
+        ok: false,
+        code: "invalid_transition",
+      })
+      expect(ledger.show({ taskID: task.taskID, sessionID: "ses_a" })).toMatchObject({
+        ok: true,
+        value: { watchState: "paused", version: paused.value.task.version },
+      })
+
+      // A later report reports the same wait as expired, but it stays open.
+      task = reportWait(ledger, paused.value.task, "wait-1", "wait-report-expired", 1)
+      expect(prepare(ledger, task, "alert", clock, host)).toMatchObject({
+        ok: false,
+        code: "invalid_transition",
+      })
+
+      task = clearWait(ledger, task, "wait-1", "wait-clear-1")
+      const prepared = prepare(ledger, task, "alert", clock, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const confirmed = confirm(ledger, task, "alert", prepared.value, clock, host)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task).toMatchObject({
+        watchState: "active",
+        ownerActivation: OWNER,
+        generation: task.generation + 1,
+      })
+      expect(ledger.recoveryAudit(task.taskID)).toMatchObject({
+        ok: true,
+        value: { intent: "resume-monitoring" },
+      })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("a wait reported after resume prepare changes the version and blocks confirm without consuming", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      const paused = ledger.control({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(ledger, paused.value.task, clock)
+      const host = {
+        intent: "resume-monitoring",
+        newOwnerActivation: OWNER,
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxOrdinal: 8,
+        hostInboxCoverage: "exact",
+      }
+      const prepared = prepare(ledger, paused.value.task, "alert", clock, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      const changed = reportWait(ledger, paused.value.task, "wait-after-prepare", "wait-after-prepare")
+      const refused = confirm(ledger, changed, "alert", prepared.value, clock, host)
+      expect(refused).toMatchObject({ ok: false, code: "stale_version" })
+      const raw = new Database(ledger.path)
+      const row = raw
+        .query("SELECT consumed_at FROM watch_recovery_challenges WHERE challenge = ?")
+        .get(prepared.value.challenge) as { consumed_at: number | null }
+      raw.close()
+      expect(row.consumed_at).toBeNull()
+      expect(ledger.show({ taskID: task.taskID, sessionID: "ses_a" })).toMatchObject({
+        ok: true,
+        value: { watchState: "paused", version: changed.version },
+      })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("resume keeps three spent attempts and their episode/timing rows", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      let task = seed(ledger, clock, "limited-correction")
+      const policy = { observationMs: 10, windowMs: 10_000 }
+      for (let index = 1; index <= 3; index += 1) {
+        const reserved = ledger.reserveCorrection({
+          taskId: task.taskID,
+          callerSessionId: "ses_a",
+          ownerActivation: OWNER,
+          expectedVersion: task.version,
+          generation: task.generation,
+          reservationId: `resume-budget-${index}`,
+          at: clock.value,
+          policy,
+        })
+        if (!reserved.ok) throw new Error(`${reserved.code}: ${reserved.detail}`)
+        task = reserved.value.task
+        const aborted = ledger.abortCorrection({
+          taskId: task.taskID,
+          reservationId: `resume-budget-${index}`,
+          ownerActivation: OWNER,
+          expectedVersion: task.version,
+          generation: task.generation,
+          at: clock.value,
+        })
+        if (!aborted.ok) throw new Error(`${aborted.code}: ${aborted.detail}`)
+        clock.value += policy.observationMs + 1
+      }
+      expect(task.attemptsUsed).toBe(3)
+      const before = ledger.correction(task.taskID)
+      if (!before.ok) throw new Error(`${before.code}: ${before.detail}`)
+      const attemptsBefore = before.value.attempts
+
+      const paused = ledger.control({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(ledger, paused.value.task, clock)
+      const host = {
+        intent: "resume-monitoring",
+        deployment: "single-host-same-location",
+        newOwnerActivation: OWNER,
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxOrdinal: 8,
+        hostInboxCoverage: "exact",
+      }
+      const prepared = prepare(ledger, paused.value.task, "limited-correction", clock, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const confirmed = confirm(ledger, paused.value.task, "limited-correction", prepared.value, clock, host)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task.attemptsUsed).toBe(3)
+      const after = ledger.correction(task.taskID)
+      if (!after.ok) throw new Error(`${after.code}: ${after.detail}`)
+      expect(after.value.attempts).toEqual(attemptsBefore)
+      const fourth = ledger.reserveCorrection({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        ownerActivation: OWNER,
+        expectedVersion: confirmed.value.task.version,
+        generation: confirmed.value.task.generation,
+        reservationId: "resume-budget-4",
+        at: clock.value + 1,
+        policy,
+      })
+      expect(fourth).toMatchObject({ ok: false, code: "attempt_limit" })
+    } finally {
+      ledger.close()
     }
   })
 

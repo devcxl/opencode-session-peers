@@ -210,6 +210,38 @@ describe("recovery gate", () => {
     })
   })
 
+  test("resume refuses an uncleared or expired reported wait, while transfer-only is unchanged", () => {
+    const wait = {
+      waitID: "wait-1",
+      waitKind: "human" as const,
+      waitFor: "a reply",
+      reason: "waiting for the user",
+      reference: "ref-1",
+      at: 1_000,
+    }
+    const open = task({ watchState: "paused", reportedWaits: [wait] })
+    expect(
+      recoveryGate(input({ task: open, intent: "resume-monitoring" })),
+    ).toMatchObject({ allowed: false, stopReason: "reported-wait-open" })
+    const expired = task({
+      watchState: "paused",
+      reportedWaits: [{ ...wait, waitUntil: 1_500 }],
+    })
+    expect(
+      recoveryGate(input({ task: expired, intent: "resume-monitoring" })),
+    ).toMatchObject({ allowed: false, stopReason: "reported-wait-open" })
+    const cleared = task({
+      watchState: "paused",
+      reportedWaits: [{ ...wait, clearedAt: 2_000, clearEvidence: "reply arrived" }],
+    })
+    expect(
+      recoveryGate(input({ task: cleared, intent: "resume-monitoring" })),
+    ).toMatchObject({ allowed: true, resultingWatchState: "active" })
+    expect(
+      recoveryGate(input({ task: open, intent: "transfer-only" })),
+    ).toMatchObject({ allowed: true, resultingWatchState: "paused" })
+  })
+
   test("same-owner resume is paused-only, while cross-owner resume keeps the baseline rules", () => {
     const paused = task({ watchState: "paused" })
     expect(

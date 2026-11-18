@@ -216,6 +216,7 @@ export type RecoveryGate =
   | "scope"
   | "mode"
   | "intent"
+  | "reported-wait"
   | "deployment"
   | "host"
   | "terms"
@@ -246,6 +247,7 @@ export type RecoveryStopReason =
   | "new-owner-invalid"
   | "new-owner-same"
   | "resume-active"
+  | "reported-wait-open"
   | "target-mismatch"
   | "location-unknown"
   | "location-mismatch"
@@ -431,6 +433,20 @@ export function recoveryGate(input: RecoveryGateInput): RecoveryGateResult {
 
   push("intent", intent.ok, intent.ok ? intent.value : intent.reason, "transfer-only or resume-monitoring")
   if (!intent.ok) return stop(gates, "intent-invalid")
+
+  if (intent.value === "resume-monitoring") {
+    // A previously reported wait is a current business wait until it is
+    // cleared, even after its deadline. Transfer-only keeps its existing
+    // paused/active semantics.
+    const openWaits = input.task.reportedWaits.filter((wait) => wait.clearedAt === undefined)
+    push(
+      "reported-wait",
+      openWaits.length === 0,
+      openWaits.length === 0 ? "none" : openWaits.map((wait) => wait.waitID).join(","),
+      "no uncleared reported wait",
+    )
+    if (openWaits.length > 0) return stop(gates, "reported-wait-open")
+  }
 
   const host = input.host
   const hostFence =

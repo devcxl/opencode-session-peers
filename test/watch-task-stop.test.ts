@@ -17,6 +17,8 @@ import { createTaskStopCoordinator, type TaskStopCoordinator } from "../src/watc
 import { createDelegationAuthority } from "../src/watch/delegation-authority.ts"
 import { createWatchApplication } from "../src/watch/service.ts"
 import { collectRecoveryEvidence } from "../src/watch/recovery-evidence.ts"
+import { watchRecoveryRpc } from "../src/watch/recovery-rpc.ts"
+import { readWatchRecoveryPayload } from "../src/watch/recovery-contract.ts"
 import type { SessionObservationEvidence, SessionObservationPort } from "../src/host/observation.ts"
 import type { PermissionLookup } from "../src/host/permission.ts"
 import type { RecordStore } from "../src/host/storage.ts"
@@ -935,26 +937,63 @@ describeStop("one-task pause/drain", () => {
 
       const beforeConfirmSamples = sampled.get(taskA.taskID) ?? 0
       const beforeConfirmSameLocation = sameLocationA
-      const prepared = await app.prepareRecovery({
-        callerSessionID: TASK_A,
+      const rpcDeps = { enabled: true, watch: app, sessions: ports.sessions, directory }
+      const prepareInput = {
+        operation: "prepare" as const,
+        sessionID: TASK_A,
+        branch: "ordinary" as const,
+        taskID: recordA.value.taskID,
+        expectedVersion: recordA.value.version,
+        mode: "alert" as const,
+        intent: "resume-monitoring" as const,
+      }
+      const prepared = await watchRecoveryRpc(rpcDeps, prepareInput)
+      const preparedPayload = readWatchRecoveryPayload(prepared)
+      if (preparedPayload === undefined) throw new Error("prepare payload did not decode")
+      if (!preparedPayload.ok || preparedPayload.challenge === null) {
+        throw new Error(JSON.stringify(preparedPayload.failure))
+      }
+      const nonce = preparedPayload.challenge.challenge
+      expect(nonce.length).toBeGreaterThan(0)
+      expect(ledger.recoveryChallenge(recordA.value.taskID)).toMatchObject({
+        ok: true,
+        value: { hostFence: { inboxOrdinal: 1 } },
+      })
+      expect(
+        await watchRecoveryRpc(rpcDeps, { ...prepareInput, hostFence: {} }),
+      ).toMatchObject({ ok: false, failure: { code: "E_WATCH_INVALID" } })
+      const viewed = await watchRecoveryRpc(rpcDeps, {
+        operation: "view",
+        sessionID: TASK_A,
+        branch: "ordinary",
+        taskID: recordA.value.taskID,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      const viewedPayload = readWatchRecoveryPayload(viewed)
+      if (viewedPayload === undefined) throw new Error("view payload did not decode")
+      expect(viewedPayload.challenge).toBeNull()
+      expect(JSON.stringify(viewedPayload)).not.toContain(nonce)
+
+      const confirmed = await watchRecoveryRpc(rpcDeps, {
+        operation: "confirm",
+        sessionID: TASK_A,
+        branch: "ordinary",
         taskID: recordA.value.taskID,
         expectedVersion: recordA.value.version,
         mode: "alert",
         intent: "resume-monitoring",
+        challenge: nonce,
+        termsDigest: preparedPayload.challenge.termsDigest,
       })
-      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
-      expect(prepared.challenge.hostFence).toMatchObject({ inboxOrdinal: 1 })
-      const confirmed = await app.confirmRecovery({
-        callerSessionID: TASK_A,
-        taskID: recordA.value.taskID,
-        expectedVersion: recordA.value.version,
-        challenge: prepared.challenge.challenge,
-        termsDigest: prepared.challenge.termsDigest,
-        mode: "alert",
-        intent: "resume-monitoring",
-      })
-      if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
-      expect(confirmed.task).toMatchObject({ watchState: "active", ownership: "this-instance" })
+      const confirmedPayload = readWatchRecoveryPayload(confirmed)
+      if (confirmedPayload === undefined) throw new Error("confirm payload did not decode")
+      if (!confirmedPayload.ok || confirmedPayload.task === null) {
+        throw new Error(JSON.stringify(confirmedPayload.failure))
+      }
+      expect(confirmedPayload.challenge).toBeNull()
+      expect(JSON.stringify(confirmedPayload)).not.toContain(nonce)
+      expect(confirmedPayload.task).toMatchObject({ watchState: "active", ownership: "this-instance" })
       expect(ledger.show({ taskID: recordA.value.taskID, sessionID: TASK_A })).toMatchObject({
         ok: true,
         value: {

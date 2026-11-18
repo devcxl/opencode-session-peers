@@ -566,7 +566,8 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
     throw new LedgerRecoveryFailure("invalid_input", "limited recovery needs the deployment declaration")
   }
   let hostFence: RecoveryHostFence | null = null
-  if (mode.value === "limited-correction" || resume) {
+  const needsHost = mode.value === "limited-correction" || resume
+  if (needsHost) {
     const fence = readRecoveryHostFence({
       contractVersion: input.hostContractVersion,
       bootID: input.hostBootID,
@@ -628,6 +629,7 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
   }
 
   assertOrdinaryRecoveryAllowed(host.db, taskID)
+  if (resume) requireNoOpenReportedWait(host, taskID)
 
   const stop = stopRow(host.db, taskID, input.oldGeneration, oldOwner)
   if (stop === null) throw new LedgerRecoveryFailure("not_claimable", "no quiescence record matches the old executor")
@@ -769,7 +771,8 @@ export function confirmRecovery(
     throw new LedgerRecoveryFailure("invalid_input", "limited recovery needs the deployment declaration")
   }
   let hostFence: RecoveryHostFence | null = null
-  if (mode.value === "limited-correction" || resume) {
+  const needsHost = mode.value === "limited-correction" || resume
+  if (needsHost) {
     const fence = readRecoveryHostFence({
       contractVersion: input.hostContractVersion,
       bootID: input.hostBootID,
@@ -850,6 +853,7 @@ export function confirmRecovery(
   }
 
   assertOrdinaryRecoveryAllowed(host.db, taskID)
+  if (resume) requireNoOpenReportedWait(host, taskID)
 
   const stop = stopRow(host.db, taskID, input.oldGeneration, oldOwner)
   if (stop === null || stop.state !== "quiesced" || stop.closed_at === null) {
@@ -1066,6 +1070,17 @@ export function recoveryChallengeFor(host: RecoveryLedgerHost, taskID: string): 
     )
     .get(id) as RecoveryChallengeRow | null
   return row === null ? null : challengeFromRow(row)
+}
+
+function requireNoOpenReportedWait(host: RecoveryLedgerHost, taskID: string): void {
+  // Read the real persisted wait rows in the same transaction as the resume.
+  const waits = host.task(taskID).reportedWaits.filter((wait) => wait.clearedAt === undefined)
+  if (waits.length > 0) {
+    throw new LedgerRecoveryFailure(
+      "invalid_transition",
+      `reported wait ${waits.map((wait) => wait.waitID).join(",")} is not cleared`,
+    )
+  }
 }
 
 function stopRow(db: Database, taskID: string, generation: number, owner: string): RecoveryStopRow | null {

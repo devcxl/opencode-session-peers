@@ -1061,6 +1061,17 @@ describeService("recovery service", () => {
           intent: "resume-monitoring",
         }),
       ).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_UNSUPPORTED" } })
+      expect(
+        await h.app.confirmRecovery({
+          callerSessionID: TARGET,
+          taskID: task.taskID,
+          expectedVersion: task.version,
+          challenge: prepared.challenge.challenge,
+          termsDigest: prepared.challenge.termsDigest,
+          mode: "alert",
+          intent: "resume-monitoring",
+        }),
+      ).toMatchObject({ missingEvidence: "permission-pending" })
       assertUnconsumed()
 
       current = evidence({ inboxCursor: 4, inboxOrdinal: 3 })
@@ -1154,6 +1165,118 @@ describeService("recovery service", () => {
         ok: true,
         value: { watchState: "paused", ownerActivation: OLD_OWNER },
       })
+    } finally {
+      h.close()
+    }
+  })
+
+  test("resume preserves typed missing waits and refuses an uncleared reported wait", async () => {
+    let current: RecoveryEvidence = evidence({ inboxCursor: 4, inboxOrdinal: 3 })
+    const h = harness({ evidence: () => current, activationID: OLD_OWNER })
+    try {
+      let task = seed(h.ledger)
+      const paused = h.ledger.control({
+        taskId: task.taskID,
+        callerSessionId: TARGET,
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok || paused.value.task === null) throw new Error(JSON.stringify(paused))
+      task = paused.value.task
+      quiesce(h.ledger, task, h.clock)
+      current = { kind: "missing", reason: "ask-pending", detail: null }
+      const typedView = await h.app.viewRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(typedView.missingEvidence).toBe("ask-pending")
+      const typedPrepare = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(typedPrepare).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_UNSUPPORTED" },
+        missingEvidence: "ask-pending",
+      })
+
+      current = evidence({ inboxCursor: 4, inboxOrdinal: 3 })
+      const reported = h.ledger.report({
+        taskId: task.taskID,
+        callerSessionId: TARGET,
+        expectedVersion: task.version,
+        reportId: "service-wait-1",
+        kind: "waiting",
+        evidence: {
+          waitKind: "human",
+          waitFor: "a reply",
+          reason: "waiting for the user",
+          reference: "ref-service-wait",
+          waitID: "service-wait-1",
+        },
+      })
+      if (!reported.ok) throw new Error(`${reported.code}: ${reported.detail}`)
+      task = reported.value.task
+      const waitView = await h.app.viewRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(waitView.missingEvidence).toContain("uncleared reported wait")
+      const waitPrepare = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(waitPrepare).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+      })
+      expect(waitPrepare.failure?.reason).toContain("uncleared reported wait")
+
+      const cleared = h.ledger.report({
+        taskId: task.taskID,
+        callerSessionId: TARGET,
+        expectedVersion: task.version,
+        reportId: "service-wait-clear",
+        kind: "progress",
+        evidence: {
+          summary: "reply arrived",
+          reference: "ref-service-clear",
+          clearsWaitID: "service-wait-1",
+          clearEvidence: "the user replied",
+        },
+      })
+      if (!cleared.ok) throw new Error(`${cleared.code}: ${cleared.detail}`)
+      task = cleared.value.task
+      const prepared = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      const confirmed = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(confirmed.ok).toBe(true)
     } finally {
       h.close()
     }
