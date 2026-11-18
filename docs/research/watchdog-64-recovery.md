@@ -3,51 +3,73 @@
 Status: the controlled ordinary, delegated child-rebind and parent-cascade
 service/private `watchRecovery` branches are implemented for transfer-only,
 and the S2 fresh evidence collector/gate and controlled recovery TUI exist.
-Production has no verified host observation adapter wired; same-activation
-manual resume and full real-host recovery acceptance remain unavailable. The model-facing
-`resume`/`transfer` operations remain explicitly unavailable. `resume-monitoring` is accepted by the pure gate but
-the service and ledger refuse it until a verified new observation baseline
-exists, so a paused task is not silently resumed by a changed owner.
+Schema 13 now persists the observed inbox ordinal into limited
+challenge/confirm/terms/audit rows for all three branches. Production still has
+no verified host observation adapter wired; same-activation manual resume and
+full real-host recovery acceptance remain unavailable. The model-facing
+`resume`/`transfer` operations remain explicitly unavailable. `resume-monitoring`
+is accepted by the pure gate but the service and ledger refuse it until a
+verified new observation baseline exists, so a paused task is not silently
+resumed by a changed owner.
 
-## Schema 12
+## Schema 12 → 13
 
-Schema 12 is an additive migration after schema 11:
+Schema 12 added the recovery tables; schema 13 is an additive extension of
+schema 12 (no task/grant/attempt/episode/stop table is recreated):
 
 - `watch_recovery_challenges`: one open challenge per task, bound to task,
   caller session, old owner/generation/task version, explicit new owner,
   target session, directory/scope, mode, reviewed intent, deployment, recovery
   terms digest, new correction-grant terms digest (limited), canonical review
-  summary, host contract version/boot/incarnation/revision/inbox frontier and
-  inbox coverage (limited) and expiry.
+  summary, host contract version/boot/incarnation/revision/inbox frontier,
+  journal ordinal and inbox coverage (limited) and expiry.
 - `watch_recovery_audit`: one successful transfer row per task/new-generation,
   with old/new owner+generation, old/new task version, mode/intent, old stop
   closure, old/new grant ids+versions, target/scope/directory, a SHA-256
   `challenge_ref`, the verified host-fence fields (no trust flags) and
   confirmation time. Nullable delegation-parent/source columns are reserved for
-  the later delegated branch, which is not implemented.
+  delegated metadata; the delegated branches use their own audit tables.
 - `host_inbox_frontier` is the **next aggregate durable inbox sequence**, not a
-  max-inclusive value; `host_inbox_coverage` must be `exact` for limited
-  recovery. A live-only cursor is refused, even with contractVersion 1 and a
-  non-empty incarnation.
+  max-inclusive value; `host_inbox_ordinal` is the host's next durable journal
+  ordinal observed with that cursor. Both are host metadata, never authority or
+  a stop proof, and neither is derived from a revision, a cursor, a default or
+  model input. `host_inbox_coverage` must be `exact` for limited recovery. A
+  live-only cursor is refused, even with contractVersion 1 and a non-empty
+  incarnation.
+- `host_inbox_ordinal` is persisted on `watch_recovery_challenges` and
+  `watch_recovery_audit`, on `watch_delegated_recovery_challenges`, on
+  `watch_parent_cascade_challenges`, and on both delegated/cascade audit tables
+  together with the observed fence columns those audits previously lacked. The
+  delegated/cascade audits record the fence of the observed child (rebind) or
+  parent (cascade); this does not claim each child had its own baseline, and
+  cascade children remain paused.
 
 The audit and the new grant confirmation store only `challenge_ref`; the raw
 challenge nonce remains solely in the private challenge row and the controlled
 closure. Audit JSON/rows never contain the nonce.
 
-Schema 12 is the unreleased #64 shape; the recovery columns were finalized
-before this branch merges, so there is no in-place `12→13` step. A schema-12
-store created by an earlier unmerged build is not a released format and is not
-silently altered; open validates the required recovery columns and fails
-closed instead.
+Schema 13 is additive and keeps every schema-12 row. Legacy rows get `NULL` in
+the new columns; no ordinal is invented or backfilled. A schema-12 limited open
+challenge therefore has no trusted fence on confirm: it is refused without
+consuming the challenge or changing owner/version/grant/budget, and a new
+prepare supersedes it for fresh review. Historical audits remain readable
+through an audit-only fence type whose ordinal is nullable; that nullable value
+is display data and is never accepted as authorization. Old alert challenge
+digests stay byte-identical because an alert row has no host fence and the
+digest only adds an ordinal when a fence exists.
 
-Migration is `10→11→12` or `11→12`, additive and transactional. Expected
-ledger id, canonical path and protocol are checked inside `BEGIN IMMEDIATE`
-before CREATE/UPDATE, including the already-migrated idempotent branch. If
-another opener completed `11→12` while this opener handled a schema-10 store,
-the opener trusts the actually reached version instead of assuming it must be
-11. Task, attempt, episode, grant, delegation and stop history is not rewritten.
-Old schema 9/unknown/corrupt/read-only/locked stores fail closed; no fallback or
-budget recreation. Real multi-process migration is not verified yet.
+Migration is `10→11→12→13` or `11→12→13`, additive and transactional with fixed
+targets: `migrateSchema10To11` writes 11, `migrateSchema11To12` writes exactly
+12 (including the fixed schema-12 DDL, not the current DDL), and
+`migrateSchema12To13` writes 13. Expected ledger id, canonical path and protocol
+are checked inside `BEGIN IMMEDIATE` before ALTER/CREATE/UPDATE. A parallel
+opener that already reached 12 or 13 is accepted and its actual version is
+trusted; the migration never downgrades the metadata. A failed 12→13 ALTER
+rolls back the whole transaction, leaving schema 12 and no partial columns.
+Task, attempt, episode, grant, delegation and stop history is not rewritten.
+Old schema 9/unknown/corrupt/read-only/locked stores fail closed; a schema above
+13 is refused before any mutation. No fallback or budget recreation. Real
+multi-process migration is not verified yet.
 
 ## Pure recovery gate
 
@@ -56,21 +78,24 @@ budget recreation. Real multi-process migration is not verified yet.
 - `WATCH_RECOVERY_TERMS` and a SHA-256 digest binding task, old/new owners,
   old generation, expected task version, target, directory, scope, mode,
   reviewed intent, deployment, old stop closure and the limited host fence
-  (contract version, boot, incarnation, revision, inbox frontier, exact inbox
-  coverage);
+  (contract version, boot, incarnation, revision, inbox frontier, ordinal, exact
+  inbox coverage). The ordinal is appended to the digest only when a fence
+  exists, preserving historical alert digests;
 - `recoveryGate` with explicit gates/reasons for closing, task ended/completed,
   old owner/generation/version, stop missing/stopping/misbound/unclosed,
   open attempt/receipt, session-unresolved, new-owner invalid/same, target,
   mode/intent, deployment, limited host contract (contractVersion 1 +
-  non-empty boot/incarnation + non-negative revision/inbox frontier + exact
-  inbox coverage + trusted + no gap), resume baseline readiness, location/scope
-  unknown or mismatch and terms mismatch;
+  non-empty boot/incarnation + non-negative revision/inbox frontier/ordinal +
+  exact inbox coverage + trusted + no gap), resume baseline readiness,
+  location/scope unknown or mismatch and terms mismatch;
 - `resultingWatchState`: `transfer-only` keeps a paused task paused; only
   `resume-monitoring` returns a paused task to active, and only after the host
   fence is present and trusted. Resume-monitoring requires the baseline even
   when the task is still active;
-- `readRecoveryHostFence` (strict non-empty/non-negative/exact-coverage
-  validation) and `readRecoveryMode`/`readRecoveryIntent`; no
+- `readRecoveryHostFence` (strict non-empty/non-negative/exact-coverage and
+  non-negative safe-ordinal validation), `readRecoveryAuditHostFence` (same
+  validation but a nullable ordinal for legacy audit display only) and
+  `readRecoveryMode`/`readRecoveryIntent`; no
   force/consent/stopProof/consumed input exists.
 
 The host observation source is an internal typed future seam, not a public
@@ -222,10 +247,11 @@ parent-cascade apply the same rule. The entry-registered test drives parent casc
 explicit new parent source → original-child same-task rebind with real ledger,
 and asserts no prompt/generation/interrupt/steer and no raw nonce in view/audit.
 
-## Delegated recovery ledger (first checkpoint)
+## Delegated recovery ledger
 
-The delegated ledger branch is implemented; its service/RPC wire is not yet.
-It adds additive tables inside unreleased schema 12:
+The delegated ledger and its controlled service branches are implemented; its
+production evidence adapter is not wired. It adds additive tables inside schema
+12 and the ordinal/audit-fence columns in schema 13:
 
 - `watch_delegated_recovery_challenges` / `watch_delegated_recovery_audit`:
   child same-task rebind. The challenge binds the child old owner/generation/
@@ -314,9 +340,11 @@ A permission/ask error, pending wait, ask set or state change, live-only inbox,
 unknown/unavailable snapshot, timeout or abort is a typed missing reason. The
 collector does not treat empty forms as empty permissions or a failed reply read
 as an empty ask. The host `location.directory` is preserved, not filled from the
-plugin scope. A stable result includes the real directory and ordinal; the
-ordinal is **not yet persisted** in the recovery ledger, which is a S3 decision
-before any resume transaction.
+plugin scope. A stable result includes the real directory and ordinal. Schema
+13 persists that ordinal into limited challenge/confirm terms and audits for
+all three branches; alert transfer-only still has no host fence and reads no
+evidence. Persisting the ordinal does not enable resume: it remains host
+metadata, not a baseline transaction or an authority flag.
 
 The service port exposes this via internal `evidence`, not the old
 `observe`/self-reported flags. Limited or resume-monitoring requires stable
@@ -336,22 +364,25 @@ expectations across 90 files**; `tsc --noEmit` and `git diff --check` passed.
 Existing OpenTUI listener warnings and deliberate fail-closed fixture warnings
 remain. These are plugin-side tests, not full real-host recovery evidence.
 
-Production evidence wiring, persisted ordinal fences and the resume transaction
-are still absent. No runtime tuple was added and no production recovery was
-enabled. The attempted independent S3 advisory check failed with quota 429; it
-is not an independent review pass.
+Production evidence wiring and the resume transaction are still absent. S3a
+adds the persisted ordinal fence only; it does not start resume. No runtime
+tuple was added and no production recovery was enabled. The attempted
+independent S3 advisory check failed with quota 429; it is not an independent
+review pass.
 
 ## Tests
 
 Bun 1.4.4, real SQLite:
 
-- `test/watch-recovery-policy.test.ts`: 13 pass — ordinary allowed; paused
+- `test/watch-recovery-policy.test.ts`: 15 pass — ordinary allowed; paused
   transfer-only stays paused; resume-monitoring needs the host baseline and
   becomes active even from active; ended/completed refused; old
   owner/gen/version; missing/stopping/misbound/unclosed stop; open
   attempt/session unresolved; new owner/target/location/scope; limited
   deployment/host continuity/trust/gap/strict-fence/exact-coverage;
-  intent/host-fence/terms digest; no force mode.
+  intent/host-fence/terms digest; strict non-negative safe ordinal and the
+  audit-only nullable legacy ordinal; delegated/cascade terms bind the ordinal;
+  no force mode.
 - `test/watch-recovery-evidence.test.ts`: 11 pass — two snapshots/two permission
   and ask reads, stable fence with cursor+ordinal+real location, permission/ask
   pending/unknown/state changes, malformed ask/reply identity, foreign asks,
@@ -373,7 +404,7 @@ Bun 1.4.4, real SQLite:
   child-rebind and parent-cascade prepare/confirm without consuming or changing
   owner/grant; missing fresh permission/ask evidence refuses both limited
   branches; a nested self-enrolled parent is allowed.
-- `test/watch-recovery-ledger.test.ts`: 12 pass — limited forward keeps task/
+- `test/watch-recovery-ledger.test.ts`: 19 pass — limited forward keeps task/
   goal/target/session/budget, old grant revoked, new explicit grant, new owner
   reserve allowed and old owner denied; alert revokes grant/no new grant;
   paused transfer-only stays paused; resume-monitoring refused; missing/
@@ -381,16 +412,23 @@ Bun 1.4.4, real SQLite:
   second confirmation cannot win twice; delegated child/source parent and
   links added after prepare refuse without changing the task; host fence is
   strict/digest-bound and live coverage is refused; audit/grant keep only
-  `challenge_ref`; limited full review required; schema 11→12 additive
-  migration keeps task/grant/stop history.
-- `test/watch-recovery-service.test.ts`: 11 pass — alert transfer-only never
+  `challenge_ref`; limited full review required; the ordinal persists across
+  reopen, an ordinal-only confirm change refuses without consuming or changing
+  owner/version/grant, invalid/missing ordinals refuse, alert carries none;
+  schema 11→12 and 12→13 migrations keep task/grant/stop history; a schema-12
+  limited challenge is refused and re-reviewable; a schema-12 alert digest still
+  confirms; 12→13 refuses a changed identity/future schema, rolls back a failed
+  ALTER and never downgrades.
+- `test/watch-recovery-service.test.ts`: 12 pass — alert transfer-only never
   opens fresh evidence; limited reports permission-pending and rejects a
   location mismatch; view is read-only and shows
   missing evidence; prepare/confirm keep identity/budget, hide the nonce from
   view/audit and keep it only in the private challenge row; paused
   transfer-only stays paused; resume-monitoring is refused; limited is
   unavailable without an observation adapter, refuses live coverage, and with
-  an exact test adapter signs an explicit new grant; scope-version/scope-value
+  an exact test adapter signs an explicit new grant and sends its distinct
+  cursor/ordinal; an ordinal-only evidence change refuses confirm without
+  consuming the challenge or changing the task; scope-version/scope-value
   changes and task owner/version changes during an await are stale; closing
   during an await is refused with real settled tracking; the same activation
   cannot name itself.
@@ -402,7 +440,7 @@ Bun 1.4.4, real SQLite:
   old idle facts before transfer; after transfer they are gone, the late old
   sample cannot seed the new owner, and the new binding starts unknown; a
   paused transfer is not sampled and has no ready observation.
-- `test/watch-delegated-recovery-ledger.test.ts`: 17 pass — fully quiesced
+- `test/watch-delegated-recovery-ledger.test.ts`: 19 pass — fully quiesced
   parent cascade revokes source/derived grants, pauses non-terminal unchanged
   children and keeps budget/window; alert cascade also revokes an old parent
   correction grant while limited signs a canonical new one; source-only parent
@@ -413,11 +451,20 @@ Bun 1.4.4, real SQLite:
   source then original-child rebind keeps budget; limited child rebind signs a
   source-bound derived grant with the canonical review; wrong parent/target/
   scope/mode/resume, source version change and concurrent second confirmation
-  refuse; schema 11→12 creates the delegated tables additively.
-- `test/watch-lifecycle.test.ts` includes the `10→11` migration accepting
-  another opener already at 12 without downgrading metadata.
-- Targeted (recovery, RPC, lifecycle/shutdown/delegation entry/ledger/executor/
-  observer/receipt/enrollment) passes; `tsc` and diff check clean.
+  refuse; schema 11→12 creates the delegated tables additively; limited
+  child-rebind and parent-cascade persist the ordinal across reopen, refuse an
+  ordinal-only confirm change without consuming or changing owner/state/grant,
+  and record the audited fence; alert cascade audit has no fence.
+- `test/watch-lifecycle.test.ts`: 17 pass, including `10→11→12→13` history,
+  the `10→11` migration accepting another opener already at 13, and anchor
+  repair without downgrading metadata. `test/watch-correction-ledger.test.ts`:
+  35 pass with the schema-13 version.
+- S3a focused run (policy, ordinary ledger, delegated ledger, recovery
+  service/branch/entry, multiprocess migration fixture, lifecycle, correction):
+  **125 pass / 0 fail / 677 expectations across 9 files** on Bun 1.4.4 with real
+  SQLite; `tsc --noEmit` and `git diff --check` clean. The full recovery set
+  (18 files, including RPC/observer/flow/TUI) also passed **209 / 0 / 1,065**.
+  These are plugin-side tests, not real-host evidence.
 
 ## Next slice plan
 

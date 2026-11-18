@@ -411,7 +411,7 @@ describeService("recovery service", () => {
       live.close()
     }
 
-    const exact = harness({ evidence: evidence() })
+    const exact = harness({ evidence: evidence({ inboxCursor: 4, inboxOrdinal: 3 }) })
     try {
       const task = seed(exact.ledger)
       quiesce(exact.ledger, task, exact.clock)
@@ -424,6 +424,7 @@ describeService("recovery service", () => {
         deployment: "single-host-same-location",
       })
       if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      expect(prepared.challenge.hostFence).toMatchObject({ inboxFrontier: 4, inboxOrdinal: 3 })
       const confirmed = await exact.app.confirmRecovery({
         callerSessionID: TARGET,
         taskID: task.taskID,
@@ -435,6 +436,10 @@ describeService("recovery service", () => {
         deployment: "single-host-same-location",
       })
       if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
+      expect(exact.ledger.recoveryAudit(task.taskID)).toMatchObject({
+        ok: true,
+        value: { hostFence: { inboxFrontier: 4, inboxOrdinal: 3 } },
+      })
       expect(confirmed.task).toMatchObject({
         mode: "limited-correction",
         ownership: "this-instance",
@@ -731,4 +736,62 @@ describeService("recovery service", () => {
       wrongLocation.close()
     }
   })
+  test("a changed evidence ordinal refuses confirm without consuming or changing the task", async () => {
+    const mutable = evidence({ inboxCursor: 4, inboxOrdinal: 3 }) as RecoveryEvidenceStable & {
+      inboxOrdinal: number
+    }
+    const h = harness({ evidence: mutable })
+    try {
+      const task = seed(h.ledger)
+      quiesce(h.ledger, task, h.clock)
+      const prepared = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      const before = h.ledger.show({ taskID: task.taskID, sessionID: TARGET })
+      mutable.inboxOrdinal = 4
+      const refused = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+      })
+      expect(refused).toMatchObject({
+        ok: false,
+        failure: { code: "E_WATCH_STALE", detail: "terms-mismatch" },
+      })
+      const raw = new Database(h.ledger.path)
+      const row = raw
+        .query("SELECT consumed_at FROM watch_recovery_challenges WHERE challenge = ?")
+        .get(prepared.challenge.challenge) as { consumed_at: number | null }
+      raw.close()
+      expect(row.consumed_at).toBeNull()
+      expect(h.ledger.show({ taskID: task.taskID, sessionID: TARGET })).toEqual(before)
+
+      mutable.inboxOrdinal = 3
+      const confirmed = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+      })
+      expect(confirmed.ok).toBe(true)
+    } finally {
+      h.close()
+    }
+  })
+
 })

@@ -41,9 +41,11 @@ import {
   type RecoveryTaskRow,
 } from "./ledger-recovery.ts"
 import {
+  readRecoveryAuditHostFence,
   readRecoveryHostFence,
   readRecoveryIntent,
   readRecoveryMode,
+  type RecoveryAuditHostFence,
   type RecoveryHostFence,
   type RecoveryIntent,
 } from "./recovery.ts"
@@ -67,6 +69,7 @@ export interface DelegatedRecoveryPrepareInput {
   readonly hostIncarnation?: string
   readonly hostRevision?: number
   readonly hostInboxFrontier?: number
+  readonly hostInboxOrdinal?: number
   readonly hostInboxCoverage?: "exact" | "live"
   readonly at: number
   readonly ttlMs?: number
@@ -133,6 +136,8 @@ export interface DelegatedRecoveryAuditRecord {
   readonly deployment: "single-host-same-location" | null
   readonly termsDigest: string
   readonly oldStopClosedAt: number
+  /** The child fence observed for this rebind; display/audit only. */
+  readonly hostFence: RecoveryAuditHostFence | null
   readonly challengeRef: string
   readonly confirmedAt: number
 }
@@ -155,6 +160,7 @@ export interface ParentCascadePrepareInput {
   readonly hostIncarnation?: string
   readonly hostRevision?: number
   readonly hostInboxFrontier?: number
+  readonly hostInboxOrdinal?: number
   readonly hostInboxCoverage?: "exact" | "live"
   readonly at: number
   readonly ttlMs?: number
@@ -210,6 +216,8 @@ export interface ParentCascadeAuditRecord {
   readonly oldParentGrantVersion: number | null
   readonly newParentGrantID: string | null
   readonly newParentGrantVersion: number | null
+  /** The parent fence observed for this cascade; display/audit only. */
+  readonly hostFence: RecoveryAuditHostFence | null
   readonly challengeRef: string
   readonly confirmedAt: number
   readonly children: readonly {
@@ -228,7 +236,11 @@ export interface ParentCascadeAuditRecord {
   }[]
 }
 
-export const DELEGATED_RECOVERY_DDL = `
+/**
+ * The fixed schema-12 shape. An 11→12 migration writes exactly this, and the
+ * 12→13 step is the only place that adds the ordinal and audit host columns.
+ */
+export const DELEGATED_RECOVERY_DDL_V12 = `
 CREATE TABLE IF NOT EXISTS watch_delegated_recovery_challenges (
   challenge TEXT PRIMARY KEY,
   task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
@@ -420,6 +432,217 @@ CREATE TABLE IF NOT EXISTS watch_parent_cascade_audit_children (
 );
 `
 
+
+// Schema 13 appends the ordinal and audit fence columns; the schema-12 CHECKs
+// are unchanged so 12→13 stays a plain additive ALTER.
+export const DELEGATED_RECOVERY_DDL = `
+CREATE TABLE IF NOT EXISTS watch_delegated_recovery_challenges (
+  challenge TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+  caller_session_id TEXT NOT NULL,
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL CHECK (old_generation >= 1),
+  expected_task_version INTEGER NOT NULL CHECK (expected_task_version >= 1),
+  parent_task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+  parent_session_id TEXT NOT NULL,
+  parent_owner_activation TEXT NOT NULL,
+  parent_generation INTEGER NOT NULL CHECK (parent_generation >= 1),
+  expected_parent_version INTEGER NOT NULL CHECK (expected_parent_version >= 1),
+  new_owner_activation TEXT NOT NULL,
+  source_grant_id TEXT NOT NULL,
+  source_grant_version INTEGER NOT NULL CHECK (source_grant_version >= 1),
+  source_grant_mode TEXT NOT NULL CHECK (source_grant_mode IN ('alert','limited-correction')),
+  target_session_id TEXT NOT NULL,
+  scope_directory TEXT NOT NULL,
+  scope_peer_scope TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent = 'transfer-only'),
+  deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
+  terms_digest TEXT NOT NULL,
+  review_summary TEXT NOT NULL,
+  host_contract_version INTEGER,
+  host_boot_id TEXT,
+  host_incarnation TEXT,
+  host_revision INTEGER,
+  host_inbox_frontier INTEGER,
+  host_inbox_ordinal INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  consumed_at INTEGER,
+  CHECK ((mode = 'limited-correction' AND deployment_statement IS NOT NULL
+          AND host_contract_version = 1 AND host_boot_id IS NOT NULL
+          AND host_incarnation IS NOT NULL AND host_revision IS NOT NULL
+          AND host_inbox_frontier IS NOT NULL AND host_inbox_coverage = 'exact')
+      OR (mode = 'alert' AND deployment_statement IS NULL
+          AND host_contract_version IS NULL AND host_boot_id IS NULL
+          AND host_incarnation IS NULL AND host_revision IS NULL
+          AND host_inbox_frontier IS NULL AND host_inbox_coverage IS NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_delegated_recovery_challenge
+  ON watch_delegated_recovery_challenges(task_id) WHERE consumed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS watch_delegated_recovery_audit (
+  recovery_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+  parent_task_id TEXT NOT NULL,
+  parent_session_id TEXT NOT NULL,
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL,
+  new_owner_activation TEXT NOT NULL,
+  new_generation INTEGER NOT NULL,
+  old_task_version INTEGER NOT NULL,
+  new_task_version INTEGER NOT NULL,
+  old_source_grant_id TEXT,
+  old_source_grant_version INTEGER,
+  new_source_grant_id TEXT NOT NULL,
+  new_source_grant_version INTEGER NOT NULL,
+  old_derived_grant_id TEXT,
+  old_derived_grant_version INTEGER,
+  new_derived_grant_id TEXT,
+  new_derived_grant_version INTEGER,
+  target_session_id TEXT NOT NULL,
+  scope_directory TEXT NOT NULL,
+  scope_peer_scope TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent = 'transfer-only'),
+  deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
+  terms_digest TEXT NOT NULL,
+  old_stop_closed_at INTEGER NOT NULL,
+  host_contract_version INTEGER,
+  host_boot_id TEXT,
+  host_incarnation TEXT,
+  host_revision INTEGER,
+  host_inbox_frontier INTEGER,
+  host_inbox_ordinal INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
+  challenge_ref TEXT NOT NULL UNIQUE,
+  confirmed_at INTEGER NOT NULL,
+  UNIQUE (task_id, new_generation)
+);
+
+CREATE TABLE IF NOT EXISTS watch_parent_cascade_challenges (
+  challenge TEXT PRIMARY KEY,
+  parent_task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+  caller_session_id TEXT NOT NULL,
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL CHECK (old_generation >= 1),
+  expected_parent_version INTEGER NOT NULL CHECK (expected_parent_version >= 1),
+  new_owner_activation TEXT NOT NULL,
+  target_session_id TEXT NOT NULL,
+  scope_directory TEXT NOT NULL,
+  scope_peer_scope TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent = 'transfer-only'),
+  deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
+  terms_digest TEXT NOT NULL,
+  review_summary TEXT NOT NULL,
+  host_contract_version INTEGER,
+  host_boot_id TEXT,
+  host_incarnation TEXT,
+  host_revision INTEGER,
+  host_inbox_frontier INTEGER,
+  host_inbox_ordinal INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  consumed_at INTEGER,
+  CHECK ((mode = 'limited-correction' AND deployment_statement IS NOT NULL
+          AND host_contract_version = 1 AND host_boot_id IS NOT NULL
+          AND host_incarnation IS NOT NULL AND host_revision IS NOT NULL
+          AND host_inbox_frontier IS NOT NULL AND host_inbox_coverage = 'exact')
+      OR (mode = 'alert' AND deployment_statement IS NULL
+          AND host_contract_version IS NULL AND host_boot_id IS NULL
+          AND host_incarnation IS NULL AND host_revision IS NULL
+          AND host_inbox_frontier IS NULL AND host_inbox_coverage IS NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_parent_cascade_challenge
+  ON watch_parent_cascade_challenges(parent_task_id) WHERE consumed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS watch_parent_cascade_children (
+  challenge TEXT NOT NULL REFERENCES watch_parent_cascade_challenges(challenge),
+  task_id TEXT NOT NULL,
+  target_session_id TEXT NOT NULL,
+  owner_activation TEXT NOT NULL,
+  generation INTEGER NOT NULL CHECK (generation >= 1),
+  task_version INTEGER NOT NULL CHECK (task_version >= 1),
+  watch_state TEXT NOT NULL CHECK (watch_state IN ('active','paused','ended')),
+  task_state TEXT NOT NULL CHECK (task_state IN ('not-started','in-progress','waiting','blocked','completed')),
+  stop_closed_at INTEGER NOT NULL,
+  source_grant_id TEXT NOT NULL,
+  source_grant_version INTEGER NOT NULL CHECK (source_grant_version >= 1),
+  source_grant_state TEXT NOT NULL CHECK (source_grant_state IN ('granted','revoked')),
+  derived_grant_id TEXT,
+  derived_grant_version INTEGER,
+  derived_grant_state TEXT CHECK (derived_grant_state IS NULL OR derived_grant_state IN ('granted','revoked')),
+  PRIMARY KEY (challenge, task_id),
+  CHECK ((derived_grant_id IS NULL) = (derived_grant_version IS NULL)
+     AND (derived_grant_id IS NULL) = (derived_grant_state IS NULL))
+);
+
+CREATE TABLE IF NOT EXISTS watch_parent_cascade_grants (
+  challenge TEXT NOT NULL REFERENCES watch_parent_cascade_challenges(challenge),
+  grant_id TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version >= 1),
+  target_session_id TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  PRIMARY KEY (challenge, grant_id)
+);
+
+CREATE TABLE IF NOT EXISTS watch_parent_cascade_audit (
+  cascade_id TEXT PRIMARY KEY,
+  parent_task_id TEXT NOT NULL,
+  caller_session_id TEXT NOT NULL,
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL,
+  new_owner_activation TEXT NOT NULL,
+  new_generation INTEGER NOT NULL,
+  old_parent_version INTEGER NOT NULL,
+  new_parent_version INTEGER NOT NULL,
+  target_session_id TEXT NOT NULL,
+  scope_directory TEXT NOT NULL,
+  scope_peer_scope TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent = 'transfer-only'),
+  deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
+  terms_digest TEXT NOT NULL,
+  old_stop_closed_at INTEGER NOT NULL,
+  host_contract_version INTEGER,
+  host_boot_id TEXT,
+  host_incarnation TEXT,
+  host_revision INTEGER,
+  host_inbox_frontier INTEGER,
+  host_inbox_ordinal INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
+  old_parent_grant_id TEXT,
+  old_parent_grant_version INTEGER,
+  new_parent_grant_id TEXT,
+  new_parent_grant_version INTEGER,
+  challenge_ref TEXT NOT NULL UNIQUE,
+  confirmed_at INTEGER NOT NULL,
+  UNIQUE (parent_task_id, new_generation)
+);
+
+CREATE TABLE IF NOT EXISTS watch_parent_cascade_audit_children (
+  cascade_id TEXT NOT NULL REFERENCES watch_parent_cascade_audit(cascade_id),
+  task_id TEXT NOT NULL,
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL,
+  new_generation INTEGER NOT NULL,
+  old_version INTEGER NOT NULL,
+  new_version INTEGER NOT NULL,
+  source_grant_id TEXT,
+  source_grant_version INTEGER,
+  derived_grant_id TEXT,
+  derived_grant_version INTEGER,
+  task_state_before TEXT NOT NULL,
+  stop_closed_at INTEGER NOT NULL,
+  PRIMARY KEY (cascade_id, task_id)
+);
+`
+
 export const DELEGATED_RECOVERY_REQUIRED_TABLES = [
   "watch_delegated_recovery_challenges",
   "watch_delegated_recovery_audit",
@@ -430,7 +653,7 @@ export const DELEGATED_RECOVERY_REQUIRED_TABLES = [
   "watch_parent_cascade_audit_children",
 ] as const
 
-export const REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS = [
+export const REQUIRED_SCHEMA12_DELEGATED_RECOVERY_CHALLENGE_COLUMNS = [
   "challenge", "task_id", "caller_session_id", "old_owner_activation", "old_generation",
   "expected_task_version", "parent_task_id", "parent_session_id", "parent_owner_activation",
   "parent_generation", "expected_parent_version", "new_owner_activation", "source_grant_id",
@@ -440,7 +663,7 @@ export const REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS = [
   "host_inbox_coverage", "created_at", "expires_at", "consumed_at",
 ] as const
 
-export const REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS = [
+export const REQUIRED_SCHEMA12_DELEGATED_RECOVERY_AUDIT_COLUMNS = [
   "recovery_id", "task_id", "parent_task_id", "parent_session_id", "old_owner_activation",
   "old_generation", "new_owner_activation", "new_generation", "old_task_version",
   "new_task_version", "old_source_grant_id", "old_source_grant_version", "new_source_grant_id",
@@ -450,12 +673,42 @@ export const REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS = [
   "old_stop_closed_at", "challenge_ref", "confirmed_at",
 ] as const
 
-export const REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS = [
+export const REQUIRED_SCHEMA12_PARENT_CASCADE_CHALLENGE_COLUMNS = [
   "challenge", "parent_task_id", "caller_session_id", "old_owner_activation", "old_generation",
   "expected_parent_version", "new_owner_activation", "target_session_id", "scope_directory",
   "scope_peer_scope", "mode", "intent", "deployment_statement", "terms_digest", "review_summary",
   "host_contract_version", "host_boot_id", "host_incarnation", "host_revision",
   "host_inbox_frontier", "host_inbox_coverage", "created_at", "expires_at", "consumed_at",
+] as const
+
+export const REQUIRED_SCHEMA12_PARENT_CASCADE_AUDIT_COLUMNS = [
+  "cascade_id", "parent_task_id", "caller_session_id", "old_owner_activation", "old_generation",
+  "new_owner_activation", "new_generation", "old_parent_version", "new_parent_version",
+  "target_session_id", "scope_directory", "scope_peer_scope", "mode", "intent",
+  "deployment_statement", "terms_digest", "old_stop_closed_at",
+  "old_parent_grant_id", "old_parent_grant_version", "new_parent_grant_id", "new_parent_grant_version",
+  "challenge_ref", "confirmed_at",
+] as const
+
+// Schema 13 appends the observed journal ordinal to challenges and stores the
+// audited host fence on both audit tables.
+export const REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS = [
+  ...REQUIRED_SCHEMA12_DELEGATED_RECOVERY_CHALLENGE_COLUMNS.slice(0, -5),
+  "host_inbox_ordinal",
+  ...REQUIRED_SCHEMA12_DELEGATED_RECOVERY_CHALLENGE_COLUMNS.slice(-5),
+] as const
+
+export const REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS = [
+  ...REQUIRED_SCHEMA12_DELEGATED_RECOVERY_AUDIT_COLUMNS.slice(0, -2),
+  "host_contract_version", "host_boot_id", "host_incarnation", "host_revision",
+  "host_inbox_frontier", "host_inbox_ordinal", "host_inbox_coverage",
+  ...REQUIRED_SCHEMA12_DELEGATED_RECOVERY_AUDIT_COLUMNS.slice(-2),
+] as const
+
+export const REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS = [
+  ...REQUIRED_SCHEMA12_PARENT_CASCADE_CHALLENGE_COLUMNS.slice(0, -5),
+  "host_inbox_ordinal",
+  ...REQUIRED_SCHEMA12_PARENT_CASCADE_CHALLENGE_COLUMNS.slice(-5),
 ] as const
 
 export const REQUIRED_PARENT_CASCADE_CHILD_COLUMNS = [
@@ -475,12 +728,10 @@ export const REQUIRED_PARENT_CASCADE_AUDIT_CHILD_COLUMNS = [
 ] as const
 
 export const REQUIRED_PARENT_CASCADE_AUDIT_COLUMNS = [
-  "cascade_id", "parent_task_id", "caller_session_id", "old_owner_activation", "old_generation",
-  "new_owner_activation", "new_generation", "old_parent_version", "new_parent_version",
-  "target_session_id", "scope_directory", "scope_peer_scope", "mode", "intent",
-  "deployment_statement", "terms_digest", "old_stop_closed_at",
-  "old_parent_grant_id", "old_parent_grant_version", "new_parent_grant_id", "new_parent_grant_version",
-  "challenge_ref", "confirmed_at",
+  ...REQUIRED_SCHEMA12_PARENT_CASCADE_AUDIT_COLUMNS.slice(0, -2),
+  "host_contract_version", "host_boot_id", "host_incarnation", "host_revision",
+  "host_inbox_frontier", "host_inbox_ordinal", "host_inbox_coverage",
+  ...REQUIRED_SCHEMA12_PARENT_CASCADE_AUDIT_COLUMNS.slice(-2),
 ] as const
 
 interface DelegatedLinkRow {
@@ -564,6 +815,7 @@ interface DelegatedChallengeRow {
   readonly host_incarnation: string | null
   readonly host_revision: number | null
   readonly host_inbox_frontier: number | null
+  readonly host_inbox_ordinal: number | null
   readonly host_inbox_coverage: string | null
   readonly created_at: number
   readonly expires_at: number
@@ -591,6 +843,7 @@ interface CascadeChallengeRow {
   readonly host_incarnation: string | null
   readonly host_revision: number | null
   readonly host_inbox_frontier: number | null
+  readonly host_inbox_ordinal: number | null
   readonly host_inbox_coverage: string | null
   readonly created_at: number
   readonly expires_at: number
@@ -667,8 +920,8 @@ export function prepareDelegatedRecovery(
         source_grant_id, source_grant_version, source_grant_mode, target_session_id,
         scope_directory, scope_peer_scope, mode, intent, deployment_statement,
         terms_digest, review_summary, host_contract_version, host_boot_id, host_incarnation,
-        host_revision, host_inbox_frontier, host_inbox_coverage, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        host_revision, host_inbox_frontier, host_inbox_ordinal, host_inbox_coverage, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       challenge,
@@ -698,6 +951,7 @@ export function prepareDelegatedRecovery(
       fence?.incarnation ?? null,
       fence?.revision ?? null,
       fence?.inboxFrontier ?? null,
+      fence?.inboxOrdinal ?? null,
       fence?.inboxCoverage ?? null,
       input.at,
       expiresAt,
@@ -941,8 +1195,11 @@ export function confirmDelegatedRecovery(
         old_source_grant_id, old_source_grant_version, new_source_grant_id, new_source_grant_version,
         old_derived_grant_id, old_derived_grant_version, new_derived_grant_id, new_derived_grant_version,
         target_session_id, scope_directory, scope_peer_scope, mode, intent, deployment_statement,
-        terms_digest, old_stop_closed_at, challenge_ref, confirmed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?)`,
+        terms_digest, old_stop_closed_at,
+        host_contract_version, host_boot_id, host_incarnation, host_revision, host_inbox_frontier,
+        host_inbox_ordinal, host_inbox_coverage,
+        challenge_ref, confirmed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       auditID,
@@ -970,6 +1227,13 @@ export function confirmDelegatedRecovery(
       input.deployment ?? null,
       currentTerms,
       validation.stop.closed_at,
+      fence?.contractVersion ?? null,
+      fence?.bootID ?? null,
+      fence?.incarnation ?? null,
+      fence?.revision ?? null,
+      fence?.inboxFrontier ?? null,
+      fence?.inboxOrdinal ?? null,
+      fence?.inboxCoverage ?? null,
       challengeRef(challengeID),
       input.at,
     )
@@ -1013,8 +1277,8 @@ export function prepareParentCascade(
         expected_parent_version, new_owner_activation, target_session_id, scope_directory,
         scope_peer_scope, mode, intent, deployment_statement, terms_digest, review_summary,
         host_contract_version, host_boot_id, host_incarnation, host_revision, host_inbox_frontier,
-        host_inbox_coverage, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        host_inbox_ordinal, host_inbox_coverage, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       challenge,
@@ -1036,6 +1300,7 @@ export function prepareParentCascade(
       fence?.incarnation ?? null,
       fence?.revision ?? null,
       fence?.inboxFrontier ?? null,
+      fence?.inboxOrdinal ?? null,
       fence?.inboxCoverage ?? null,
       input.at,
       expiresAt,
@@ -1292,9 +1557,11 @@ export function confirmParentCascade(
         new_owner_activation, new_generation, old_parent_version, new_parent_version,
         target_session_id, scope_directory, scope_peer_scope, mode, intent, deployment_statement,
         terms_digest, old_stop_closed_at,
+        host_contract_version, host_boot_id, host_incarnation, host_revision, host_inbox_frontier,
+        host_inbox_ordinal, host_inbox_coverage,
         old_parent_grant_id, old_parent_grant_version, new_parent_grant_id, new_parent_grant_version,
         challenge_ref, confirmed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       cascadeID,
@@ -1313,6 +1580,13 @@ export function confirmParentCascade(
       input.deployment ?? null,
       currentTerms,
       validation.stop.closed_at,
+      fence?.contractVersion ?? null,
+      fence?.bootID ?? null,
+      fence?.incarnation ?? null,
+      fence?.revision ?? null,
+      fence?.inboxFrontier ?? null,
+      fence?.inboxOrdinal ?? null,
+      fence?.inboxCoverage ?? null,
       oldParentGrant?.grant_id ?? null,
       oldParentGrant?.version ?? null,
       newParentGrant?.grantID ?? null,
@@ -1676,6 +1950,7 @@ function readFence(
     readonly hostIncarnation?: string
     readonly hostRevision?: number
     readonly hostInboxFrontier?: number
+    readonly hostInboxOrdinal?: number
     readonly hostInboxCoverage?: "exact" | "live"
   },
   mode: WatchMode,
@@ -1687,6 +1962,7 @@ function readFence(
       input.hostIncarnation !== undefined ||
       input.hostRevision !== undefined ||
       input.hostInboxFrontier !== undefined ||
+      input.hostInboxOrdinal !== undefined ||
       input.hostInboxCoverage !== undefined
     ) {
       throw new LedgerRecoveryFailure("invalid_input", "alert recovery has no host fence")
@@ -1699,6 +1975,7 @@ function readFence(
     incarnation: input.hostIncarnation,
     revision: input.hostRevision,
     inboxFrontier: input.hostInboxFrontier,
+    inboxOrdinal: input.hostInboxOrdinal,
     inboxCoverage: input.hostInboxCoverage,
   })
   if (!fence.ok) throw new LedgerRecoveryFailure("invalid_input", `limited recovery: ${fence.reason}`)
@@ -1711,6 +1988,7 @@ function hostFenceFromRow(row: {
   readonly host_incarnation: string | null
   readonly host_revision: number | null
   readonly host_inbox_frontier: number | null
+  readonly host_inbox_ordinal: number | null
   readonly host_inbox_coverage: string | null
 }): RecoveryHostFence | null {
   if (
@@ -1719,8 +1997,13 @@ function hostFenceFromRow(row: {
     row.host_incarnation === null &&
     row.host_revision === null &&
     row.host_inbox_frontier === null &&
+    row.host_inbox_ordinal === null &&
     row.host_inbox_coverage === null
   ) {
+    return null
+  }
+  if (row.host_inbox_ordinal === null) {
+    // A schema-12 limited fence has no ordinal; it is not authorization.
     return null
   }
   const fence = readRecoveryHostFence({
@@ -1729,9 +2012,36 @@ function hostFenceFromRow(row: {
     incarnation: row.host_incarnation,
     revision: row.host_revision,
     inboxFrontier: row.host_inbox_frontier,
+    inboxOrdinal: row.host_inbox_ordinal,
     inboxCoverage: row.host_inbox_coverage,
   })
   if (!fence.ok) throw new LedgerRecoveryFailure("corrupt", `the stored host fence is invalid: ${fence.reason}`)
+  return fence.value
+}
+
+function auditHostFenceFromRow(row: Record<string, unknown>): RecoveryAuditHostFence | null {
+  const value = (key: string): unknown => row[key] ?? null
+  if (
+    value("host_contract_version") === null &&
+    value("host_boot_id") === null &&
+    value("host_incarnation") === null &&
+    value("host_revision") === null &&
+    value("host_inbox_frontier") === null &&
+    value("host_inbox_ordinal") === null &&
+    value("host_inbox_coverage") === null
+  ) {
+    return null
+  }
+  const fence = readRecoveryAuditHostFence({
+    contractVersion: value("host_contract_version"),
+    bootID: value("host_boot_id"),
+    incarnation: value("host_incarnation"),
+    revision: value("host_revision"),
+    inboxFrontier: value("host_inbox_frontier"),
+    inboxOrdinal: value("host_inbox_ordinal"),
+    inboxCoverage: value("host_inbox_coverage"),
+  })
+  if (!fence.ok) throw new LedgerRecoveryFailure("corrupt", `the stored audit host fence is invalid: ${fence.reason}`)
   return fence.value
 }
 
@@ -1743,6 +2053,7 @@ function sameFence(left: RecoveryHostFence | null, right: RecoveryHostFence | nu
     left.incarnation === right.incarnation &&
     left.revision === right.revision &&
     left.inboxFrontier === right.inboxFrontier &&
+    left.inboxOrdinal === right.inboxOrdinal &&
     left.inboxCoverage === right.inboxCoverage
   )
 }
@@ -1927,6 +2238,7 @@ function delegatedAuditRow(host: RecoveryLedgerHost, recoveryID: string): Delega
     deployment: (row["deployment_statement"] as "single-host-same-location" | null) ?? null,
     termsDigest: String(row["terms_digest"]),
     oldStopClosedAt: Number(row["old_stop_closed_at"]),
+    hostFence: auditHostFenceFromRow(row),
     challengeRef: String(row["challenge_ref"]),
     confirmedAt: Number(row["confirmed_at"]),
   }
@@ -1962,6 +2274,7 @@ function cascadeAuditRow(host: RecoveryLedgerHost, cascadeID: string): ParentCas
     oldParentGrantVersion: row["old_parent_grant_version"] as number | null,
     newParentGrantID: row["new_parent_grant_id"] as string | null,
     newParentGrantVersion: row["new_parent_grant_version"] as number | null,
+    hostFence: auditHostFenceFromRow(row),
     challengeRef: String(row["challenge_ref"]),
     confirmedAt: Number(row["confirmed_at"]),
     children: childRows.map((child) => ({

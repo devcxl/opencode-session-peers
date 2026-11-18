@@ -225,6 +225,13 @@ function downgradeToSchema10(path: string): void {
   raw.run("DROP TABLE IF EXISTS watch_executor_stops")
   raw.run("DROP TABLE IF EXISTS watch_recovery_challenges")
   raw.run("DROP TABLE IF EXISTS watch_recovery_audit")
+  raw.run("DROP TABLE IF EXISTS watch_parent_cascade_audit_children")
+  raw.run("DROP TABLE IF EXISTS watch_parent_cascade_audit")
+  raw.run("DROP TABLE IF EXISTS watch_parent_cascade_grants")
+  raw.run("DROP TABLE IF EXISTS watch_parent_cascade_children")
+  raw.run("DROP TABLE IF EXISTS watch_parent_cascade_challenges")
+  raw.run("DROP TABLE IF EXISTS watch_delegated_recovery_audit")
+  raw.run("DROP TABLE IF EXISTS watch_delegated_recovery_challenges")
   raw.run("UPDATE meta SET value = '10' WHERE key = 'schema_version'")
   raw.close()
   const anchorPath = join(dirname(path), "watch-ledger.identity.json")
@@ -1046,11 +1053,11 @@ describeLifecycle("executor lifecycle", () => {
       .query("SELECT value FROM meta WHERE key = 'schema_version'")
       .get() as { value: string }
     currentRaw.close()
-    expect(currentVersion.value).toBe("12")
+    expect(currentVersion.value).toBe("13")
     expect(readFileSync(currentAnchorPath, "utf8")).toBe(currentAnchorBefore)
   })
 
-  test("the 10→11 migration accepts another opener that already reached 12", () => {
+  test("the 10→11 migration accepts another opener that already reached 13", () => {
     const clock = { value: 1_000 }
     const ledger = open(clock)
     const path = ledger.path
@@ -1068,7 +1075,7 @@ describeLifecycle("executor lifecycle", () => {
         row.value,
       ]),
     ) as Record<string, string>
-    expect(meta["schema_version"]).toBe("12")
+    expect(meta["schema_version"]).toBe("13")
     expect(() =>
       migrateSchema10To11(raw, {
         ledgerId: meta["ledger_id"]!,
@@ -1083,7 +1090,7 @@ describeLifecycle("executor lifecycle", () => {
       )
       .get() as { name: string } | null
     raw.close()
-    expect(after.value).toBe("12")
+    expect(after.value).toBe("13")
     expect(recovery).not.toBeNull()
 
     const reopened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
@@ -1190,13 +1197,8 @@ describeLifecycle("executor lifecycle", () => {
       ledger.close()
     }
 
-    const raw = new Database(path)
-    raw.run("DROP TABLE watch_executor_stops")
-    raw.run("UPDATE meta SET value = '10' WHERE key = 'schema_version'")
-    raw.close()
+    downgradeToSchema10(path)
     const anchorPath = join(dirname(path), "watch-ledger.identity.json")
-    const anchor = JSON.parse(readFileSync(anchorPath, "utf8")) as Record<string, unknown>
-    writeFileSync(anchorPath, `${JSON.stringify({ ...anchor, schemaVersion: 10 })}\n`, { mode: 0o600 })
 
     const migrated = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
     if (!migrated.ok) throw new Error(`${migrated.code}: ${migrated.detail}`)
@@ -1251,7 +1253,7 @@ describeLifecycle("executor lifecycle", () => {
     // can leave the anchor at 10; the next open repairs the anchor, never the
     // database or its history.
     const migratedAnchor = JSON.parse(readFileSync(anchorPath, "utf8")) as Record<string, unknown>
-    expect(migratedAnchor["schemaVersion"]).toBe(12)
+    expect(migratedAnchor["schemaVersion"]).toBe(13)
     writeFileSync(anchorPath, `${JSON.stringify({ ...migratedAnchor, schemaVersion: 10 })}\n`, { mode: 0o600 })
     const repaired = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
     if (!repaired.ok) throw new Error(`${repaired.code}: ${repaired.detail}`)
@@ -1264,6 +1266,6 @@ describeLifecycle("executor lifecycle", () => {
       repaired.ledger.close()
     }
     const repairedAnchor = JSON.parse(readFileSync(anchorPath, "utf8")) as Record<string, unknown>
-    expect(repairedAnchor["schemaVersion"]).toBe(12)
+    expect(repairedAnchor["schemaVersion"]).toBe(13)
   })
 })

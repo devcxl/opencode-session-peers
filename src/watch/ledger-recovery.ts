@@ -21,11 +21,13 @@ import {
 import { correctionTermsDigestFor } from "./correction-terms.ts"
 import type { WatchLedgerErrorCode } from "./ledger.ts"
 import {
+  readRecoveryAuditHostFence,
   readRecoveryHostFence,
   readRecoveryIntent,
   readRecoveryMode,
   recoveryTermsDigest,
   WATCH_RECOVERY_TERMS,
+  type RecoveryAuditHostFence,
   type RecoveryHostFence,
   type RecoveryIntent,
 } from "./recovery.ts"
@@ -85,6 +87,7 @@ export interface RecoveryPrepareInput {
   readonly hostIncarnation?: string
   readonly hostRevision?: number
   readonly hostInboxFrontier?: number
+  readonly hostInboxOrdinal?: number
   readonly hostInboxCoverage?: "exact" | "live"
   readonly at: number
   readonly ttlMs?: number
@@ -110,6 +113,7 @@ export interface RecoveryConfirmInput {
   readonly hostIncarnation?: string
   readonly hostRevision?: number
   readonly hostInboxFrontier?: number
+  readonly hostInboxOrdinal?: number
   readonly hostInboxCoverage?: "exact" | "live"
   readonly at: number
 }
@@ -159,7 +163,8 @@ export interface RecoveryAuditRecord {
   readonly directory: string
   readonly peerScope: string
   readonly challengeRef: string
-  readonly hostFence: RecoveryHostFence | null
+  /** Display-only; a schema-12 row has a null ordinal and is never authority. */
+  readonly hostFence: RecoveryAuditHostFence | null
   readonly confirmedAt: number
 }
 
@@ -183,7 +188,11 @@ export interface RecoveryFacts {
   } | null
 }
 
-export const RECOVERY_DDL = `
+/**
+ * The fixed schema-12 shape. It is kept verbatim so an 11→12 migration writes
+ * exactly 12, and a later 12→13 step is the only place that adds the ordinal.
+ */
+export const RECOVERY_DDL_V12 = `
 CREATE TABLE IF NOT EXISTS watch_recovery_challenges (
   challenge TEXT PRIMARY KEY,
   task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
@@ -259,9 +268,90 @@ CREATE TABLE IF NOT EXISTS watch_recovery_audit (
 );
 `
 
+// Schema 13 appends the ordinal column. The schema-12 CHECK is intentionally
+// unchanged so 12→13 is a plain additive ALTER on existing tables; the strict
+// fence readers still require an ordinal before any authorization use.
+export const RECOVERY_DDL = `
+CREATE TABLE IF NOT EXISTS watch_recovery_challenges (
+  challenge TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+  caller_session_id TEXT NOT NULL,
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL CHECK (old_generation >= 1),
+  expected_task_version INTEGER NOT NULL CHECK (expected_task_version >= 1),
+  new_owner_activation TEXT NOT NULL,
+  target_session_id TEXT NOT NULL,
+  scope_directory TEXT NOT NULL,
+  scope_peer_scope TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent IN ('transfer-only','resume-monitoring')),
+  deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
+  terms_digest TEXT NOT NULL,
+  grant_terms_digest TEXT,
+  review_summary TEXT NOT NULL,
+  host_contract_version INTEGER,
+  host_boot_id TEXT,
+  host_incarnation TEXT,
+  host_revision INTEGER,
+  host_inbox_frontier INTEGER,
+  host_inbox_ordinal INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  consumed_at INTEGER,
+  CHECK ((mode = 'limited-correction' AND deployment_statement IS NOT NULL
+          AND grant_terms_digest IS NOT NULL AND host_contract_version IS NOT NULL
+          AND host_boot_id IS NOT NULL AND host_incarnation IS NOT NULL
+          AND host_revision IS NOT NULL AND host_inbox_frontier IS NOT NULL
+          AND host_inbox_coverage = 'exact')
+      OR (mode = 'alert' AND deployment_statement IS NULL AND grant_terms_digest IS NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_recovery_challenge
+  ON watch_recovery_challenges(task_id) WHERE consumed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS watch_recovery_audit (
+  recovery_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES watch_tasks(task_id),
+  old_owner_activation TEXT NOT NULL,
+  old_generation INTEGER NOT NULL,
+  new_owner_activation TEXT NOT NULL,
+  new_generation INTEGER NOT NULL,
+  old_task_version INTEGER NOT NULL,
+  new_task_version INTEGER NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('alert','limited-correction')),
+  intent TEXT NOT NULL CHECK (intent IN ('transfer-only','resume-monitoring')),
+  deployment_statement TEXT CHECK (deployment_statement IS NULL OR deployment_statement = 'single-host-same-location'),
+  terms_digest TEXT NOT NULL,
+  grant_terms_digest TEXT,
+  old_stop_closed_at INTEGER NOT NULL,
+  old_grant_id TEXT,
+  old_grant_version INTEGER,
+  new_grant_id TEXT,
+  new_grant_version INTEGER,
+  target_session_id TEXT NOT NULL,
+  scope_directory TEXT NOT NULL,
+  scope_peer_scope TEXT NOT NULL,
+  challenge_ref TEXT NOT NULL UNIQUE,
+  host_contract_version INTEGER,
+  host_boot_id TEXT,
+  host_incarnation TEXT,
+  host_revision INTEGER,
+  host_inbox_frontier INTEGER,
+  host_inbox_ordinal INTEGER,
+  host_inbox_coverage TEXT CHECK (host_inbox_coverage IS NULL OR host_inbox_coverage IN ('exact','live')),
+  delegation_parent_task_id TEXT,
+  delegation_parent_session_id TEXT,
+  delegation_source_grant_id TEXT,
+  delegation_source_grant_version INTEGER,
+  confirmed_at INTEGER NOT NULL,
+  UNIQUE (task_id, new_generation)
+);
+`
+
 export const RECOVERY_REQUIRED_TABLES = ["watch_recovery_challenges", "watch_recovery_audit"] as const
 
-export const REQUIRED_RECOVERY_CHALLENGE_COLUMNS = [
+export const REQUIRED_SCHEMA12_RECOVERY_CHALLENGE_COLUMNS = [
   "challenge",
   "task_id",
   "caller_session_id",
@@ -289,7 +379,7 @@ export const REQUIRED_RECOVERY_CHALLENGE_COLUMNS = [
   "consumed_at",
 ] as const
 
-export const REQUIRED_RECOVERY_AUDIT_COLUMNS = [
+export const REQUIRED_SCHEMA12_RECOVERY_AUDIT_COLUMNS = [
   "recovery_id",
   "task_id",
   "old_owner_activation",
@@ -323,6 +413,17 @@ export const REQUIRED_RECOVERY_AUDIT_COLUMNS = [
   "delegation_source_grant_id",
   "delegation_source_grant_version",
   "confirmed_at",
+] as const
+
+export const REQUIRED_RECOVERY_CHALLENGE_COLUMNS = [
+  ...REQUIRED_SCHEMA12_RECOVERY_CHALLENGE_COLUMNS.slice(0, -1),
+  "host_inbox_ordinal",
+  ...REQUIRED_SCHEMA12_RECOVERY_CHALLENGE_COLUMNS.slice(-1),
+] as const
+
+export const REQUIRED_RECOVERY_AUDIT_COLUMNS = [
+  ...REQUIRED_SCHEMA12_RECOVERY_AUDIT_COLUMNS,
+  "host_inbox_ordinal",
 ] as const
 
 interface RecoveryStopRow {
@@ -362,6 +463,7 @@ interface RecoveryChallengeRow {
   readonly host_incarnation: string | null
   readonly host_revision: number | null
   readonly host_inbox_frontier: number | null
+  readonly host_inbox_ordinal: number | null
   readonly host_inbox_coverage: string | null
   readonly created_at: number
   readonly expires_at: number
@@ -396,6 +498,7 @@ interface RecoveryAuditRow {
   readonly host_incarnation: string | null
   readonly host_revision: number | null
   readonly host_inbox_frontier: number | null
+  readonly host_inbox_ordinal: number | null
   readonly host_inbox_coverage: string | null
   readonly confirmed_at: number
 }
@@ -475,6 +578,7 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
       incarnation: input.hostIncarnation,
       revision: input.hostRevision,
       inboxFrontier: input.hostInboxFrontier,
+      inboxOrdinal: input.hostInboxOrdinal,
       inboxCoverage: input.hostInboxCoverage,
     })
     if (!fence.ok) throw new LedgerRecoveryFailure("invalid_input", `limited recovery: ${fence.reason}`)
@@ -484,7 +588,9 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
     input.hostBootID !== undefined ||
     input.hostIncarnation !== undefined ||
     input.hostRevision !== undefined ||
-    input.hostInboxFrontier !== undefined
+    input.hostInboxFrontier !== undefined ||
+    input.hostInboxOrdinal !== undefined ||
+    input.hostInboxCoverage !== undefined
   ) {
     throw new LedgerRecoveryFailure("invalid_input", "alert recovery has no host fence")
   }
@@ -562,6 +668,7 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
     hostIncarnation: hostFence?.incarnation ?? null,
     hostRevision: hostFence?.revision ?? null,
     hostInboxFrontier: hostFence?.inboxFrontier ?? null,
+    hostInboxOrdinal: hostFence?.inboxOrdinal ?? null,
     hostInboxCoverage: hostFence?.inboxCoverage ?? null,
   })
 
@@ -579,9 +686,9 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
         scope_directory, scope_peer_scope, mode, intent, deployment_statement,
         terms_digest, grant_terms_digest, review_summary,
         host_contract_version, host_boot_id, host_incarnation, host_revision, host_inbox_frontier,
-        host_inbox_coverage,
+        host_inbox_ordinal, host_inbox_coverage,
         created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       challenge,
@@ -605,6 +712,7 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
       hostFence?.incarnation ?? null,
       hostFence?.revision ?? null,
       hostFence?.inboxFrontier ?? null,
+      hostFence?.inboxOrdinal ?? null,
       hostFence?.inboxCoverage ?? null,
       input.at,
       expiresAt,
@@ -672,6 +780,7 @@ export function confirmRecovery(
       incarnation: input.hostIncarnation,
       revision: input.hostRevision,
       inboxFrontier: input.hostInboxFrontier,
+      inboxOrdinal: input.hostInboxOrdinal,
       inboxCoverage: input.hostInboxCoverage,
     })
     if (!fence.ok) throw new LedgerRecoveryFailure("invalid_input", `limited recovery: ${fence.reason}`)
@@ -681,7 +790,9 @@ export function confirmRecovery(
     input.hostBootID !== undefined ||
     input.hostIncarnation !== undefined ||
     input.hostRevision !== undefined ||
-    input.hostInboxFrontier !== undefined
+    input.hostInboxFrontier !== undefined ||
+    input.hostInboxOrdinal !== undefined ||
+    input.hostInboxCoverage !== undefined
   ) {
     throw new LedgerRecoveryFailure("invalid_input", "alert recovery has no host fence")
   }
@@ -769,6 +880,7 @@ export function confirmRecovery(
     hostIncarnation: hostFence?.incarnation ?? null,
     hostRevision: hostFence?.revision ?? null,
     hostInboxFrontier: hostFence?.inboxFrontier ?? null,
+    hostInboxOrdinal: hostFence?.inboxOrdinal ?? null,
     hostInboxCoverage: hostFence?.inboxCoverage ?? null,
   })
   if (termsDigest !== currentTerms || row.terms_digest !== currentTerms) {
@@ -874,9 +986,9 @@ export function confirmRecovery(
         old_stop_closed_at, old_grant_id, old_grant_version, new_grant_id, new_grant_version,
         target_session_id, scope_directory, scope_peer_scope, challenge_ref,
         host_contract_version, host_boot_id, host_incarnation, host_revision, host_inbox_frontier,
-        host_inbox_coverage,
+        host_inbox_ordinal, host_inbox_coverage,
         confirmed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       auditID,
@@ -906,6 +1018,7 @@ export function confirmRecovery(
       hostFence?.incarnation ?? null,
       hostFence?.revision ?? null,
       hostFence?.inboxFrontier ?? null,
+      hostFence?.inboxOrdinal ?? null,
       hostFence?.inboxCoverage ?? null,
       at,
     )
@@ -1031,7 +1144,7 @@ function auditFromRow(row: RecoveryAuditRow): RecoveryAuditRecord {
     directory: row.scope_directory,
     peerScope: row.scope_peer_scope,
     challengeRef: row.challenge_ref,
-    hostFence: hostFenceFromRow(row),
+    hostFence: auditHostFenceFromRow(row),
     confirmedAt: row.confirmed_at,
   }
 }
@@ -1086,6 +1199,7 @@ function hostFenceFromRow(row: {
   readonly host_incarnation: string | null
   readonly host_revision: number | null
   readonly host_inbox_frontier: number | null
+  readonly host_inbox_ordinal: number | null
   readonly host_inbox_coverage: string | null
 }): RecoveryHostFence | null {
   if (
@@ -1094,8 +1208,14 @@ function hostFenceFromRow(row: {
     row.host_incarnation === null &&
     row.host_revision === null &&
     row.host_inbox_frontier === null &&
+    row.host_inbox_ordinal === null &&
     row.host_inbox_coverage === null
   ) {
+    return null
+  }
+  if (row.host_inbox_ordinal === null) {
+    // A schema-12 limited fence has no ordinal. It is not an authorization
+    // fence, so confirm refuses it and review must issue a new challenge.
     return null
   }
   const checked = readRecoveryHostFence({
@@ -1104,10 +1224,46 @@ function hostFenceFromRow(row: {
     incarnation: row.host_incarnation,
     revision: row.host_revision,
     inboxFrontier: row.host_inbox_frontier,
+    inboxOrdinal: row.host_inbox_ordinal,
     inboxCoverage: row.host_inbox_coverage,
   })
   if (!checked.ok) {
     throw new LedgerRecoveryFailure("corrupt", `the stored host fence is invalid: ${checked.reason}`)
+  }
+  return checked.value
+}
+
+function auditHostFenceFromRow(row: {
+  readonly host_contract_version: number | null
+  readonly host_boot_id: string | null
+  readonly host_incarnation: string | null
+  readonly host_revision: number | null
+  readonly host_inbox_frontier: number | null
+  readonly host_inbox_ordinal: number | null
+  readonly host_inbox_coverage: string | null
+}): RecoveryAuditHostFence | null {
+  if (
+    row.host_contract_version === null &&
+    row.host_boot_id === null &&
+    row.host_incarnation === null &&
+    row.host_revision === null &&
+    row.host_inbox_frontier === null &&
+    row.host_inbox_ordinal === null &&
+    row.host_inbox_coverage === null
+  ) {
+    return null
+  }
+  const checked = readRecoveryAuditHostFence({
+    contractVersion: row.host_contract_version,
+    bootID: row.host_boot_id,
+    incarnation: row.host_incarnation,
+    revision: row.host_revision,
+    inboxFrontier: row.host_inbox_frontier,
+    inboxOrdinal: row.host_inbox_ordinal,
+    inboxCoverage: row.host_inbox_coverage,
+  })
+  if (!checked.ok) {
+    throw new LedgerRecoveryFailure("corrupt", `the stored audit host fence is invalid: ${checked.reason}`)
   }
   return checked.value
 }
@@ -1119,7 +1275,8 @@ function sameFence(left: RecoveryHostFence | null, right: RecoveryHostFence | nu
     left.bootID === right.bootID &&
     left.incarnation === right.incarnation &&
     left.revision === right.revision &&
-    left.inboxFrontier === right.inboxFrontier
+    left.inboxFrontier === right.inboxFrontier &&
+    left.inboxOrdinal === right.inboxOrdinal
   )
 }
 

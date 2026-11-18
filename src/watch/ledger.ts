@@ -34,11 +34,16 @@ import {
   confirmParentCascade,
   confirmDelegatedRecovery,
   DELEGATED_RECOVERY_DDL,
+  DELEGATED_RECOVERY_DDL_V12,
   DELEGATED_RECOVERY_REQUIRED_TABLES,
   prepareDelegatedRecovery,
   prepareParentCascade,
   REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS,
   REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS,
+  REQUIRED_SCHEMA12_DELEGATED_RECOVERY_AUDIT_COLUMNS,
+  REQUIRED_SCHEMA12_DELEGATED_RECOVERY_CHALLENGE_COLUMNS,
+  REQUIRED_SCHEMA12_PARENT_CASCADE_AUDIT_COLUMNS,
+  REQUIRED_SCHEMA12_PARENT_CASCADE_CHALLENGE_COLUMNS,
   REQUIRED_PARENT_CASCADE_AUDIT_CHILD_COLUMNS,
   REQUIRED_PARENT_CASCADE_AUDIT_COLUMNS,
   REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS,
@@ -58,12 +63,15 @@ import {
   LedgerRecoveryFailure,
   prepareRecovery,
   RECOVERY_DDL,
+  RECOVERY_DDL_V12,
   RECOVERY_REQUIRED_TABLES,
   recoveryAuditFor,
   recoveryChallengeFor,
   recoveryFactsFor,
   REQUIRED_RECOVERY_AUDIT_COLUMNS,
   REQUIRED_RECOVERY_CHALLENGE_COLUMNS,
+  REQUIRED_SCHEMA12_RECOVERY_AUDIT_COLUMNS,
+  REQUIRED_SCHEMA12_RECOVERY_CHALLENGE_COLUMNS,
   type RecoveryAuditRecord,
   type RecoveryChallengeRecord,
   type RecoveryConfirmInput,
@@ -166,7 +174,7 @@ export type {
   ParentCascadePrepareInput,
 } from "./ledger-delegated-recovery.ts"
 
-export const WATCH_LEDGER_SCHEMA_VERSION = 12
+export const WATCH_LEDGER_SCHEMA_VERSION = 13
 export const WATCH_LEDGER_PROTOCOL_VERSION = 1
 
 export type WatchLedgerErrorCode =
@@ -1327,17 +1335,10 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
       assertColumns(db, "watch_delegation_grants", REQUIRED_DELEGATION_GRANT_COLUMNS)
       assertColumns(db, "watch_delegation_challenges", REQUIRED_DELEGATION_CHALLENGE_COLUMNS)
       assertColumns(db, "watch_delegated_tasks", REQUIRED_DELEGATED_TASK_COLUMNS)
-      if (schema >= 12) {
-        assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
-        assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
-        assertColumns(db, "watch_delegated_recovery_challenges", REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS)
-        assertColumns(db, "watch_delegated_recovery_audit", REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS)
-        assertColumns(db, "watch_parent_cascade_challenges", REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS)
-        assertColumns(db, "watch_parent_cascade_children", REQUIRED_PARENT_CASCADE_CHILD_COLUMNS)
-        assertColumns(db, "watch_parent_cascade_grants", REQUIRED_PARENT_CASCADE_GRANT_COLUMNS)
-        assertColumns(db, "watch_parent_cascade_audit", REQUIRED_PARENT_CASCADE_AUDIT_COLUMNS)
-        assertColumns(db, "watch_parent_cascade_audit_children", REQUIRED_PARENT_CASCADE_AUDIT_CHILD_COLUMNS)
-      }
+      // A schema-12 ledger predates the ordinal/audit-host columns; check its
+      // fixed shape before migrating. Schema 13 checks the extended shape.
+      if (schema === 12) assertSchema12RecoveryColumns(db)
+      if (schema >= 13) assertSchema13RecoveryColumns(db)
       const mismatch = db
         .query("SELECT COUNT(*) AS n FROM watch_tasks WHERE ledger_id <> ?")
         .get(early.ledgerId) as { n: number }
@@ -1358,10 +1359,13 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
         // waited for the lock. Trust the version it actually reached; never
         // rerun 10→11 or downgrade the meta row to satisfy an assumption.
         if (
-          (after.schemaVersion !== 11 && after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION) ||
-          after.ledgerId !== early.ledgerId ||
-          after.canonicalPath !== path
+          after.schemaVersion !== 11 &&
+          after.schemaVersion !== 12 &&
+          after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION
         ) {
+          throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
+        }
+        if (after.ledgerId !== early.ledgerId || after.canonicalPath !== path) {
           throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
         }
         assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
@@ -1375,6 +1379,25 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
         })
         for (const table of RECOVERY_REQUIRED_TABLES) tables.add(table)
         const after = readMetadata(db)
+        // Another opener may already have applied 12→13. Accept the version it
+        // actually reached; 11→12 itself is fixed to exactly 12.
+        if (after.schemaVersion !== 12 && after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION) {
+          throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
+        }
+        if (after.ledgerId !== early.ledgerId || after.canonicalPath !== path) {
+          throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
+        }
+        if (after.schemaVersion === 12) assertSchema12RecoveryColumns(db)
+        else assertSchema13RecoveryColumns(db)
+        schema = after.schemaVersion
+      }
+      if (schema === 12) {
+        migrateSchema12To13(db, {
+          ledgerId: early.ledgerId,
+          canonicalPath: path,
+          protocolVersion: early.protocolVersion,
+        })
+        const after = readMetadata(db)
         if (
           after.schemaVersion !== WATCH_LEDGER_SCHEMA_VERSION ||
           after.ledgerId !== early.ledgerId ||
@@ -1382,20 +1405,10 @@ function openOnce(options: OpenWatchLedgerOptions): OpenWatchLedgerResult {
         ) {
           throw new LedgerFailure("corrupt", "the schema migration changed the ledger identity")
         }
-        assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
-        assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
-        assertColumns(db, "watch_delegated_recovery_challenges", REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS)
-        assertColumns(db, "watch_delegated_recovery_audit", REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS)
-        assertColumns(db, "watch_parent_cascade_challenges", REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS)
-        assertColumns(db, "watch_parent_cascade_children", REQUIRED_PARENT_CASCADE_CHILD_COLUMNS)
-        assertColumns(db, "watch_parent_cascade_grants", REQUIRED_PARENT_CASCADE_GRANT_COLUMNS)
-        assertColumns(db, "watch_parent_cascade_audit", REQUIRED_PARENT_CASCADE_AUDIT_COLUMNS)
+        assertSchema13RecoveryColumns(db)
         schema = after.schemaVersion
       }
-      if (schema === WATCH_LEDGER_SCHEMA_VERSION) {
-        assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
-        assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
-      }
+      if (schema === WATCH_LEDGER_SCHEMA_VERSION) assertSchema13RecoveryColumns(db)
     }
 
     const metadata = readMetadata(db)
@@ -1536,8 +1549,12 @@ export function migrateSchema10To11(
         `the schema migration canonical path changed: ${String(metadata.canonicalPath)}`,
       )
     }
-    if (metadata.schemaVersion === 11 || metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
-      // Another opener completed the same additive migration first.
+    if (
+      metadata.schemaVersion === 11 ||
+      metadata.schemaVersion === 12 ||
+      metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION
+    ) {
+      // Another opener completed this and possibly later additive migrations.
       assertColumns(db, "watch_executor_stops", REQUIRED_EXECUTOR_STOP_COLUMNS)
       return
     }
@@ -1588,27 +1605,105 @@ export function migrateSchema11To12(
         `the schema migration canonical path changed: ${String(metadata.canonicalPath)}`,
       )
     }
+    if (metadata.schemaVersion === 12) {
+      // Another opener completed 11→12 first. It must be the fixed 12 shape.
+      assertSchema12RecoveryColumns(db)
+      return
+    }
     if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
-      assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
-      assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
+      // Another opener completed 11→12→13 first.
+      assertSchema13RecoveryColumns(db)
       return
     }
     if (metadata.schemaVersion !== 11) {
       throw new LedgerFailure("unsupported_schema", `schema_version=${String(metadata.schemaVersion)}`)
     }
-    db.run(RECOVERY_DDL)
-    db.run(DELEGATED_RECOVERY_DDL)
-    assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
-    assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
-    assertColumns(db, "watch_delegated_recovery_challenges", REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS)
-    assertColumns(db, "watch_delegated_recovery_audit", REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS)
-    assertColumns(db, "watch_parent_cascade_challenges", REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS)
-    assertColumns(db, "watch_parent_cascade_children", REQUIRED_PARENT_CASCADE_CHILD_COLUMNS)
-    assertColumns(db, "watch_parent_cascade_grants", REQUIRED_PARENT_CASCADE_GRANT_COLUMNS)
-    assertColumns(db, "watch_parent_cascade_audit", REQUIRED_PARENT_CASCADE_AUDIT_COLUMNS)
-    assertColumns(db, "watch_parent_cascade_audit_children", REQUIRED_PARENT_CASCADE_AUDIT_CHILD_COLUMNS)
+    db.run(RECOVERY_DDL_V12)
+    db.run(DELEGATED_RECOVERY_DDL_V12)
+    assertSchema12RecoveryColumns(db)
+    db.query("UPDATE meta SET value = '12' WHERE key = 'schema_version'").run()
+  }).immediate()
+}
+
+/**
+ * Schema 12 → 13 is additive: it records the observed journal ordinal on
+ * recovery challenges/audits and, for the delegated/cascade audits that had no
+ * host columns, the audited fence of the observed parent or child. Existing
+ * rows keep NULL in the new columns; nothing backfills a fence. The migration
+ * is one immediate transaction and never rewrites task/grant/attempt/stop rows.
+ */
+export function migrateSchema12To13(
+  db: Database,
+  expected: {
+    readonly ledgerId: string
+    readonly canonicalPath: string
+    readonly protocolVersion: number
+  },
+): void {
+  db.transaction(() => {
+    const metadata = readMetadata(db)
+    if (metadata.protocolVersion !== expected.protocolVersion) {
+      throw new LedgerFailure("unsupported_schema", `protocol_version changed: ${String(metadata.protocolVersion)}`)
+    }
+    if (metadata.ledgerId !== expected.ledgerId) {
+      throw new LedgerFailure(
+        "ledger_mismatch",
+        `the schema migration ledger id changed: ${String(metadata.ledgerId)}`,
+      )
+    }
+    if (metadata.canonicalPath !== expected.canonicalPath) {
+      throw new LedgerFailure(
+        "ledger_path_mismatch",
+        `the schema migration canonical path changed: ${String(metadata.canonicalPath)}`,
+      )
+    }
+    if (metadata.schemaVersion === WATCH_LEDGER_SCHEMA_VERSION) {
+      assertSchema13RecoveryColumns(db)
+      return
+    }
+    if (metadata.schemaVersion !== 12) {
+      throw new LedgerFailure("unsupported_schema", `schema_version=${String(metadata.schemaVersion)}`)
+    }
+    db.run("ALTER TABLE watch_recovery_challenges ADD COLUMN host_inbox_ordinal INTEGER")
+    db.run("ALTER TABLE watch_recovery_audit ADD COLUMN host_inbox_ordinal INTEGER")
+    db.run("ALTER TABLE watch_delegated_recovery_challenges ADD COLUMN host_inbox_ordinal INTEGER")
+    db.run("ALTER TABLE watch_parent_cascade_challenges ADD COLUMN host_inbox_ordinal INTEGER")
+    for (const table of ["watch_delegated_recovery_audit", "watch_parent_cascade_audit"]) {
+      db.run(`ALTER TABLE ${table} ADD COLUMN host_contract_version INTEGER`)
+      db.run(`ALTER TABLE ${table} ADD COLUMN host_boot_id TEXT`)
+      db.run(`ALTER TABLE ${table} ADD COLUMN host_incarnation TEXT`)
+      db.run(`ALTER TABLE ${table} ADD COLUMN host_revision INTEGER`)
+      db.run(`ALTER TABLE ${table} ADD COLUMN host_inbox_frontier INTEGER`)
+      db.run(`ALTER TABLE ${table} ADD COLUMN host_inbox_ordinal INTEGER`)
+      db.run(`ALTER TABLE ${table} ADD COLUMN host_inbox_coverage TEXT`)
+    }
+    assertSchema13RecoveryColumns(db)
     db.query("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(String(WATCH_LEDGER_SCHEMA_VERSION))
   }).immediate()
+}
+
+function assertSchema12RecoveryColumns(db: Database): void {
+  assertColumns(db, "watch_recovery_challenges", REQUIRED_SCHEMA12_RECOVERY_CHALLENGE_COLUMNS)
+  assertColumns(db, "watch_recovery_audit", REQUIRED_SCHEMA12_RECOVERY_AUDIT_COLUMNS)
+  assertColumns(db, "watch_delegated_recovery_challenges", REQUIRED_SCHEMA12_DELEGATED_RECOVERY_CHALLENGE_COLUMNS)
+  assertColumns(db, "watch_delegated_recovery_audit", REQUIRED_SCHEMA12_DELEGATED_RECOVERY_AUDIT_COLUMNS)
+  assertColumns(db, "watch_parent_cascade_challenges", REQUIRED_SCHEMA12_PARENT_CASCADE_CHALLENGE_COLUMNS)
+  assertColumns(db, "watch_parent_cascade_children", REQUIRED_PARENT_CASCADE_CHILD_COLUMNS)
+  assertColumns(db, "watch_parent_cascade_grants", REQUIRED_PARENT_CASCADE_GRANT_COLUMNS)
+  assertColumns(db, "watch_parent_cascade_audit", REQUIRED_SCHEMA12_PARENT_CASCADE_AUDIT_COLUMNS)
+  assertColumns(db, "watch_parent_cascade_audit_children", REQUIRED_PARENT_CASCADE_AUDIT_CHILD_COLUMNS)
+}
+
+function assertSchema13RecoveryColumns(db: Database): void {
+  assertColumns(db, "watch_recovery_challenges", REQUIRED_RECOVERY_CHALLENGE_COLUMNS)
+  assertColumns(db, "watch_recovery_audit", REQUIRED_RECOVERY_AUDIT_COLUMNS)
+  assertColumns(db, "watch_delegated_recovery_challenges", REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS)
+  assertColumns(db, "watch_delegated_recovery_audit", REQUIRED_DELEGATED_RECOVERY_AUDIT_COLUMNS)
+  assertColumns(db, "watch_parent_cascade_challenges", REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS)
+  assertColumns(db, "watch_parent_cascade_children", REQUIRED_PARENT_CASCADE_CHILD_COLUMNS)
+  assertColumns(db, "watch_parent_cascade_grants", REQUIRED_PARENT_CASCADE_GRANT_COLUMNS)
+  assertColumns(db, "watch_parent_cascade_audit", REQUIRED_PARENT_CASCADE_AUDIT_COLUMNS)
+  assertColumns(db, "watch_parent_cascade_audit_children", REQUIRED_PARENT_CASCADE_AUDIT_CHILD_COLUMNS)
 }
 
 function assertColumns(db: Database, table: string, required: readonly string[]): void {

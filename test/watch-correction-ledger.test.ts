@@ -223,11 +223,11 @@ function attemptOf(result: ReturnType<WatchLedger["correction"]>): readonly Watc
 }
 
 describeCorrection("correction ledger", () => {
-  test("schema 12 carries permanent attempts, grants, the fixed episode budget, delegation, lifecycle and recovery tables", () => {
+  test("schema 13 carries permanent attempts, grants, the fixed episode budget, delegation, lifecycle and recovery tables", () => {
     const clock = { value: 1_000 }
     const ledger = open(clock)
     try {
-      expect(WATCH_LEDGER_SCHEMA_VERSION).toBe(12)
+      expect(WATCH_LEDGER_SCHEMA_VERSION).toBe(13)
       expect(ledger.sqliteVersion).toMatch(/^3\./)
       let task = enroll(ledger)
       const granted = grant(ledger, task.taskID, task.version, clock)

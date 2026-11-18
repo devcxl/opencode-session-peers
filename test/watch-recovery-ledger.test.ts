@@ -11,7 +11,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
 import { WATCH_CORRECTION_TERMS, type WatchTaskRecord } from "../src/domain/watch.ts"
-import { openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
+import { migrateSchema11To12, migrateSchema12To13, openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
 
 const runtimeVersion = (() => {
   const db = new Database(":memory:")
@@ -147,6 +147,7 @@ function prepare(
           hostIncarnation: "inc-1",
           hostRevision: 1,
           hostInboxFrontier: 1,
+          hostInboxOrdinal: 8,
           hostInboxCoverage: "exact" as const,
         }
       : {}),
@@ -184,6 +185,7 @@ function confirm(
           hostIncarnation: "inc-1",
           hostRevision: 1,
           hostInboxFrontier: 1,
+          hostInboxOrdinal: 8,
           hostInboxCoverage: "exact" as const,
         }
       : {}),
@@ -254,6 +256,32 @@ function delegatedChild(
   })
   if (!enrolled.ok) throw new Error(`${enrolled.code}: ${enrolled.detail}`)
   return enrolled.value.task
+}
+
+function downgradeToSchema12(path: string): void {
+  const raw = new Database(path)
+  raw.run("ALTER TABLE watch_recovery_challenges DROP COLUMN host_inbox_ordinal")
+  raw.run("ALTER TABLE watch_recovery_audit DROP COLUMN host_inbox_ordinal")
+  raw.run("ALTER TABLE watch_delegated_recovery_challenges DROP COLUMN host_inbox_ordinal")
+  raw.run("ALTER TABLE watch_parent_cascade_challenges DROP COLUMN host_inbox_ordinal")
+  for (const table of ["watch_delegated_recovery_audit", "watch_parent_cascade_audit"]) {
+    for (const column of [
+      "host_inbox_ordinal",
+      "host_inbox_coverage",
+      "host_inbox_frontier",
+      "host_revision",
+      "host_incarnation",
+      "host_boot_id",
+      "host_contract_version",
+    ]) {
+      raw.run(`ALTER TABLE ${table} DROP COLUMN ${column}`)
+    }
+  }
+  raw.run("UPDATE meta SET value = '12' WHERE key = 'schema_version'")
+  raw.close()
+  const anchorPath = join(dirname(path), "watch-ledger.identity.json")
+  const anchor = JSON.parse(readFileSync(anchorPath, "utf8")) as Record<string, unknown>
+  writeFileSync(anchorPath, `${JSON.stringify({ ...anchor, schemaVersion: 12 })}\n`, { mode: 0o600 })
 }
 
 describeRecovery("recovery ledger", () => {
@@ -424,8 +452,19 @@ describeRecovery("recovery ledger", () => {
       ledger.close()
     }
     const raw = new Database(path)
-    raw.run("DROP TABLE watch_recovery_challenges")
-    raw.run("DROP TABLE watch_recovery_audit")
+    for (const table of [
+      "watch_parent_cascade_audit_children",
+      "watch_parent_cascade_audit",
+      "watch_parent_cascade_grants",
+      "watch_parent_cascade_children",
+      "watch_parent_cascade_challenges",
+      "watch_delegated_recovery_audit",
+      "watch_delegated_recovery_challenges",
+      "watch_recovery_audit",
+      "watch_recovery_challenges",
+    ]) {
+      raw.run(`DROP TABLE IF EXISTS ${table}`)
+    }
     raw.run("UPDATE meta SET value = '11' WHERE key = 'schema_version'")
     raw.close()
     const anchorPath = join(dirname(path), "watch-ledger.identity.json")
@@ -614,6 +653,7 @@ describeRecovery("recovery ledger", () => {
         incarnation: "inc-1",
         revision: 1,
         inboxFrontier: 1,
+        inboxOrdinal: 8,
         inboxCoverage: "exact",
       })
       clock.value += 1
@@ -658,4 +698,396 @@ describeRecovery("recovery ledger", () => {
       ledger.close()
     }
   })
+
+  test("limited recovery persists the ordinal across reopen and refuses an ordinal-only change", () => {
+    const clock = { value: 1_000 }
+    const first = open(clock)
+    const path = first.path
+    let task: WatchTaskRecord
+    try {
+      task = seed(first, clock, "limited-correction")
+      quiesce(first, task, clock)
+    } finally {
+      first.close()
+    }
+
+    const preparing = open(clock, path)
+    let prepared: Awaited<ReturnType<WatchLedger["prepareRecovery"]>>
+    try {
+      prepared = prepare(preparing, task, "limited-correction", clock, { hostInboxOrdinal: 8 })
+      expect(prepared).toMatchObject({ ok: true })
+    } finally {
+      preparing.close()
+    }
+    if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+    expect(prepared.value.hostFence).toMatchObject({ inboxFrontier: 1, inboxOrdinal: 8 })
+    const challengeID = prepared.value.challenge
+
+    const confirming = open(clock, path)
+    try {
+      clock.value += 1
+      const beforeTask = confirming.show({ taskID: task.taskID, sessionID: "ses_a" })
+      const beforeGrant = confirming.correction(task.taskID)
+      const refused = confirm(confirming, task, "limited-correction", prepared.value, clock, {
+        hostInboxOrdinal: 9,
+      })
+      expect(refused).toMatchObject({ ok: false, code: "not_granted" })
+
+      const raw = new Database(path)
+      const challenge = raw
+        .query("SELECT consumed_at, host_inbox_ordinal FROM watch_recovery_challenges WHERE challenge = ?")
+        .get(challengeID) as { consumed_at: number | null; host_inbox_ordinal: number }
+      raw.close()
+      expect(challenge).toEqual({ consumed_at: null, host_inbox_ordinal: 8 })
+      expect(confirming.show({ taskID: task.taskID, sessionID: "ses_a" })).toEqual(beforeTask)
+      expect(confirming.correction(task.taskID)).toEqual(beforeGrant)
+
+      clock.value += 1
+      const confirmed = confirm(confirming, task, "limited-correction", prepared.value, clock)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.audit.hostFence).toMatchObject({ inboxOrdinal: 8 })
+      const audit = new Database(path)
+        .query(
+          "SELECT host_contract_version, host_boot_id, host_inbox_frontier, host_inbox_ordinal FROM watch_recovery_audit WHERE task_id = ?",
+        )
+        .get(task.taskID) as Record<string, unknown>
+      expect(audit).toEqual({
+        host_contract_version: 1,
+        host_boot_id: "boot-1",
+        host_inbox_frontier: 1,
+        host_inbox_ordinal: 8,
+      })
+    } finally {
+      confirming.close()
+    }
+
+    const reopened = open(clock, path)
+    try {
+      expect(reopened.recoveryAudit(task.taskID)).toMatchObject({
+        ok: true,
+        value: { hostFence: { inboxOrdinal: 8, inboxFrontier: 1 } },
+      })
+    } finally {
+      reopened.close()
+    }
+  })
+
+  test("the ordinal is required, non-negative and safe, and alert recovery has none", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      quiesce(ledger, task, clock)
+      for (const value of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, undefined]) {
+        expect(
+          prepare(ledger, task, "limited-correction", clock, { hostInboxOrdinal: value }),
+          String(value),
+        ).toMatchObject({ ok: false, code: "invalid_input" })
+      }
+      expect(prepare(ledger, task, "limited-correction", clock, { hostInboxOrdinal: 0 })).toMatchObject({
+        ok: true,
+      })
+      expect(prepare(ledger, task, "alert", clock, { hostInboxOrdinal: 8 })).toMatchObject({
+        ok: false,
+        code: "invalid_input",
+      })
+      expect(prepare(ledger, task, "alert", clock, { hostInboxCoverage: "exact" })).toMatchObject({
+        ok: false,
+        code: "invalid_input",
+      })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("schema 12 migrates to 13 additively and keeps task/grant/stop/audit history", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    const path = ledger.path
+    let taskID = ""
+    let termsDigest = ""
+    try {
+      const task = seed(ledger, clock, "limited-correction")
+      taskID = task.taskID
+      quiesce(ledger, task, clock)
+      const prepared = prepare(ledger, task, "limited-correction", clock, { hostInboxOrdinal: 8 })
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      termsDigest = prepared.value.termsDigest
+      clock.value += 1
+      const confirmed = confirm(ledger, task, "limited-correction", prepared.value, clock)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+    } finally {
+      ledger.close()
+    }
+
+    downgradeToSchema12(path)
+    const reopened = open(clock, path)
+    try {
+      expect(reopened.show({ taskID, sessionID: "ses_a" })).toMatchObject({
+        ok: true,
+        value: { ownerActivation: NEW_OWNER, generation: 2, attemptsUsed: 0 },
+      })
+      expect(reopened.correction(taskID)).toMatchObject({
+        ok: true,
+        value: { grant: { state: "granted", generation: 2 } },
+      })
+      expect(reopened.executorStopState({ taskID, generation: 1, ownerActivation: OWNER })).toMatchObject({
+        ok: true,
+        value: { state: "quiesced" },
+      })
+      expect(reopened.recoveryAudit(taskID)).toMatchObject({
+        ok: true,
+        value: {
+          termsDigest,
+          hostFence: {
+            contractVersion: 1,
+            bootID: "boot-1",
+            incarnation: "inc-1",
+            revision: 1,
+            inboxFrontier: 1,
+            inboxOrdinal: null,
+            inboxCoverage: "exact",
+          },
+        },
+      })
+      const inspect = new Database(path)
+      const version = inspect.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+        value: string
+      }
+      const columns = (
+        inspect.query("PRAGMA table_info(watch_recovery_audit)").all() as Array<{ name: string }>
+      ).map((row) => row.name)
+      inspect.close()
+      expect(version.value).toBe("13")
+      expect(columns).toContain("host_inbox_ordinal")
+    } finally {
+      reopened.close()
+    }
+
+    const again = open(clock, path)
+    try {
+      expect(again.recoveryAudit(taskID)).toMatchObject({
+        ok: true,
+        value: { hostFence: { inboxOrdinal: null } },
+      })
+    } finally {
+      again.close()
+    }
+  })
+
+  test("a schema-12 limited challenge without an ordinal is refused and can be reviewed again", () => {
+    const clock = { value: 1_000 }
+    const first = open(clock)
+    const path = first.path
+    let taskID = ""
+    let oldChallenge = ""
+    try {
+      const task = seed(first, clock, "limited-correction")
+      taskID = task.taskID
+      quiesce(first, task, clock)
+      const prepared = prepare(first, task, "limited-correction", clock, { hostInboxOrdinal: 8 })
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      oldChallenge = prepared.value.challenge
+    } finally {
+      first.close()
+    }
+
+    downgradeToSchema12(path)
+    const reopened = open(clock, path)
+    try {
+      const shown = reopened.show({ taskID, sessionID: "ses_a" })
+      if (!shown.ok || shown.value === null) throw new Error("task missing")
+      const task = shown.value
+      const before = reopened.show({ taskID, sessionID: "ses_a" })
+      const beforeGrant = reopened.correction(taskID)
+      clock.value += 1
+      const refused = reopened.confirmRecovery({
+        challenge: oldChallenge,
+        taskId: taskID,
+        callerSessionId: "ses_a",
+        oldOwnerActivation: OWNER,
+        oldGeneration: task.generation,
+        expectedVersion: task.version,
+        newOwnerActivation: NEW_OWNER,
+        targetSessionId: task.targetSessionID,
+        directory: DIRECTORY,
+        peerScope: SCOPE,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+        termsDigest: "stale-legacy-digest",
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxOrdinal: 8,
+        hostInboxCoverage: "exact",
+        at: clock.value,
+      })
+      // Fails at the stored-fence check, before terms or any mutation.
+      expect(refused).toMatchObject({ ok: false, code: "not_granted" })
+      const inspect = new Database(path)
+      const row = inspect
+        .query("SELECT consumed_at, host_inbox_ordinal FROM watch_recovery_challenges WHERE challenge = ?")
+        .get(oldChallenge) as { consumed_at: number | null; host_inbox_ordinal: number | null }
+      inspect.close()
+      expect(row).toEqual({ consumed_at: null, host_inbox_ordinal: null })
+      expect(reopened.show({ taskID, sessionID: "ses_a" })).toEqual(before)
+      expect(reopened.correction(taskID)).toEqual(beforeGrant)
+
+      const prepared = prepare(reopened, task, "limited-correction", clock, { hostInboxOrdinal: 8 })
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      const supersededDb = new Database(path)
+      const superseded = supersededDb
+        .query("SELECT consumed_at FROM watch_recovery_challenges WHERE challenge = ?")
+        .get(oldChallenge) as { consumed_at: number | null }
+      supersededDb.close()
+      expect(superseded.consumed_at).not.toBeNull()
+      clock.value += 1
+      const confirmed = confirm(reopened, task, "limited-correction", prepared.value, clock)
+      expect(confirmed.ok).toBe(true)
+    } finally {
+      reopened.close()
+    }
+  })
+
+  test("a schema-12 alert challenge keeps its digest and still confirms after 12→13", () => {
+    const clock = { value: 1_000 }
+    const first = open(clock)
+    const path = first.path
+    let prepared: { challenge: string; termsDigest: string; expectedTaskVersion: number }
+    let task: WatchTaskRecord
+    try {
+      task = seed(first, clock)
+      quiesce(first, task, clock)
+      const alert = prepare(first, task, "alert", clock)
+      if (!alert.ok) throw new Error(`${alert.code}: ${alert.detail}`)
+      prepared = alert.value
+    } finally {
+      first.close()
+    }
+
+    downgradeToSchema12(path)
+    const reopened = open(clock, path)
+    try {
+      expect(reopened.recoveryChallenge(task.taskID)).toMatchObject({
+        ok: true,
+        value: { hostFence: null, termsDigest: prepared.termsDigest },
+      })
+      clock.value += 1
+      const confirmed = confirm(reopened, task, "alert", prepared, clock)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.audit.hostFence).toBeNull()
+    } finally {
+      reopened.close()
+    }
+  })
+
+  test("the 12→13 migration refuses a changed identity, rolls back a failed ALTER and never downgrades", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    const path = ledger.path
+    let ledgerID = ""
+    try {
+      ledgerID = ledger.ledgerId
+      seed(ledger, clock)
+    } finally {
+      ledger.close()
+    }
+
+    downgradeToSchema12(path)
+    const wrong = new Database(path)
+    expect(() =>
+      migrateSchema12To13(wrong, {
+        ledgerId: "foreign-ledger",
+        canonicalPath: path,
+        protocolVersion: 1,
+      }),
+    ).toThrow()
+    const afterWrong = wrong.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+      value: string
+    }
+    const wrongColumns = (
+      wrong.query("PRAGMA table_info(watch_recovery_challenges)").all() as Array<{ name: string }>
+    ).map((row) => row.name)
+    wrong.close()
+    expect(afterWrong.value).toBe("12")
+    expect(wrongColumns).not.toContain("host_inbox_ordinal")
+
+    // A partially applied external ALTER makes the last step fail. The whole
+    // immediate transaction must roll back, not leave half of schema 13.
+    const partial = new Database(path)
+    partial.run("ALTER TABLE watch_parent_cascade_audit ADD COLUMN host_inbox_coverage TEXT")
+    partial.close()
+    const failed = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 1, now: () => clock.value })
+    expect(failed.ok).toBe(false)
+    const rolledBack = new Database(path)
+    const afterFailure = rolledBack.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+      value: string
+    }
+    const challengeColumns = (
+      rolledBack.query("PRAGMA table_info(watch_recovery_challenges)").all() as Array<{ name: string }>
+    ).map((row) => row.name)
+    rolledBack.close()
+    expect(afterFailure.value).toBe("12")
+    expect(challengeColumns).not.toContain("host_inbox_ordinal")
+
+    const migrated = new Database(path)
+    expect(() =>
+      migrateSchema12To13(migrated, {
+        ledgerId: ledgerID,
+        canonicalPath: path,
+        protocolVersion: 1,
+      }),
+    ).toThrow()
+    // The pre-added external column still blocks the fixed migration; remove it
+    // and prove the same call then completes exactly once.
+    migrated.run("ALTER TABLE watch_parent_cascade_audit DROP COLUMN host_inbox_coverage")
+    migrateSchema12To13(migrated, { ledgerId: ledgerID, canonicalPath: path, protocolVersion: 1 })
+    const version = migrated.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+      value: string
+    }
+    expect(version.value).toBe("13")
+    // Calling older/newer migrations on a 13 database never downgrades.
+    expect(() =>
+      migrateSchema11To12(migrated, { ledgerId: ledgerID, canonicalPath: path, protocolVersion: 1 }),
+    ).not.toThrow()
+    expect(() =>
+      migrateSchema12To13(migrated, { ledgerId: ledgerID, canonicalPath: path, protocolVersion: 1 }),
+    ).not.toThrow()
+    const still = migrated.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+      value: string
+    }
+    migrated.close()
+    expect(still.value).toBe("13")
+  })
+
+  test("a future schema is refused before any mutation", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    const path = ledger.path
+    try {
+      seed(ledger, clock)
+    } finally {
+      ledger.close()
+    }
+    downgradeToSchema12(path)
+    const raw = new Database(path)
+    raw.run("UPDATE meta SET value = '14' WHERE key = 'schema_version'")
+    raw.close()
+    const refused = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 1, now: () => clock.value })
+    expect(refused).toMatchObject({ ok: false, code: "unsupported_schema" })
+    const inspect = new Database(path)
+    const version = inspect.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+      value: string
+    }
+    const columns = (
+      inspect.query("PRAGMA table_info(watch_recovery_challenges)").all() as Array<{ name: string }>
+    ).map((row) => row.name)
+    inspect.close()
+    expect(version.value).toBe("14")
+    expect(columns).not.toContain("host_inbox_ordinal")
+  })
+
 })

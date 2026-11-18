@@ -781,6 +781,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       incarnation: stable?.incarnation ?? null,
       revision: stable?.revision ?? null,
       inboxFrontier: stable?.inboxCursor ?? null,
+      inboxOrdinal: stable?.inboxOrdinal ?? null,
       inboxCoverage: stable?.coverage.inbox ?? null,
       trusted: stable !== null,
       gap: evidence !== null && stable === null,
@@ -2656,6 +2657,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
               hostIncarnation: evidence.incarnation ?? undefined,
               hostRevision: evidence.revision ?? undefined,
               hostInboxFrontier: evidence.inboxCursor ?? undefined,
+              hostInboxOrdinal: evidence.inboxOrdinal ?? undefined,
               hostInboxCoverage: evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
@@ -2771,6 +2773,10 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           input.mode === "limited-correction" && evidence?.kind === "stable"
             ? evidence.inboxCursor
             : null,
+        hostInboxOrdinal:
+          input.mode === "limited-correction" && evidence?.kind === "stable"
+            ? evidence.inboxOrdinal
+            : null,
         hostInboxCoverage:
           input.mode === "limited-correction" && evidence?.kind === "stable"
             ? evidence.coverage.inbox
@@ -2810,6 +2816,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
               hostIncarnation: evidence.incarnation ?? undefined,
               hostRevision: evidence.revision ?? undefined,
               hostInboxFrontier: evidence.inboxCursor ?? undefined,
+              hostInboxOrdinal: evidence.inboxOrdinal ?? undefined,
               hostInboxCoverage: evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
@@ -2938,6 +2945,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
               hostIncarnation: recoveryContext.evidence.incarnation ?? undefined,
               hostRevision: recoveryContext.evidence.revision ?? undefined,
               hostInboxFrontier: recoveryContext.evidence.inboxCursor ?? undefined,
+              hostInboxOrdinal: recoveryContext.evidence.inboxOrdinal ?? undefined,
               hostInboxCoverage: recoveryContext.evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
@@ -3053,6 +3061,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
               hostIncarnation: recoveryContext.evidence.incarnation ?? undefined,
               hostRevision: recoveryContext.evidence.revision ?? undefined,
               hostInboxFrontier: recoveryContext.evidence.inboxCursor ?? undefined,
+              hostInboxOrdinal: recoveryContext.evidence.inboxOrdinal ?? undefined,
               hostInboxCoverage: recoveryContext.evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
@@ -3176,6 +3185,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
               hostIncarnation: recoveryContext.evidence.incarnation ?? undefined,
               hostRevision: recoveryContext.evidence.revision ?? undefined,
               hostInboxFrontier: recoveryContext.evidence.inboxCursor ?? undefined,
+              hostInboxOrdinal: recoveryContext.evidence.inboxOrdinal ?? undefined,
               hostInboxCoverage: recoveryContext.evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
@@ -3283,6 +3293,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
               hostIncarnation: recoveryContext.evidence.incarnation ?? undefined,
               hostRevision: recoveryContext.evidence.revision ?? undefined,
               hostInboxFrontier: recoveryContext.evidence.inboxCursor ?? undefined,
+              hostInboxOrdinal: recoveryContext.evidence.inboxOrdinal ?? undefined,
               hostInboxCoverage: recoveryContext.evidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),

@@ -7,6 +7,12 @@ import { describe, expect, test } from "bun:test"
 
 import type { WatchTaskRecord } from "../src/domain/watch.ts"
 import {
+  delegatedRecoveryTermsDigest,
+  parentCascadeTermsDigest,
+} from "../src/watch/delegation-recovery.ts"
+import {
+  readRecoveryAuditHostFence,
+  readRecoveryHostFence,
   readRecoveryIntent,
   readRecoveryMode,
   recoveryGate,
@@ -45,6 +51,7 @@ function host(overrides: Partial<RecoveryHostFacts> = {}): RecoveryHostFacts {
     incarnation: "inc-1",
     revision: 5,
     inboxFrontier: 7,
+    inboxOrdinal: 8,
     inboxCoverage: "exact",
     trusted: true,
     gap: false,
@@ -308,6 +315,7 @@ describe("recovery gate", () => {
       hostIncarnation: null,
       hostRevision: null,
       hostInboxFrontier: null,
+      hostInboxOrdinal: null,
       hostInboxCoverage: null,
     }
     const digest = recoveryTermsDigest(base)
@@ -323,8 +331,118 @@ describe("recovery gate", () => {
     )
     expect(digest).not.toBe(recoveryTermsDigest({ ...base, hostInboxFrontier: 9 }))
     expect(digest).not.toBe(recoveryTermsDigest({ ...base, hostInboxCoverage: "exact" }))
+    // Alert has no fence, so an ordinal is not part of its digest and cannot
+    // silently change a schema-12 alert challenge hash.
+    expect(digest).toBe(recoveryTermsDigest({ ...base, hostInboxOrdinal: 3 }))
+    const limited = {
+      ...base,
+      mode: "limited-correction" as const,
+      deployment: "single-host-same-location" as const,
+      hostContractVersion: 1,
+      hostBootID: "boot-1",
+      hostIncarnation: "inc-1",
+      hostRevision: 5,
+      hostInboxFrontier: 7,
+      hostInboxOrdinal: 8,
+      hostInboxCoverage: "exact" as const,
+    }
+    expect(recoveryTermsDigest(limited)).not.toBe(
+      recoveryTermsDigest({ ...limited, hostInboxOrdinal: 9 }),
+    )
     expect(WATCH_RECOVERY_TERMS).toContain("same task")
     expect(WATCH_RECOVERY_TERMS).toContain("no force")
     expect(WATCH_RECOVERY_TERMS).toContain("transfer-only")
   })
+  test("the host fence requires a non-negative safe ordinal; audit rows alone may carry null", () => {
+    const base = {
+      contractVersion: 1,
+      bootID: "boot-1",
+      incarnation: "inc-1",
+      revision: 5,
+      inboxFrontier: 7,
+      inboxCoverage: "exact",
+    } as const
+    expect(readRecoveryHostFence({ ...base, inboxOrdinal: 0 })).toEqual({
+      ok: true,
+      value: { ...base, inboxOrdinal: 0 },
+    })
+    expect(readRecoveryHostFence({ ...base, inboxOrdinal: 8 })).toMatchObject({
+      ok: true,
+      value: { inboxOrdinal: 8 },
+    })
+    for (const inboxOrdinal of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, undefined, "8"]) {
+      expect(readRecoveryHostFence({ ...base, inboxOrdinal }), String(inboxOrdinal)).toMatchObject({
+        ok: false,
+      })
+    }
+    expect(readRecoveryHostFence({ ...base, inboxOrdinal: 8, inboxCoverage: "live" })).toMatchObject({
+      ok: false,
+    })
+    expect(readRecoveryAuditHostFence({ ...base, inboxOrdinal: null })).toEqual({
+      ok: true,
+      value: { ...base, inboxOrdinal: null },
+    })
+    expect(readRecoveryAuditHostFence({ ...base, inboxOrdinal: 8 })).toMatchObject({
+      ok: true,
+      value: { inboxOrdinal: 8 },
+    })
+    expect(readRecoveryAuditHostFence({ ...base, inboxOrdinal: -1 })).toMatchObject({ ok: false })
+  })
+
+  test("delegated and cascade terms bind the persisted ordinal", () => {
+    const fence = {
+      contractVersion: 1,
+      bootID: "boot-1",
+      incarnation: "inc-1",
+      revision: 5,
+      inboxFrontier: 7,
+      inboxOrdinal: 8,
+      inboxCoverage: "exact",
+    } as const
+    const delegated = {
+      childTaskID: "task-child",
+      oldOwnerActivation: "act-old",
+      oldGeneration: 1,
+      expectedChildVersion: 3,
+      parentTaskID: "task-parent",
+      parentOwnerActivation: "act-new",
+      parentGeneration: 2,
+      expectedParentVersion: 4,
+      newOwnerActivation: "act-new",
+      sourceGrantID: "grant-1",
+      sourceGrantVersion: 1,
+      targetSessionID: "ses_child",
+      directory: "/tmp/project",
+      peerScope: "default",
+      mode: "limited-correction" as const,
+      intent: "transfer-only" as const,
+      deployment: "single-host-same-location" as const,
+      stopClosedAt: 2_000,
+      hostFence: fence,
+    }
+    expect(delegatedRecoveryTermsDigest(delegated)).not.toBe(
+      delegatedRecoveryTermsDigest({ ...delegated, hostFence: { ...fence, inboxOrdinal: 9 } }),
+    )
+    const cascade = {
+      parentTaskID: "task-parent",
+      oldOwnerActivation: "act-old",
+      oldGeneration: 1,
+      expectedParentVersion: 4,
+      newOwnerActivation: "act-new",
+      targetSessionID: "ses_parent",
+      directory: "/tmp/project",
+      peerScope: "default",
+      mode: "limited-correction" as const,
+      intent: "transfer-only" as const,
+      deployment: "single-host-same-location" as const,
+      parentStopClosedAt: 2_000,
+      children: [],
+      sourceGrants: [],
+      hostFence: fence,
+    }
+    expect(parentCascadeTermsDigest(cascade)).not.toBe(
+      parentCascadeTermsDigest({ ...cascade, hostFence: { ...fence, inboxOrdinal: 9 } }),
+    )
+  })
+
 })

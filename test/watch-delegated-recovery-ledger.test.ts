@@ -44,11 +44,11 @@ const SCOPE = "project-a"
 const OLD_OWNER = "act-old"
 const NEW_OWNER = "act-new"
 
-function open(clock: { value: number }): WatchLedger {
+function open(clock: { value: number }, path?: string): WatchLedger {
   const directory = mkdtempSync(join(tmpdir(), "session-peers-delegated-recovery-"))
-  scratch.push(directory)
+  if (path === undefined) scratch.push(directory)
   const opened = openWatchLedger({
-    path: join(directory, "watch-ledger.sqlite3"),
+    path: path ?? join(directory, "watch-ledger.sqlite3"),
     busyTimeoutMs: 2_000,
     openAttempts: 20,
     now: () => clock.value,
@@ -374,6 +374,7 @@ describeLedger("delegated recovery ledger", () => {
         expect(source).toMatchObject({ ok: true, value: { state: "revoked", version: 2 } })
       }
       expect(confirmed.value.audit.children).toHaveLength(2)
+      expect(confirmed.value.audit.hostFence).toBeNull()
       expect(JSON.stringify(confirmed.value.audit)).not.toContain(nonce)
       const raw = new Database(ledger.path)
       const challengeRows = raw.query("SELECT * FROM watch_parent_cascade_challenges").all()
@@ -703,6 +704,7 @@ describeLedger("delegated recovery ledger", () => {
         hostIncarnation: "inc-1",
         hostRevision: 1,
         hostInboxFrontier: 1,
+        hostInboxOrdinal: 1,
         hostInboxCoverage: "exact" as const,
       }
       const prepared = prepareChildRebind(ledger, child, parent, clock, fence)
@@ -754,6 +756,8 @@ describeLedger("delegated recovery ledger", () => {
     }
     const raw = new Database(path)
     for (const table of [
+      "watch_recovery_audit",
+      "watch_recovery_challenges",
       "watch_parent_cascade_audit_children",
       "watch_parent_cascade_audit",
       "watch_parent_cascade_grants",
@@ -814,6 +818,7 @@ describeLedger("delegated recovery ledger", () => {
         hostIncarnation: "inc-1",
         hostRevision: 1,
         hostInboxFrontier: 1,
+        hostInboxOrdinal: 1,
         hostInboxCoverage: "exact" as const,
       }
       const prepared = prepareCascade(ledger, current(ledger, parent), clock, fence)
@@ -909,6 +914,7 @@ describeLedger("delegated recovery ledger", () => {
         hostIncarnation: "inc-1",
         hostRevision: 1,
         hostInboxFrontier: 1,
+        hostInboxOrdinal: 1,
         hostInboxCoverage: "exact" as const,
       }
       const prepared = prepareCascade(limitedLedger, current(limitedLedger, parent), limitedClock, fence)
@@ -1134,4 +1140,168 @@ describeLedger("delegated recovery ledger", () => {
       ledger.close()
     }
   })
+
+  test("limited child rebind persists the ordinal across reopen and refuses an ordinal-only change", () => {
+    const clock = { value: 1_000 }
+    const first = open(clock)
+    const path = first.path
+    const setup = cascadedChild(first, clock)
+    const fence = {
+      mode: "limited-correction" as const,
+      deployment: "single-host-same-location" as const,
+      hostContractVersion: 1,
+      hostBootID: "boot-1",
+      hostIncarnation: "inc-1",
+      hostRevision: 1,
+      hostInboxFrontier: 1,
+      hostInboxOrdinal: 4,
+      hostInboxCoverage: "exact" as const,
+    }
+    let prepared: Awaited<ReturnType<WatchLedger["prepareDelegatedRecovery"]>>
+    try {
+      for (const hostInboxOrdinal of [-1, 1.5, Number.NaN, undefined]) {
+        expect(
+          prepareChildRebind(first, current(first, setup.child), current(first, setup.parent), clock, {
+            ...fence,
+            hostInboxOrdinal,
+          }),
+          String(hostInboxOrdinal),
+        ).toMatchObject({ ok: false, code: "invalid_input" })
+      }
+      prepared = prepareChildRebind(first, current(first, setup.child), current(first, setup.parent), clock, fence)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      expect(prepared.value.hostFence).toMatchObject({ inboxOrdinal: 4 })
+    } finally {
+      first.close()
+    }
+    if (!prepared.ok) throw new Error("prepare failed")
+
+    const reopened = open(clock, path)
+    try {
+      const child = current(reopened, setup.child)
+      const parent = current(reopened, setup.parent)
+      const beforeChild = reopened.show({ taskID: child.taskID, sessionID: PARENT })
+      const beforeParent = reopened.show({ taskID: parent.taskID, sessionID: PARENT })
+      const beforeGrant = reopened.correction(child.taskID)
+      clock.value += 1
+      const refused = confirmChildRebind(reopened, child, parent, prepared.value, clock, {
+        ...fence,
+        hostInboxOrdinal: 5,
+      })
+      expect(refused).toMatchObject({ ok: false, code: "not_granted" })
+      const raw = new Database(path)
+      const row = raw
+        .query("SELECT consumed_at, host_inbox_ordinal FROM watch_delegated_recovery_challenges WHERE challenge = ?")
+        .get(prepared.value.challenge) as { consumed_at: number | null; host_inbox_ordinal: number }
+      raw.close()
+      expect(row).toEqual({ consumed_at: null, host_inbox_ordinal: 4 })
+      expect(reopened.show({ taskID: child.taskID, sessionID: PARENT })).toEqual(beforeChild)
+      expect(reopened.show({ taskID: parent.taskID, sessionID: PARENT })).toEqual(beforeParent)
+      expect(reopened.correction(child.taskID)).toEqual(beforeGrant)
+
+      clock.value += 1
+      const confirmed = confirmChildRebind(reopened, child, parent, prepared.value, clock, fence)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.audit.hostFence).toMatchObject({ inboxOrdinal: 4 })
+      const auditDb = new Database(path)
+      const audit = auditDb
+        .query("SELECT host_contract_version, host_inbox_frontier, host_inbox_ordinal FROM watch_delegated_recovery_audit")
+        .get() as Record<string, unknown>
+      auditDb.close()
+      expect(audit).toEqual({
+        host_contract_version: 1,
+        host_inbox_frontier: 1,
+        host_inbox_ordinal: 4,
+      })
+    } finally {
+      reopened.close()
+    }
+  })
+
+  test("limited parent cascade persists the ordinal across reopen and refuses an ordinal-only change", () => {
+    const clock = { value: 1_000 }
+    const first = open(clock)
+    const path = first.path
+    let parent: WatchTaskRecord
+    let child: WatchTaskRecord
+    let source: { readonly grantID: string; readonly version: number }
+    try {
+      parent = enrollParent(first, clock)
+      source = grant(first, parent, CHILD_A, clock)
+      child = enrollChild(first, parent, source, CHILD_A, clock)
+      quiesce(first, parent, clock)
+      quiesce(first, child, clock)
+    } finally {
+      first.close()
+    }
+
+    const fence = {
+      mode: "limited-correction" as const,
+      deployment: "single-host-same-location" as const,
+      hostContractVersion: 1,
+      hostBootID: "boot-1",
+      hostIncarnation: "inc-1",
+      hostRevision: 1,
+      hostInboxFrontier: 1,
+      hostInboxOrdinal: 6,
+      hostInboxCoverage: "exact" as const,
+    }
+    const preparing = open(clock, path)
+    let prepared: Awaited<ReturnType<WatchLedger["prepareParentCascade"]>>
+    try {
+      for (const hostInboxOrdinal of [-1, 1.5, Number.NaN, undefined]) {
+        expect(
+          prepareCascade(preparing, current(preparing, parent), clock, { ...fence, hostInboxOrdinal }),
+          String(hostInboxOrdinal),
+        ).toMatchObject({ ok: false, code: "invalid_input" })
+      }
+      prepared = prepareCascade(preparing, current(preparing, parent), clock, fence)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      expect(prepared.value.hostFence).toMatchObject({ inboxOrdinal: 6 })
+    } finally {
+      preparing.close()
+    }
+    if (!prepared.ok) throw new Error("prepare failed")
+
+    const reopened = open(clock, path)
+    try {
+      const parentNow = current(reopened, parent)
+      const childNow = current(reopened, child)
+      const beforeParent = reopened.show({ taskID: parent.taskID, sessionID: PARENT })
+      const beforeChild = reopened.show({ taskID: child.taskID, sessionID: PARENT })
+      const beforeSource = reopened.delegationGrantFor({ parentTaskID: parent.taskID, targetSessionID: CHILD_A })
+      clock.value += 1
+      const refused = confirmCascade(reopened, parentNow, prepared.value, clock, {
+        ...fence,
+        hostInboxOrdinal: 7,
+      })
+      expect(refused).toMatchObject({ ok: false, code: "not_granted" })
+      const raw = new Database(path)
+      const row = raw
+        .query("SELECT consumed_at, host_inbox_ordinal FROM watch_parent_cascade_challenges WHERE challenge = ?")
+        .get(prepared.value.challenge) as { consumed_at: number | null; host_inbox_ordinal: number }
+      raw.close()
+      expect(row).toEqual({ consumed_at: null, host_inbox_ordinal: 6 })
+      expect(reopened.show({ taskID: parent.taskID, sessionID: PARENT })).toEqual(beforeParent)
+      expect(reopened.show({ taskID: child.taskID, sessionID: PARENT })).toEqual(beforeChild)
+      expect(reopened.delegationGrantFor({ parentTaskID: parent.taskID, targetSessionID: CHILD_A })).toEqual(
+        beforeSource,
+      )
+
+      clock.value += 1
+      const confirmed = confirmCascade(reopened, parentNow, prepared.value, clock, fence)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.audit.hostFence).toMatchObject({ inboxOrdinal: 6 })
+      expect(confirmed.value.audit.children[0]).toMatchObject({ taskStateBefore: childNow.taskState })
+      const auditDb = new Database(path)
+      const audit = auditDb
+        .query("SELECT host_contract_version, host_inbox_ordinal FROM watch_parent_cascade_audit")
+        .get() as Record<string, unknown>
+      auditDb.close()
+      expect(audit).toEqual({ host_contract_version: 1, host_inbox_ordinal: 6 })
+    } finally {
+      reopened.close()
+    }
+  })
+
 })

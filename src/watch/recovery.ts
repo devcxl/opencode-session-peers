@@ -44,6 +44,8 @@ export interface RecoveryHostFacts {
   readonly revision: number | null
   /** Cursor is the next aggregate durable sequence, not a max-inclusive value. */
   readonly inboxFrontier: number | null
+  /** The host's next durable journal ordinal; host metadata, never authority. */
+  readonly inboxOrdinal: number | null
   readonly inboxCoverage: "exact" | "live" | null
   readonly trusted: boolean
   readonly gap: boolean
@@ -76,17 +78,37 @@ export interface RecoveryHostFence {
   readonly revision: number
   /** Next aggregate durable inbox sequence; a live-only cursor is not usable. */
   readonly inboxFrontier: number
+  /** The host journal ordinal observed with the frontier; not a stop proof. */
+  readonly inboxOrdinal: number
   readonly inboxCoverage: "exact"
 }
 
-export function readRecoveryHostFence(input: {
+/**
+ * A display-only audit copy of a fence. Schema-12 rows predate the ordinal
+ * column, so their ordinal is null. That absence is never authorization: the
+ * strict `RecoveryHostFence` is required for prepare/confirm.
+ */
+export interface RecoveryAuditHostFence extends Omit<RecoveryHostFence, "inboxOrdinal"> {
+  readonly inboxOrdinal: number | null
+}
+
+interface RecoveryHostFenceBase {
+  readonly contractVersion: 1
+  readonly bootID: string
+  readonly incarnation: string
+  readonly revision: number
+  readonly inboxFrontier: number
+  readonly inboxCoverage: "exact"
+}
+
+function readRecoveryHostFenceBase(input: {
   readonly contractVersion: unknown
   readonly bootID: unknown
   readonly incarnation: unknown
   readonly revision: unknown
   readonly inboxFrontier: unknown
   readonly inboxCoverage: unknown
-}): Checked<RecoveryHostFence> {
+}): Checked<RecoveryHostFenceBase> {
   if (input.contractVersion !== 1) {
     return { ok: false, reason: "host contractVersion must be 1" }
   }
@@ -114,6 +136,46 @@ export function readRecoveryHostFence(input: {
       inboxCoverage: "exact",
     },
   }
+}
+
+const readNonNegativeInteger = (value: unknown, field: string): Checked<number> =>
+  Number.isSafeInteger(value) && (value as number) >= 0
+    ? { ok: true, value: value as number }
+    : { ok: false, reason: `${field} must be a non-negative safe integer` }
+
+export function readRecoveryHostFence(input: {
+  readonly contractVersion: unknown
+  readonly bootID: unknown
+  readonly incarnation: unknown
+  readonly revision: unknown
+  readonly inboxFrontier: unknown
+  readonly inboxOrdinal: unknown
+  readonly inboxCoverage: unknown
+}): Checked<RecoveryHostFence> {
+  const base = readRecoveryHostFenceBase(input)
+  if (!base.ok) return base
+  const ordinal = readNonNegativeInteger(input.inboxOrdinal, "host inbox ordinal")
+  if (!ordinal.ok) return ordinal
+  return { ok: true, value: { ...base.value, inboxOrdinal: ordinal.value } }
+}
+
+export function readRecoveryAuditHostFence(input: {
+  readonly contractVersion: unknown
+  readonly bootID: unknown
+  readonly incarnation: unknown
+  readonly revision: unknown
+  readonly inboxFrontier: unknown
+  readonly inboxOrdinal: unknown
+  readonly inboxCoverage: unknown
+}): Checked<RecoveryAuditHostFence> {
+  const base = readRecoveryHostFenceBase(input)
+  if (!base.ok) return base
+  if (input.inboxOrdinal === null || input.inboxOrdinal === undefined) {
+    return { ok: true, value: { ...base.value, inboxOrdinal: null } }
+  }
+  const ordinal = readNonNegativeInteger(input.inboxOrdinal, "host inbox ordinal")
+  if (!ordinal.ok) return ordinal
+  return { ok: true, value: { ...base.value, inboxOrdinal: ordinal.value } }
 }
 
 export interface RecoveryGateInput {
@@ -233,6 +295,7 @@ export function recoveryTermsDigest(input: {
   readonly hostIncarnation: string | null
   readonly hostRevision: number | null
   readonly hostInboxFrontier: number | null
+  readonly hostInboxOrdinal: number | null
   readonly hostInboxCoverage: "exact" | "live" | null
 }): string {
   return createDigest([
@@ -256,6 +319,9 @@ export function recoveryTermsDigest(input: {
     input.hostRevision,
     input.hostInboxFrontier,
     input.hostInboxCoverage,
+    // Only a real host fence carries an ordinal into the reviewed digest.
+    // Alert recovery has no fence, so its pre-existing digest stays valid.
+    ...(input.hostContractVersion === null ? [] : [input.hostInboxOrdinal]),
   ])
 }
 
@@ -362,6 +428,7 @@ export function recoveryGate(input: RecoveryGateInput): RecoveryGateResult {
           incarnation: host.incarnation,
           revision: host.revision,
           inboxFrontier: host.inboxFrontier,
+          inboxOrdinal: host.inboxOrdinal,
           inboxCoverage: host.inboxCoverage,
         })
   const hostContract = hostFence !== null && hostFence.ok
@@ -374,8 +441,8 @@ export function recoveryGate(input: RecoveryGateInput): RecoveryGateResult {
       hostContract,
       host === null
         ? "missing"
-        : `v${host.contractVersion ?? "?"}/${host.bootID ?? "?"}/${host.incarnation ?? "?"}/${host.revision ?? "?"}/${host.inboxFrontier ?? "?"}`,
-      "host observation contractVersion 1 with boot/incarnation/revision/inbox frontier",
+        : `v${host.contractVersion ?? "?"}/${host.bootID ?? "?"}/${host.incarnation ?? "?"}/${host.revision ?? "?"}/${host.inboxFrontier ?? "?"}/${host.inboxOrdinal ?? "?"}`,
+      "host observation contractVersion 1 with boot/incarnation/revision/inbox frontier and ordinal",
     )
     if (host === null || hostFence === null || !hostFence.ok) {
       return stop(
