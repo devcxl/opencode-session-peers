@@ -524,6 +524,18 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
     setup.mockInput.pressKey("r")
     await setup.flush()
 
+    // Before preparing, the complete terms and last collection entries must
+    // actually be visible, not merely reachable by a global key handler.
+    expect(text().replace(/\s+/g, "")).toContain(WATCH_PARENT_CASCADE_TERMS.replace(/\s+/g, ""))
+    expect(text()).toContain("…c_64")
+    expect(text()).toContain("y: declare + prepare challenge")
+    setup.mockInput.pressTab()
+    await setup.flush()
+    expect(text()).toContain("grant_64")
+    expect(text()).toContain("y: declare + prepare challenge")
+    setup.mockInput.pressTab()
+    await setup.flush()
+
     // Prepare with 'y'
     setup.mockInput.pressKey("y")
     await setup.flush()
