@@ -824,15 +824,43 @@ TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
   bun scripts/research/watchdog-64/run-child-probe.ts
 ```
 
-This is an offline checkpoint: the payload and actual-module composition tests
-use the fake host transport. The negative fixtures include a non-direct child
-row (the fake child's `parentID` is not the parent session), which the actual
-delegation gate refuses before any child task or queue exists, plus wrong-caller
-and stale-parent-version refusals and a real source revoke. No real W3 run is
-recorded yet; the parent performs it. W3 does not cover parent cascade/S4b,
-limited correction, cross-owner transfer, sibling child matrices, a running
-child stop, permission/form pending on the child, or production entry/whitelist
-support. The production observation tuple list remains empty.
+The offline payload and actual-module composition tests use the fake host
+transport. Negative fixtures include a non-direct child row, wrong callers,
+stale parent versions, inspection visibility and a real source revoke. These
+negative fixtures are not relabelled as real-host scenarios.
+
+### Passing W3 child-rebind candidate run
+
+The parent integrated W3 at `e65b767` (including S4b, before the subsequent
+pause-retry race fix), ran 104 targeted tests / 734 expectations plus clean
+typecheck and diff checks, then executed the frozen candidate:
+
+- report: `/tmp/opencode/watch64-W3-report.EeqdKS.json`;
+- scratch: `/tmp/opencode/opencode/watchdog-64-child-1S01Ik` (retained);
+- runtime: `cli/2.3.0-watchdog-lifecycle.1/linux/x64`;
+- `ok=true`, exit 0, **96 checks / 0 failed / 6 verified claims**;
+- PID 3937649 / port 36655 stopped after SIGTERM, port closed;
+- live registry digest remained `fe79ebf3151c4a3fdb132d6b3193fca2`.
+
+The public create/readback confirmed a real one-hop child. Controlled source
+grant prepare/confirm and actual delegation created the child task without a
+turn. Actual child pause reached stored/drained/quiesced with no timeout; the
+child-rebind prepare/confirm advanced generation 1→2 and paused version 2→3,
+with attempts still zero. The old finalizer refused and synchronous observer
+facts were null/unknown. Parent task and source grant safe projections were
+unchanged; the parent stayed active at generation/version 1.
+
+All three recovery calls used two available snapshots naming the actual child,
+two permission rounds and two ask rounds. Both public inboxes were empty,
+delivery count was zero, and nonce literal scans passed for probe log, server
+log and report. View/confirm returned no nonce; inspection changed from pending
+to consumed after the successful confirm.
+
+This remains an actual-host/actual-module **private composition** with an idle,
+not-started, zero-attempt child. W3 does not cover parent cascade/S4b, limited
+correction, cross-owner transfer, sibling child matrices, running-child stop,
+child permission/form pending or production-entry/tuple support. The
+production observation tuple list remains empty.
 
 ## Known limits
 
