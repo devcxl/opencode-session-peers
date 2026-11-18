@@ -625,6 +625,12 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
     readonly ownerActivation: string
     readonly generation: number
   }): { readonly barrier: "stored" | "unavailable"; readonly reason: string | null } => {
+    if (input.ownerActivation !== options.activationID) {
+      return {
+        barrier: "unavailable",
+        reason: "a foreign activation has no executor evidence for this task",
+      }
+    }
     const inFlightAtStop = runs.has(input.taskID) ? 1 : 0
     taskFences.set(input.taskID, {
       ownerActivation: input.ownerActivation,
@@ -677,6 +683,9 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
     readonly drained: boolean
     readonly timedOut: boolean
   }): Promise<{ readonly quiesced: boolean; readonly reason: string | null }> => {
+    if (input.ownerActivation !== options.activationID) {
+      return { quiesced: false, reason: "a foreign activation cannot write this task's proof" }
+    }
     const fence = taskFences.get(input.taskID)
     if (
       fence === undefined ||
@@ -684,6 +693,9 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       fence.generation !== input.generation
     ) {
       return { quiesced: false, reason: "the task fence no longer matches" }
+    }
+    if (runs.has(input.taskID)) {
+      return { quiesced: false, reason: "the task's executor run is still in flight" }
     }
     if (!input.drained || input.timedOut) {
       return { quiesced: false, reason: "the task drain timed out or did not settle" }

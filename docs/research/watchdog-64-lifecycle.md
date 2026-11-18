@@ -121,6 +121,16 @@ global shutdown path:
   barrier at `stopping`; a later empty-looking map is not upgraded to proof.
   Late accepted/unknown outcomes still record monotonically; a reservation is
   never refunded or replayed.
+- The executor refuses a foreign owner/generation proof: a new activation may
+  pause the monitoring state of an old owner's task, but cannot write that old
+  owner's `quiesced` proof. The finalizer also rechecks its own run is gone,
+  not only an internal `drained` flag, and a failed barrier never calls
+  `completeExecutorStop`.
+- The service has a task-local participant: relevant delegation/receipt/recovery
+  mutations are tracked by task/parent/child binding and synchronously fenced
+  when that task is paused. The drain awaits only already-tracked related
+  operations; unrelated tasks and the coordinator's own promise are excluded.
+  If a participant cannot be attributed, proof is not written.
 - `observationFor`/`activityFor` synchronously return null for a paused/fenced
   task even before the next tick. Other tasks continue sampling and can still
   be kicked. A repeated pause is idempotent.
@@ -221,7 +231,12 @@ multiprocess fault suite, transfer/private RPC/UI.
 `test/watch-task-stop.test.ts` covers the one-task tracer: pause A fences
 synchronously, A gets one quiesced proof while activation stays open, B keeps
 sampling/kicking, no new send occurs, repeated pause is idempotent, and a held
-sample past the bounded timeout leaves only a `stopping` barrier.
+sample past the bounded timeout leaves only a `stopping` barrier. It also
+covers a foreign activation that cannot write the old owner's proof, a failed
+barrier that never calls the finalizer, and a held delegation mutation that
+keeps the barrier at `stopping`. The executor tests cover a held delivery queue
+and held delegated-authority await with no second send, no replay and permanent
+attempt accounting.
 
 ## Remaining #64 work (not claimed here)
 

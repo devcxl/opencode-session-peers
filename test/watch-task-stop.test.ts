@@ -14,6 +14,7 @@ import { createHost } from "../src/host/index.ts"
 import { createCorrectionExecutor } from "../src/watch/executor.ts"
 import { createWatchObserver } from "../src/watch/observe.ts"
 import { createTaskStopCoordinator, type TaskStopCoordinator } from "../src/watch/task-stop.ts"
+import { createDelegationAuthority } from "../src/watch/delegation-authority.ts"
 import { createWatchApplication } from "../src/watch/service.ts"
 import { correctionGateWithVerifiedTuples } from "../src/watch/correction.ts"
 import { sessionAtLocation } from "../src/watch/access.ts"
@@ -120,7 +121,7 @@ describeStop("one-task pause/drain", () => {
       },
       warn: () => {},
     })
-    coordinator = createTaskStopCoordinator({ executor, observer, timeoutMs: 150 })
+    coordinator = createTaskStopCoordinator({ executor, observer, service: app, timeoutMs: 150 })
     observer.start()
     const ledgerResult = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => host.now() })
     if (!ledgerResult.ok) throw new Error(`${ledgerResult.code}: ${ledgerResult.detail}`)
@@ -243,5 +244,310 @@ describeStop("one-task pause/drain", () => {
       app.dispose()
       ledger.close()
     }
+  })
+
+  test("a foreign activation cannot write the old owner's proof", async () => {
+    const state = mkdtempSync(join(tmpdir(), "session-peers-task-stop-foreign-"))
+    scratch.push(state)
+    const host = fakeHost({ sessions: [TASK_A], caller: TASK_A })
+    const ports = createHost(host.context)
+    const directory = ports.location.directory
+    const path = join(state, "watch-ledger.sqlite3")
+    let observerA: ReturnType<typeof createWatchObserver> | undefined
+    let observerB: ReturnType<typeof createWatchObserver> | undefined
+    let coordinatorA: TaskStopCoordinator | undefined
+    let coordinatorB: TaskStopCoordinator | undefined
+    const appA = createWatchApplication({
+      ledgerPath: path,
+      activationID: "activation-a",
+      runtime: { appName: "opencode", appVersion: "2.3.0", platform: "linux", arch: "x64" },
+      now: () => ports.scheduler.now(),
+      sessionAtLocation: (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+      observationFor: (taskID) => observerA?.observationFor(taskID) ?? null,
+    })
+    const appB = createWatchApplication({
+      ledgerPath: path,
+      activationID: "activation-b",
+      runtime: { appName: "opencode", appVersion: "2.3.0", platform: "linux", arch: "x64" },
+      now: () => ports.scheduler.now(),
+      sessionAtLocation: (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+      observationFor: (taskID) => observerB?.observationFor(taskID) ?? null,
+      onTaskPaused: (task) => coordinatorB?.begin(task),
+    })
+    const authorityA = appA.correctionAuthority()
+    const authorityB = appB.correctionAuthority()
+    if (authorityA === undefined || authorityB === undefined) throw new Error("no authority")
+    const executorFor = (authority: NonNullable<typeof authorityA>, activationID: string) =>
+      createCorrectionExecutor({
+        authority,
+        observationFor: () => null,
+        sameLocation: async (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+        runtime: () => ({
+          appVersion: "2.3.0",
+          platform: "linux",
+          arch: "x64",
+          sqliteVersion: "3.53.4",
+          journalMode: "wal",
+          synchronous: 2,
+          busyTimeoutMs: 500,
+          filesystem: "tmpfs",
+        }),
+        gate: correctionGateWithVerifiedTuples(["2.3.0/linux/x64"]),
+        delivery: { async send() { return { kind: "accepted", admissionID: "foreign" } } },
+        activationID,
+        now: () => ports.scheduler.now(),
+        warn: () => {},
+      })
+    const executorA = executorFor(authorityA, "activation-a")
+    const executorB = executorFor(authorityB, "activation-b")
+    observerA = createWatchObserver({
+      config: WATCH_OPTIONS,
+      directory,
+      sessions: ports.sessions,
+      permissions: ports.permissions,
+      events: ports.events,
+      scheduler: ports.scheduler,
+      store: appA,
+      asks: ports.storage.asks,
+      replies: ports.storage.replies,
+      warn: () => {},
+    })
+    observerB = createWatchObserver({
+      config: WATCH_OPTIONS,
+      directory,
+      sessions: ports.sessions,
+      permissions: ports.permissions,
+      events: ports.events,
+      scheduler: ports.scheduler,
+      store: appB,
+      asks: ports.storage.asks,
+      replies: ports.storage.replies,
+      warn: () => {},
+    })
+    coordinatorA = createTaskStopCoordinator({ executor: executorA, observer: observerA, service: appA, timeoutMs: 200 })
+    coordinatorB = createTaskStopCoordinator({ executor: executorB, observer: observerB, service: appB, timeoutMs: 200 })
+    const ledgerResult = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => host.now() })
+    if (!ledgerResult.ok) throw new Error(`${ledgerResult.code}: ${ledgerResult.detail}`)
+    const ledger = ledgerResult.ledger
+    try {
+      const enrolled = appA.enroll({ callerSessionID: TASK_A, requestID: "foreign-task", goal: "foreign proof" })
+      if (!enrolled.ok || enrolled.task === null) throw new Error("enroll failed")
+      const began = appA.report({
+        callerSessionID: TASK_A,
+        taskID: enrolled.task.taskID,
+        expectedVersion: enrolled.task.version,
+        reportID: "foreign-begin",
+        kind: "begin",
+        evidence: {},
+      })
+      if (!began.ok || began.task === null) throw new Error("report failed")
+      const taskID = began.task.taskID
+      const record = ledger.show({ taskID, sessionID: TASK_A })
+      if (!record.ok || record.value === null) throw new Error("record missing")
+
+      const paused = appB.control({
+        callerSessionID: TASK_A,
+        taskID,
+        expectedVersion: began.task.version,
+        operation: "pause",
+      })
+      expect(paused.ok).toBe(true)
+      await appB.settled(1_000)
+      expect(
+        ledger.executorStopState({
+          taskID,
+          generation: record.value.generation,
+          ownerActivation: record.value.ownerActivation,
+        }),
+      ).toMatchObject({ ok: true, value: null })
+
+      const drained = await coordinatorA.begin({ ...record.value, watchState: "paused" })
+      expect(drained).toMatchObject({ quiesced: true, barrier: "stored" })
+      expect(
+        ledger.executorStopState({
+          taskID,
+          generation: record.value.generation,
+          ownerActivation: record.value.ownerActivation,
+        }),
+      ).toMatchObject({ ok: true, value: { state: "quiesced" } })
+    } finally {
+      observerA.dispose()
+      observerB.dispose()
+      appA.dispose()
+      appB.dispose()
+      ledger.close()
+    }
+  })
+
+  test("a held delegated prepare keeps the task barrier at stopping", async () => {
+    const state = mkdtempSync(join(tmpdir(), "session-peers-task-stop-held-op-"))
+    scratch.push(state)
+    const host = fakeHost({ sessions: [TASK_A, TASK_B], caller: TASK_A })
+    const ports = createHost(host.context)
+    const directory = ports.location.directory
+    const path = join(state, "watch-ledger.sqlite3")
+    let observer: ReturnType<typeof createWatchObserver> | undefined
+    let coordinator: TaskStopCoordinator | undefined
+    const app = createWatchApplication({
+      ledgerPath: path,
+      activationID: "activation-a",
+      runtime: { appName: "opencode", appVersion: "2.3.0", platform: "linux", arch: "x64" },
+      now: () => ports.scheduler.now(),
+      sessionAtLocation: (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+      observationFor: (taskID) => observer?.observationFor(taskID) ?? null,
+      onTaskPaused: (task) => coordinator?.begin(task),
+      delegation: (ledger) =>
+        createDelegationAuthority({
+          ledger,
+          sessions: ports.sessions,
+          scopeOf: async () => ({ scope: "default", source: "recorded" }),
+          activationID: "activation-a",
+          closing: () => false,
+          now: () => ports.scheduler.now(),
+        }),
+    })
+    const authority = app.correctionAuthority()
+    if (authority === undefined) throw new Error("no authority")
+    const executor = createCorrectionExecutor({
+      authority,
+      observationFor: () => null,
+      sameLocation: async (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+      runtime: () => ({
+        appVersion: "2.3.0",
+        platform: "linux",
+        arch: "x64",
+        sqliteVersion: "3.53.4",
+        journalMode: "wal",
+        synchronous: 2,
+        busyTimeoutMs: 500,
+        filesystem: "tmpfs",
+      }),
+      gate: correctionGateWithVerifiedTuples(["2.3.0/linux/x64"]),
+      delivery: { async send() { return { kind: "accepted", admissionID: "held" } } },
+      activationID: "activation-a",
+      now: () => ports.scheduler.now(),
+      warn: () => {},
+    })
+    observer = createWatchObserver({
+      config: WATCH_OPTIONS,
+      directory,
+      sessions: ports.sessions,
+      permissions: ports.permissions,
+      events: ports.events,
+      scheduler: ports.scheduler,
+      store: app,
+      asks: ports.storage.asks,
+      replies: ports.storage.replies,
+      warn: () => {},
+    })
+    coordinator = createTaskStopCoordinator({ executor, observer, service: app, timeoutMs: 150 })
+    const ledgerResult = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => host.now() })
+    if (!ledgerResult.ok) throw new Error(`${ledgerResult.code}: ${ledgerResult.detail}`)
+    const ledger = ledgerResult.ledger
+    try {
+      const enrolled = app.enroll({ callerSessionID: TASK_A, requestID: "held-op", goal: "held op" })
+      if (!enrolled.ok || enrolled.task === null) throw new Error("enroll failed")
+      const began = app.report({
+        callerSessionID: TASK_A,
+        taskID: enrolled.task.taskID,
+        expectedVersion: enrolled.task.version,
+        reportID: "held-op-begin",
+        kind: "begin",
+        evidence: {},
+      })
+      if (!began.ok || began.task === null) throw new Error("report failed")
+      const taskID = began.task.taskID
+      const record = ledger.show({ taskID, sessionID: TASK_A })
+      if (!record.ok || record.value === null) throw new Error("record missing")
+
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      host.setSessionGate(TASK_B, gate)
+      const base = host.lookups.filter((id) => id === TASK_B).length
+      const pendingPrepare = app.prepareDelegationGrant({
+        callerSessionID: TASK_A,
+        parentTaskID: taskID,
+        expectedVersion: began.task.version,
+        targetSessionID: TASK_B,
+        mode: "limited-correction",
+        deployment: "single-host-same-location",
+      })
+      for (;;) {
+        if (host.lookups.filter((id) => id === TASK_B).length > base) break
+        await new Promise((resolve) => setTimeout(resolve, 1))
+      }
+      const paused = app.control({
+        callerSessionID: TASK_A,
+        taskID,
+        expectedVersion: began.task.version,
+        operation: "pause",
+      })
+      expect(paused.ok).toBe(true)
+      await app.settled(1_000)
+      expect(
+        ledger.executorStopState({
+          taskID,
+          generation: record.value.generation,
+          ownerActivation: record.value.ownerActivation,
+        }),
+      ).toMatchObject({ ok: true, value: { state: "stopping" } })
+      release()
+      await pendingPrepare
+      expect(
+        ledger.executorStopState({
+          taskID,
+          generation: record.value.generation,
+          ownerActivation: record.value.ownerActivation,
+        }),
+      ).toMatchObject({ ok: true, value: { state: "stopping" } })
+    } finally {
+      observer.dispose()
+      app.dispose()
+      ledger.close()
+    }
+  })
+
+  test("a failed stopping barrier never calls the task finalizer", async () => {
+    const task = {
+      taskID: "task-injected",
+      initiatorSessionID: "ses_task_a",
+      targetSessionID: "ses_task_a",
+      goal: "injected",
+      mode: "alert",
+      watchState: "paused",
+      taskState: "in-progress",
+      version: 2,
+      generation: 1,
+      attemptsUsed: 0,
+      ownerActivation: "activation-a",
+      reportedWaits: [],
+      createdAt: 1,
+      updatedAt: 2,
+    } as const
+    let finalizeCalls = 0
+    const coordinator = createTaskStopCoordinator({
+      executor: {
+        fenceTask: () => ({ barrier: "unavailable", reason: "injected begin failure" }),
+        settleTask: async () => ({ drained: true, timedOut: false, pending: 0 }),
+        finalizeTaskQuiescence: async () => {
+          finalizeCalls += 1
+          return { quiesced: true, reason: null }
+        },
+      },
+      observer: {
+        fenceTask: () => {},
+        settleTask: async () => ({ drained: true, timedOut: false, pending: 0 }),
+      },
+      service: {
+        fenceTaskForStop: () => {},
+        settleTaskForStop: async () => ({ drained: true, timedOut: false, pending: 0 }),
+      },
+      timeoutMs: 50,
+    })
+    const report = await coordinator.begin(task)
+    expect(report).toMatchObject({ barrier: "unavailable", quiesced: false })
+    expect(finalizeCalls).toBe(0)
   })
 })

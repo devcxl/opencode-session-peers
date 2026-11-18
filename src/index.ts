@@ -281,10 +281,11 @@ export default {
             warn,
           })
     observer?.start()
-    if (executor !== undefined && observer !== undefined) {
+    if (executor !== undefined && observer !== undefined && watch !== undefined) {
       taskStop = createTaskStopCoordinator({
         executor,
         observer,
+        service: watch,
         warn,
       })
     }

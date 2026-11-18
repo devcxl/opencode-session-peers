@@ -295,6 +295,13 @@ export interface WatchApplication {
   }>
   /** Resolve when every tracked async application call really ends. */
   whenSettled(): Promise<void>
+  /** Internal task-stop participant: synchronously fence related mutations. */
+  fenceTaskForStop(taskID: string): void
+  /** Wait only for already-tracked mutations related to this task. */
+  settleTaskForStop(
+    taskID: string,
+    timeoutMs?: number,
+  ): Promise<{ readonly drained: boolean; readonly timedOut: boolean; readonly pending: number }>
   /** Controlled TUI grant review/confirmation; never a model tool path. */
   prepareGrant(input: {
     readonly callerSessionID: string
@@ -487,6 +494,36 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     inFlight.add(tracked)
     return tracked
   }
+
+  const taskOperationRuns = new Map<string, Set<Promise<unknown>>>()
+  const taskServiceFences = new Set<string>()
+  const trackTaskOperation = <T>(taskIDs: readonly string[], promise: Promise<T>): Promise<T> => {
+    const tracked = promise.finally(() => {
+      for (const taskID of new Set(taskIDs)) {
+        const runs = taskOperationRuns.get(taskID)
+        runs?.delete(tracked)
+        if (runs !== undefined && runs.size === 0) taskOperationRuns.delete(taskID)
+      }
+    })
+    for (const taskID of new Set(taskIDs)) {
+      const runs = taskOperationRuns.get(taskID) ?? new Set<Promise<unknown>>()
+      runs.add(tracked)
+      taskOperationRuns.set(taskID, runs)
+    }
+    return tracked
+  }
+  const relatedTaskIDs = (taskID: string): readonly string[] => {
+    const ids = new Set<string>([taskID])
+    const current = ensure()
+    if (current.ledger === undefined) return [...ids]
+    const link = current.ledger.delegatedTaskLink(taskID)
+    if (link.ok && link.value !== null) ids.add(link.value.parentTaskID)
+    const children = current.ledger.listDelegatedChildren(taskID)
+    if (children.ok) for (const child of children.value) ids.add(child.task.taskID)
+    return [...ids]
+  }
+  const isTaskServiceFenced = (taskIDs: readonly string[]): boolean =>
+    taskIDs.some((taskID) => taskServiceFences.has(taskID))
 
   const ensure = (): LedgerState => {
     if (state !== undefined) return state
@@ -3233,6 +3270,29 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       return protocolNotice(built.view)
     },
 
+    fenceTaskForStop(taskID) {
+      for (const id of relatedTaskIDs(taskID)) taskServiceFences.add(id)
+    },
+
+    async settleTaskForStop(taskID, timeoutMs = 5_000) {
+      const ids = relatedTaskIDs(taskID)
+      const pending = new Set<Promise<unknown>>()
+      for (const id of ids) {
+        for (const run of taskOperationRuns.get(id) ?? []) pending.add(run)
+      }
+      if (pending.size === 0) return { drained: true, timedOut: false, pending: 0 }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs)
+      })
+      const drained = await Promise.race([
+        Promise.allSettled([...pending]).then(() => true),
+        timeout,
+      ])
+      if (timer !== undefined) clearTimeout(timer)
+      return { drained, timedOut: !drained, pending: pending.size }
+    },
+
     dispose() {
       closing = true
       closed = true
@@ -3243,21 +3303,96 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
 
   return {
     ...application,
-    delegate: (input) => track(application.delegate(input)),
-    prepareDelegationGrant: (input) => track(application.prepareDelegationGrant(input)),
-    confirmDelegationGrant: (input) => track(application.confirmDelegationGrant(input)),
-    revokeDelegationGrant: (input) => track(application.revokeDelegationGrant(input)),
+    delegate: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
+        return Promise.resolve(failureOutcome(unsupported("A task stop is fencing this parent; no delegation was accepted.")))
+      }
+      return track(trackTaskOperation([input.parentTaskID], application.delegate(input)))
+    },
+    prepareDelegationGrant: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
+        return Promise.resolve(delegationGrantFailure(unsupported("A task stop is fencing this parent; no grant was prepared.")))
+      }
+      return track(trackTaskOperation([input.parentTaskID], application.prepareDelegationGrant(input)))
+    },
+    confirmDelegationGrant: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
+        return Promise.resolve(delegationGrantFailure(unsupported("A task stop is fencing this parent; no grant was confirmed.")))
+      }
+      return track(trackTaskOperation([input.parentTaskID], application.confirmDelegationGrant(input)))
+    },
+    revokeDelegationGrant: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
+        return Promise.resolve(delegationGrantFailure(unsupported("A task stop is fencing this parent; no grant was revoked.")))
+      }
+      return track(trackTaskOperation([input.parentTaskID], application.revokeDelegationGrant(input)))
+    },
     delegationView: (input) => track(application.delegationView(input)),
     viewRecovery: (input) => track(application.viewRecovery(input)),
-    prepareRecovery: (input) => track(application.prepareRecovery(input)),
-    confirmRecovery: (input) => track(application.confirmRecovery(input)),
+    prepareRecovery: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
+        return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this task; no recovery was prepared.")))
+      }
+      return track(trackTaskOperation([input.taskID], application.prepareRecovery(input)))
+    },
+    confirmRecovery: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
+        return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this task; no recovery was confirmed.")))
+      }
+      return track(trackTaskOperation([input.taskID], application.confirmRecovery(input)))
+    },
     viewDelegatedRecovery: (input) => track(application.viewDelegatedRecovery(input)),
-    prepareDelegatedRecovery: (input) => track(application.prepareDelegatedRecovery(input)),
-    confirmDelegatedRecovery: (input) => track(application.confirmDelegatedRecovery(input)),
+    prepareDelegatedRecovery: (input) => {
+      const ids = [input.parentTaskID, input.childTaskID]
+      if (isTaskServiceFenced(ids.flatMap(relatedTaskIDs))) {
+        return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this parent/child; no delegated recovery was prepared.")))
+      }
+      return track(trackTaskOperation(ids, application.prepareDelegatedRecovery(input)))
+    },
+    confirmDelegatedRecovery: (input) => {
+      const ids = [input.parentTaskID, input.childTaskID]
+      if (isTaskServiceFenced(ids.flatMap(relatedTaskIDs))) {
+        return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this parent/child; no delegated recovery was confirmed.")))
+      }
+      return track(trackTaskOperation(ids, application.confirmDelegatedRecovery(input)))
+    },
     viewParentCascade: (input) => track(application.viewParentCascade(input)),
-    prepareParentCascade: (input) => track(application.prepareParentCascade(input)),
-    confirmParentCascade: (input) => track(application.confirmParentCascade(input)),
-    receipt: (input) => track(application.receipt(input)),
+    prepareParentCascade: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
+        return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this parent; no cascade was prepared.")))
+      }
+      return track(trackTaskOperation([input.parentTaskID], application.prepareParentCascade(input)))
+    },
+    confirmParentCascade: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
+        return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this parent; no cascade was confirmed.")))
+      }
+      return track(trackTaskOperation([input.parentTaskID], application.confirmParentCascade(input)))
+    },
+    prepareGrant: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
+        return grantFailure(unsupported("A task stop is fencing this task; no correction grant was prepared."))
+      }
+      return application.prepareGrant(input)
+    },
+    confirmGrant: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
+        return grantFailure(unsupported("A task stop is fencing this task; no correction grant was confirmed."))
+      }
+      return application.confirmGrant(input)
+    },
+    downgradeGrant: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
+        return grantFailure(unsupported("A task stop is fencing this task; no correction grant was downgraded."))
+      }
+      return application.downgradeGrant(input)
+    },
+    receipt: (input) => {
+      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
+        return Promise.resolve(receiptFailure(unsupported("A task stop is fencing this task; no receipt was accepted.")))
+      }
+      return track(trackTaskOperation([input.taskID], application.receipt(input)))
+    },
     async settled(timeoutMs = 10_000) {
       const pending = [...inFlight]
       if (pending.length === 0) return { drained: true, timedOut: false, pending: 0 }

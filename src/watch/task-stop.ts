@@ -11,6 +11,7 @@
 import type { WatchTaskRecord } from "../domain/watch.ts"
 import type { CorrectionExecutor } from "./executor.ts"
 import type { WatchObserver } from "./observe.ts"
+import type { WatchApplication } from "./service.ts"
 
 export interface TaskStopBinding {
   readonly taskID: string
@@ -39,6 +40,8 @@ export interface TaskStopCoordinator {
 export interface TaskStopDeps {
   readonly executor: Pick<CorrectionExecutor, "fenceTask" | "settleTask" | "finalizeTaskQuiescence">
   readonly observer: Pick<WatchObserver, "fenceTask" | "settleTask">
+  /** Internal service participant: fences related auth mutations and tracks them. */
+  readonly service: Pick<WatchApplication, "fenceTaskForStop" | "settleTaskForStop">
   readonly timeoutMs?: number
   readonly warn?: (message: string) => void
 }
@@ -56,13 +59,25 @@ export function createTaskStopCoordinator(deps: TaskStopDeps): TaskStopCoordinat
       // its paused watch state, so no new observation may be trusted from here.
       const barrier = deps.executor.fenceTask(binding)
       deps.observer.fenceTask(binding)
+      deps.service.fenceTaskForStop(binding.taskID)
+      if (barrier.barrier !== "stored") {
+        return Promise.resolve({
+          taskID: binding.taskID,
+          barrier: barrier.barrier,
+          drained: false,
+          timedOut: false,
+          quiesced: false,
+          reason: barrier.reason ?? "the task stopping barrier was not stored",
+        })
+      }
       return (async (): Promise<TaskStopReport> => {
-        const [executorSettled, observerSettled] = await Promise.all([
+        const [executorSettled, observerSettled, serviceSettled] = await Promise.all([
           deps.executor.settleTask(binding.taskID, timeoutMs),
           deps.observer.settleTask(binding.taskID, timeoutMs),
+          deps.service.settleTaskForStop(binding.taskID, timeoutMs),
         ])
-        const drained = executorSettled.drained && observerSettled.drained
-        const timedOut = executorSettled.timedOut || observerSettled.timedOut
+        const drained = executorSettled.drained && observerSettled.drained && serviceSettled.drained
+        const timedOut = executorSettled.timedOut || observerSettled.timedOut || serviceSettled.timedOut
         if (!drained || timedOut) {
           const reason = timedOut
             ? "the one-task drain timed out; no quiescence proof was written"
