@@ -42,6 +42,120 @@ export function movePayload(directory: string): { readonly directory: string } {
   return { directory }
 }
 
+/** The public permission ruleset shape accepted by PATCH /api/session/:id. */
+export interface PermissionRule {
+  readonly action: string
+  readonly resource: string
+  readonly effect: "allow" | "deny" | "ask"
+}
+
+export interface PermissionCreateInput {
+  readonly id?: string
+  readonly action: string
+  readonly resources: readonly string[]
+  readonly save?: readonly string[]
+}
+
+export interface PermissionRef {
+  readonly id: string
+  readonly action: string
+}
+
+export interface PermissionCreated {
+  readonly id: string
+  readonly effect: "allow" | "deny" | "ask"
+}
+
+export interface FormFieldInput {
+  readonly key: string
+  readonly type: "string"
+  readonly title: string
+  readonly required?: boolean
+}
+
+export interface FormCreateInput {
+  readonly id?: string
+  readonly title: string
+  readonly fields: readonly FormFieldInput[]
+}
+
+export interface FormRef {
+  readonly id: string
+  readonly title: string
+}
+
+export interface FormDetail {
+  readonly id: string
+  readonly status: "pending" | "answered" | "cancelled"
+}
+
+/** Pure payloads, exported so tests pin the public shape without HTTP. */
+export function sessionPermissionsPayload(rules: readonly PermissionRule[]): {
+  readonly permissions: readonly PermissionRule[]
+} {
+  return { permissions: rules.map((rule) => ({ action: rule.action, resource: rule.resource, effect: rule.effect })) }
+}
+
+export function permissionCreatePayload(input: PermissionCreateInput): Record<string, unknown> {
+  return {
+    ...(input.id === undefined ? {} : { id: input.id }),
+    action: input.action,
+    resources: [...input.resources],
+    ...(input.save === undefined ? {} : { save: [...input.save] }),
+  }
+}
+
+export function permissionReplyPayload(decision: "once" | "always" | "reject"): { readonly decision: string } {
+  return { decision }
+}
+
+export function formCreatePayload(input: FormCreateInput): Record<string, unknown> {
+  return {
+    ...(input.id === undefined ? {} : { id: input.id }),
+    title: input.title,
+    fields: input.fields.map((field) => ({
+      key: field.key,
+      type: field.type,
+      title: field.title,
+      ...(field.required === undefined ? {} : { required: field.required }),
+    })),
+  }
+}
+
+export function formReplyPayload(answer: Readonly<Record<string, string>>): {
+  readonly answer: Readonly<Record<string, string>>
+} {
+  return { answer }
+}
+
+export function sessionPermissionsPath(sessionID: string): string {
+  return `/api/session/${encodeURIComponent(sessionID)}`
+}
+
+export function permissionCollectionPath(sessionID: string): string {
+  return `/api/session/${encodeURIComponent(sessionID)}/permission`
+}
+
+export function permissionItemPath(sessionID: string, requestID: string): string {
+  return `${permissionCollectionPath(sessionID)}/${encodeURIComponent(requestID)}`
+}
+
+export function permissionReplyPath(sessionID: string, requestID: string): string {
+  return `${permissionItemPath(sessionID, requestID)}/reply`
+}
+
+export function formCollectionPath(sessionID: string): string {
+  return `/api/session/${encodeURIComponent(sessionID)}/form`
+}
+
+export function formItemPath(sessionID: string, formID: string): string {
+  return `${formCollectionPath(sessionID)}/${encodeURIComponent(formID)}`
+}
+
+export function formReplyPath(sessionID: string, formID: string): string {
+  return `${formItemPath(sessionID, formID)}/reply`
+}
+
 export interface HostApi {
   createSession(input: { directory: string; title: string }): Promise<SessionRef>
   getSession(id: string): Promise<SessionRef>
@@ -58,6 +172,21 @@ export interface HostApi {
   remove(sessionID: string): Promise<void>
   loadLocation(directory: string): Promise<void>
   evictLocation(directory: string): Promise<void>
+  setSessionPermissions(sessionID: string, rules: readonly PermissionRule[], directory: string): Promise<void>
+  createPermission(sessionID: string, input: PermissionCreateInput, directory: string): Promise<PermissionCreated>
+  listPermissions(sessionID: string, directory: string): Promise<readonly PermissionRef[]>
+  getPermission(sessionID: string, requestID: string, directory: string): Promise<PermissionRef>
+  replyPermission(
+    sessionID: string,
+    requestID: string,
+    decision: "once" | "always" | "reject",
+    directory: string,
+  ): Promise<void>
+  createForm(sessionID: string, input: FormCreateInput, directory: string): Promise<FormRef>
+  listForms(sessionID: string, directory: string): Promise<readonly FormRef[]>
+  getForm(sessionID: string, formID: string, directory: string): Promise<FormDetail>
+  replyForm(sessionID: string, formID: string, answer: Readonly<Record<string, string>>, directory: string): Promise<void>
+  cancelForm(sessionID: string, formID: string, directory: string): Promise<void>
 }
 
 const recordAt = (value: unknown, path: string): Record<string, unknown> => {
@@ -70,6 +199,12 @@ const dataAt = (value: unknown): unknown => recordAt(value, "response")["data"]
 
 const stringAt = (value: unknown, path: string): string => {
   if (typeof value !== "string" || value.length === 0) throw new Error(`${path} must be a non-empty string`)
+  return value
+}
+
+const effectAt = (value: unknown, path: string): "allow" | "deny" | "ask" => {
+  if (value !== "allow" && value !== "deny" && value !== "ask")
+    throw new Error(`${path} must be allow, deny or ask`)
   return value
 }
 
@@ -178,6 +313,109 @@ export function createHostApi(baseUrl: string, password: string, fetchImpl: type
 
     async evictLocation(directory) {
       await request("DELETE", `/api/debug/location?location%5Bdirectory%5D=${encodeURIComponent(directory)}`)
+    },
+
+    async setSessionPermissions(sessionID, rules, directory) {
+      await request("PATCH", sessionPermissionsPath(sessionID), {
+        body: sessionPermissionsPayload(rules),
+        directory,
+      })
+    },
+
+    async createPermission(sessionID, input, directory) {
+      const data = recordAt(
+        dataAt(await request("POST", permissionCollectionPath(sessionID), {
+          body: permissionCreatePayload(input),
+          directory,
+        })),
+        "permission",
+      )
+      return {
+        id: stringAt(data["id"], "permission.id"),
+        effect: effectAt(data["effect"], "permission.effect"),
+      }
+    },
+
+    async listPermissions(sessionID, directory) {
+      const data = dataAt(await request("GET", permissionCollectionPath(sessionID), { directory }))
+      if (!Array.isArray(data)) throw new Error("permission list must be an array")
+      return data.map((item, index) => {
+        const source = recordAt(item, `permission[${index}]`)
+        return {
+          id: stringAt(source["id"], `permission[${index}].id`),
+          action: stringAt(source["action"], `permission[${index}].action`),
+        }
+      })
+    },
+
+    async getPermission(sessionID, requestID, directory) {
+      const data = recordAt(
+        dataAt(await request("GET", permissionItemPath(sessionID, requestID), { directory })),
+        "permission",
+      )
+      return {
+        id: stringAt(data["id"], "permission.id"),
+        action: stringAt(data["action"], "permission.action"),
+      }
+    },
+
+    async replyPermission(sessionID, requestID, decision, directory) {
+      await request("POST", permissionReplyPath(sessionID, requestID), {
+        body: permissionReplyPayload(decision),
+        directory,
+      })
+    },
+
+    async createForm(sessionID, input, directory) {
+      const data = recordAt(
+        dataAt(await request("POST", formCollectionPath(sessionID), {
+          body: formCreatePayload(input),
+          directory,
+        })),
+        "form",
+      )
+      return {
+        id: stringAt(data["id"], "form.id"),
+        title: stringAt(data["title"], "form.title"),
+      }
+    },
+
+    async listForms(sessionID, directory) {
+      const data = dataAt(await request("GET", formCollectionPath(sessionID), { directory }))
+      if (!Array.isArray(data)) throw new Error("form list must be an array")
+      return data.map((item, index) => {
+        const source = recordAt(item, `form[${index}]`)
+        return {
+          id: stringAt(source["id"], `form[${index}].id`),
+          title: stringAt(source["title"], `form[${index}].title`),
+        }
+      })
+    },
+
+    async getForm(sessionID, formID, directory) {
+      const data = recordAt(
+        dataAt(await request("GET", formItemPath(sessionID, formID), { directory })),
+        "form",
+      )
+      const state = recordAt(data["state"], "form.state")
+      const status = state["status"]
+      if (status !== "pending" && status !== "answered" && status !== "cancelled")
+        throw new Error("form.state.status has an unknown value")
+      return {
+        id: stringAt(data["id"], "form.id"),
+        status,
+      }
+    },
+
+    async replyForm(sessionID, formID, answer, directory) {
+      await request("POST", formReplyPath(sessionID, formID), {
+        body: formReplyPayload(answer),
+        directory,
+      })
+    },
+
+    async cancelForm(sessionID, formID, directory) {
+      await request("DELETE", formItemPath(sessionID, formID), { directory })
     },
   }
 }

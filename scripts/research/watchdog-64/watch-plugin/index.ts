@@ -11,6 +11,8 @@ import { randomUUID } from "node:crypto"
 import { appendFileSync, mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 
+import { Database } from "bun:sqlite"
+
 import type { Plugin } from "@opencode/plugin"
 
 import { parseConfig } from "../../../../src/config.ts"
@@ -307,6 +309,55 @@ function safeRecovery(payload: WatchRecoveryPayload, operation: string): SafeRec
   }
 }
 
+/**
+ * Minimal read-only inspection of the plugin's own ledger.
+ *
+ * It answers only "is there an unconsumed recovery challenge for this task and
+ * which activation does it name". The challenge nonce, terms, goal and raw
+ * rows never leave the query. The connection is own, short-lived and read-only.
+ */
+interface PendingReviewRead {
+  readonly available: boolean
+  readonly pendingReview: boolean
+  readonly expiresAt: number | null
+  readonly ownerActivation: string | null
+}
+
+function readPendingReview(path: string, taskID: string): PendingReviewRead {
+  let database: Database | undefined
+  try {
+    database = new Database(path, { readonly: true })
+    database.run("PRAGMA busy_timeout = 500")
+    const row = database
+      .query(
+        `SELECT expires_at, new_owner_activation
+         FROM watch_recovery_challenges
+         WHERE task_id = ? AND consumed_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1`,
+      )
+      .get(taskID) as { expires_at?: unknown; new_owner_activation?: unknown } | null
+    if (row === null) return { available: true, pendingReview: false, expiresAt: null, ownerActivation: null }
+    return {
+      available: true,
+      pendingReview: true,
+      expiresAt: typeof row.expires_at === "number" && Number.isFinite(row.expires_at) ? row.expires_at : null,
+      ownerActivation:
+        typeof row.new_owner_activation === "string" && row.new_owner_activation.length > 0
+          ? row.new_owner_activation
+          : null,
+    }
+  } catch {
+    return { available: false, pendingReview: false, expiresAt: null, ownerActivation: null }
+  } finally {
+    try {
+      database?.close()
+    } catch {
+      // Inspection evidence must never fail the host action.
+    }
+  }
+}
+
 class InputError extends Error {}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -363,6 +414,7 @@ const WATCH_DEFINITION = {
     pauseAndAwait: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     recovery: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     show: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    inspect: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     diagnostics: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
   },
   events: {},
@@ -816,6 +868,42 @@ export async function setupWatchProbe(
             ...(taskID === undefined ? {} : { taskID }),
           })
           return { ok: true, outcome: safeOutcome(outcome) }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
+      async inspect(input: unknown) {
+        try {
+          const source = inputRecord(input, ["sessionID", "taskID"])
+          const sessionID = requiredString(source, "sessionID")
+          const taskID = requiredString(source, "taskID")
+          const outcome = watch.show({ sessionID, taskID })
+          const pending =
+            outcome.ok && outcome.task !== null
+              ? readPendingReview(ledgerPath, taskID)
+              : { available: true, pendingReview: false, expiresAt: null, ownerActivation: null }
+          log({
+            kind: "watch-op",
+            op: "inspect",
+            ok: outcome.ok,
+            taskID,
+            pendingReview: pending.available ? pending.pendingReview : null,
+          })
+          return {
+            ok: true,
+            outcome: safeOutcome(outcome),
+            inspection:
+              outcome.ok && outcome.task !== null
+                ? {
+                    available: pending.available,
+                    pendingReview: pending.available ? pending.pendingReview : false,
+                    expiresAt: pending.expiresAt,
+                    ownerActivation: pending.ownerActivation,
+                  }
+                : null,
+          }
         } catch (error) {
           if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
           throw error

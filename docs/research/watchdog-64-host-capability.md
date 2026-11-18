@@ -449,13 +449,15 @@ typed quarantine reason for tests, never the host context or original error.
 
 This is S1 adapter/lifetime/decoder evidence only. It does not add production
 recovery wiring, a whitelist or tuple support. Returning a snapshot's forms or
-retry metadata is not proof of form clear/retry transitions, and permission asks
-or execution `starting`/`running`/`suspended` recovery remain unknown.
+retry metadata is not proof by itself; the W2 probe below exercises real
+permission/form pending and clear through the actual collector. Retry and
+execution `starting`/`running`/`suspended` recovery remain unknown.
 
 ## Public no-model host entries
 
 The frozen candidate source has public HTTP entries that create and clear real
-permission and form facts without a model turn:
+permission and form facts without a model turn. W2 uses exactly these routes;
+no host database write or plugin-storage mutation creates a wait:
 
 - session permission: `PATCH /api/session/:id` accepts `permissions`
   (`packages/protocol/src/groups/session.ts:306-325`, handler
@@ -615,9 +617,65 @@ still empty; this private composition is not production-entry acceptance.
 
 The pure composition test requires the runtime SQLite gate (Bun 1.4.4 / SQLite
 >= 3.51.3); under older Bun it skips rather than lowering the gate. W1 does not
-cover real running-session pause/quiescence, permission/form pending-clear,
-real ask/reply actions, revoke-pending, scope/boot negative variants, retry,
-execution states, blocked-init abort, subscriber count or production recovery.
+cover real running-session pause/quiescence, permission/form pending-clear
+(separate W2 probe), real ask/reply actions, revoke-pending, scope/boot negative
+variants, retry, execution states, blocked-init abort, subscriber count or
+production recovery.
+
+## W2 real wait pending/clear probe
+
+`scripts/research/watchdog-64/run-wait-probe.ts` is a separate opt-in W2 runner.
+It reuses the W1 private plugin and actual modules, the candidate evidence
+factory and `watchRecoveryRpc`, and creates waits only through the frozen public
+HTTP routes above. It never writes the host database, mutates plugin storage,
+prompts, generates, interrupts, steers or calls a model.
+
+Each case gets a fresh scratch session and an ordinary alert task with a real
+same-activation pause and a real `quiesced`/`drained` TaskStopReport:
+
+1. **permission pending before prepare**: PATCH the session with an ask rule for
+   `watchdog64.wait-probe`, POST the permission request, then verify list/get
+   contain it. View and prepare report `permission-pending`, no challenge, and
+   the task keeps the same version/generation/attempts and stays paused. Reply
+   `reject`, verify the list clears, then a new view/prepare/confirm succeeds.
+2. **form pending before prepare**: POST a synthetic one-string-field form. View
+   and prepare report `forms-pending`; reply clears it and a new prepare/confirm
+   succeeds. A second fresh task uses DELETE cancel and succeeds the same way.
+3. **permission pending before confirm**: prepare keeps the challenge only in
+   the runner's memory. Creating the pending permission makes confirm fail with
+   `permission-pending`; the read-only inspection shows the challenge is still
+   unconsumed and the task binding is unchanged. Reply `once`, verify the list
+   clears, re-prepare (new nonce) and confirm; the inspection then shows the
+   challenge consumed and generation +1.
+
+The new private `inspect` RPC opens a short-lived own read-only SQLite
+connection to the watch ledger with a 500 ms busy timeout. It selects only
+`expires_at` and `new_owner_activation` for an unconsumed recovery challenge,
+returns `pendingReview`, whether that owner is this instance, and the safe task
+binding/attempt count, then closes the connection in `finally`. It never returns
+the nonce, terms, goal or raw rows and never reads the host session database.
+
+Every recovery call records the two actual S1 snapshot summaries (kind/reason,
+session, real directory, contract, boot, incarnation, revision, inbox
+cursor/ordinal, observedAt, execution, coverage, `formsCount`, `retryPresent`,
+`inboxCount`). The runner records the actual revision/ordinal values around each
+pending and clear and does not claim which permission/form events advance them.
+`deliverySends` stays 0 and every snapshot has an empty inbox item list; a
+legitimate journal ordinal advance is recorded as observed evidence, not as a
+queued model message.
+
+Run only after parent authorization:
+
+```sh
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
+  bun scripts/research/watchdog-64/run-wait-probe.ts
+```
+
+This checkpoint is offline: the payload/path tests and actual-module composition
+tests use the fake host transport. The real permission/form HTTP matrix is
+parent-run. W2 does not cover a running session, peer ask/reply actions, the
+full field-type matrix, permission `save`/`always`, scope/boot negatives,
+retry/execution/blocked-init/subscriber or production support.
 
 ## Known limits
 
