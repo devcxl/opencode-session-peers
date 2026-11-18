@@ -405,7 +405,14 @@ the old tables and renames the new ones with foreign keys disabled outside the
 immediate transaction; it restores `foreign_keys=ON` in `finally`, verifies the
 canonical dependent foreign-key names and runs `foreign_key_check`. Unmanaged
 indexes/triggers/views on the four tables fail closed instead of being silently
-dropped. Task/grant/attempt/stop and ordinary recovery tables are untouched.
+dropped. The two partial open-challenge guards are validated schema-globally
+by correct table, uniqueness, partiality, exact key columns and the
+`consumed_at IS NULL` predicate (legal formatting accepted) before migration
+and on every cold schema-14 open. A same-named guard on another object or with
+a wrong shape fails closed instead of being skipped by `CREATE ... IF NOT
+EXISTS`; a legitimately absent schema-13 guard is recreated by the rebuild,
+while a missing cold schema-14 guard is corrupt and never self-healed.
+Task/grant/attempt/stop and ordinary recovery tables are untouched.
 
 Child rebind resume reuses the ordinary gate. A same-owner child resume needs
 `paused`; same-owner active resume/transfer and a wider source mode are refused.
@@ -425,15 +432,17 @@ parent/source/siblings and budget/episode/timing rows are untouched. The typed
 prepare/confirm and checks the child audit ordinal, parent stability and no
 send. Parent-cascade resume is still refused by the service and ledger.
 
-Targeted S4a1 verification: `watch-delegated-recovery-ledger` 29 pass,
+Targeted S4a1 verification: `watch-delegated-recovery-ledger` 34 pass,
 `watch-recovery-branch-service` 5, `watch-recovery-entry` 3,
 `watch-recovery-rpc` 4, `watch-task-stop` 7, `watch-lifecycle` 17,
 `watch-correction-ledger` 35, `watch-recovery-ledger` 27 and
-`watch-recovery-service` 19: **146 pass / 874 expectations across 9 files**;
+`watch-recovery-service` 19: **151 pass / 925 expectations across 9 files**;
 the full recovery set (19 files including TUI/RPC/observer/flow) passed
-**241 / 0 / 1,232**. `tsc --noEmit` and `git diff --check` clean. The schema fixture checks a true
-13→14 copy with legacy NULL, canonical FKs, a refused unmanaged index and a
-changed-identity rollback that restores foreign-key enforcement. This is
+**246 / 0 / 1,283**. `tsc --noEmit` and `git diff --check` clean. The schema fixture checks a true
+13→14 copy with legacy NULL, canonical FKs, a refused unmanaged index, refused
+same-name/wrong-shape guards on schema 13 and cold schema 14, a repaired
+legitimately missing schema-13 guard, and changed-identity/pragma-read failures
+that restore schema 13, history and foreign-key enforcement. This is
 plugin-side evidence, not production/real-host acceptance.
 
 The parent integrated S4a1 plus the post-disable PRAGMA failure fix and ran

@@ -358,6 +358,20 @@ function failFirstForeignKeysRead(db: Database): Database {
   }) as unknown as Database
 }
 
+
+const GUARD_INDEXES = [
+  {
+    name: "one_open_delegated_recovery_challenge",
+    table: "watch_delegated_recovery_challenges",
+    column: "task_id",
+  },
+  {
+    name: "one_open_parent_cascade_challenge",
+    table: "watch_parent_cascade_challenges",
+    column: "parent_task_id",
+  },
+] as const
+
 function downgradeToSchema13(path: string): void {
   const raw = new Database(path)
   const tables = [
@@ -2077,6 +2091,195 @@ describeLedger("delegated recovery ledger", () => {
       expect(migrated.value).toBe("14")
       expect(migratedAudits).toEqual(audits)
       expect(reopened.ledger.show({ taskID: parentID, sessionID: PARENT })).toMatchObject({ ok: true })
+    } finally {
+      reopened.ledger.close()
+    }
+  })
+
+  for (const guard of GUARD_INDEXES) {
+    test(`schema 13 refuses the ${guard.name} guard on another table`, () => {
+      const clock = { value: 1_000 }
+      const ledger = open(clock)
+      const path = ledger.path
+      const ledgerId = ledger.ledgerId
+      let auditIDs: unknown[] = []
+      try {
+        cascadedChild(ledger, clock)
+        const inspect = new Database(path)
+        auditIDs = inspect.query("SELECT cascade_id FROM watch_parent_cascade_audit ORDER BY cascade_id").all()
+        inspect.close()
+      } finally {
+        ledger.close()
+      }
+      downgradeToSchema13(path)
+      const raw = new Database(path)
+      raw.run(`DROP INDEX ${guard.name}`)
+      raw.run(`CREATE INDEX ${guard.name} ON watch_tasks(task_id)`)
+      const planted = raw.query("SELECT type, tbl_name, sql FROM sqlite_master WHERE name = ?").get(guard.name)
+      expect(() =>
+        migrateSchema13To14(raw, { ledgerId, canonicalPath: path, protocolVersion: 1 }),
+      ).toThrow()
+      const version = raw.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+        value: string
+      }
+      const fk = raw.query("PRAGMA foreign_keys").get() as { foreign_keys?: number }
+      const audits = raw.query("SELECT cascade_id FROM watch_parent_cascade_audit ORDER BY cascade_id").all()
+      const kept = raw.query("SELECT type, tbl_name, sql FROM sqlite_master WHERE name = ?").get(guard.name)
+      raw.close()
+      expect(version.value).toBe("13")
+      expect(fk.foreign_keys).toBe(1)
+      expect(audits).toEqual(auditIDs)
+      expect(kept).toEqual(planted)
+
+      const refused = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 1, now: () => clock.value })
+      if (refused.ok) refused.ledger.close()
+      expect(refused).toMatchObject({ ok: false, code: "unsupported_schema" })
+      const still = new Database(path)
+      const stillVersion = still.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+        value: string
+      }
+      still.close()
+      expect(stillVersion.value).toBe("13")
+    })
+  }
+
+  test("schema 13 refuses a same-name guard with the wrong shape on its own table", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    const path = ledger.path
+    const ledgerId = ledger.ledgerId
+    let auditIDs: unknown[] = []
+    try {
+      cascadedChild(ledger, clock)
+      const inspect = new Database(path)
+      auditIDs = inspect.query("SELECT cascade_id FROM watch_parent_cascade_audit ORDER BY cascade_id").all()
+      inspect.close()
+    } finally {
+      ledger.close()
+    }
+    downgradeToSchema13(path)
+    const guard = GUARD_INDEXES[0]
+    const raw = new Database(path)
+    raw.run(`DROP INDEX ${guard.name}`)
+    raw.run(`CREATE INDEX ${guard.name} ON ${guard.table}(${guard.column}) WHERE consumed_at IS NULL`)
+    const planted = raw.query("SELECT type, tbl_name, sql FROM sqlite_master WHERE name = ?").get(guard.name)
+    expect(() => migrateSchema13To14(raw, { ledgerId, canonicalPath: path, protocolVersion: 1 })).toThrow()
+    const version = raw.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+      value: string
+    }
+    const fk = raw.query("PRAGMA foreign_keys").get() as { foreign_keys?: number }
+    const audits = raw.query("SELECT cascade_id FROM watch_parent_cascade_audit ORDER BY cascade_id").all()
+    const kept = raw.query("SELECT type, tbl_name, sql FROM sqlite_master WHERE name = ?").get(guard.name)
+    raw.close()
+    expect(version.value).toBe("13")
+    expect(fk.foreign_keys).toBe(1)
+    expect(audits).toEqual(auditIDs)
+    expect(kept).toEqual(planted)
+  })
+
+  test("schema 14 cold open refuses every broken canonical guard shape", () => {
+    const clock = { value: 1_000 }
+    const variants: ReadonlyArray<{
+      readonly label: string
+      readonly sql: ((guard: (typeof GUARD_INDEXES)[number]) => string) | null
+    }> = [
+      { label: "missing", sql: null },
+      {
+        label: "wrong-table",
+        sql: (guard) => `CREATE INDEX ${guard.name} ON watch_tasks(task_id)`,
+      },
+      {
+        label: "nonunique",
+        sql: (guard) =>
+          `CREATE INDEX ${guard.name} ON ${guard.table}(${guard.column}) WHERE consumed_at IS NULL`,
+      },
+      {
+        label: "not-partial",
+        sql: (guard) => `CREATE UNIQUE INDEX ${guard.name} ON ${guard.table}(${guard.column})`,
+      },
+      {
+        label: "wrong-key",
+        sql: (guard) =>
+          `CREATE UNIQUE INDEX ${guard.name} ON ${guard.table}(challenge) WHERE consumed_at IS NULL`,
+      },
+      {
+        label: "wrong-predicate",
+        sql: (guard) =>
+          `CREATE UNIQUE INDEX ${guard.name} ON ${guard.table}(${guard.column}) WHERE consumed_at IS NOT NULL`,
+      },
+    ]
+    for (const guard of GUARD_INDEXES) {
+      for (const variant of variants) {
+        const ledger = open(clock)
+        const path = ledger.path
+        try {
+          enrollParent(ledger, clock, `guard-${guard.name}-${variant.label}`)
+        } finally {
+          ledger.close()
+        }
+        const raw = new Database(path)
+        raw.run(`DROP INDEX ${guard.name}`)
+        if (variant.sql !== null) raw.run(variant.sql(guard))
+        raw.close()
+
+        const opened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 1, now: () => clock.value })
+        if (opened.ok) opened.ledger.close()
+        expect(opened, `${guard.name}/${variant.label}`).toMatchObject({ ok: false, code: "corrupt" })
+        const inspect = new Database(path)
+        const version = inspect.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+          value: string
+        }
+        inspect.close()
+        expect(version.value, `${guard.name}/${variant.label}`).toBe("14")
+      }
+    }
+  })
+
+  test("schema 13 without the canonical guard indexes repairs them during 13→14", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    const path = ledger.path
+    let auditIDs: unknown[] = []
+    try {
+      cascadedChild(ledger, clock)
+      const inspect = new Database(path)
+      auditIDs = inspect.query("SELECT cascade_id FROM watch_parent_cascade_audit ORDER BY cascade_id").all()
+      inspect.close()
+    } finally {
+      ledger.close()
+    }
+    downgradeToSchema13(path)
+    const raw = new Database(path)
+    for (const guard of GUARD_INDEXES) raw.run(`DROP INDEX ${guard.name}`)
+    raw.close()
+
+    const reopened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
+    if (!reopened.ok) throw new Error(`${reopened.code}: ${reopened.detail}`)
+    try {
+      const inspect = new Database(path)
+      const version = inspect.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+        value: string
+      }
+      expect(version.value).toBe("14")
+      for (const guard of GUARD_INDEXES) {
+        const row = inspect
+          .query("SELECT type, tbl_name FROM sqlite_master WHERE name = ?")
+          .get(guard.name) as { type: string; tbl_name: string }
+        expect(row).toEqual({ type: "index", tbl_name: guard.table })
+        const listed = inspect.query(`PRAGMA index_list(${guard.table})`).all() as Array<{
+          name: string
+          unique: number
+          partial: number
+        }>
+        expect(listed.find((index) => index.name === guard.name)).toMatchObject({ unique: 1, partial: 1 })
+        const columns = (inspect.query(`PRAGMA index_info(${guard.name})`).all() as Array<{ name: string }>).map(
+          (column) => column.name,
+        )
+        expect(columns).toEqual([guard.column])
+      }
+      const audits = inspect.query("SELECT cascade_id FROM watch_parent_cascade_audit ORDER BY cascade_id").all()
+      inspect.close()
+      expect(audits).toEqual(auditIDs)
     } finally {
       reopened.ledger.close()
     }

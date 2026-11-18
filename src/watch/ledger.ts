@@ -1792,16 +1792,89 @@ export function migrateSchema13To14(
   }
 }
 
+
+const RECOVERY_GUARD_INDEXES = [
+  {
+    name: "one_open_delegated_recovery_challenge",
+    table: "watch_delegated_recovery_challenges",
+    columns: ["task_id"],
+  },
+  {
+    name: "one_open_parent_cascade_challenge",
+    table: "watch_parent_cascade_challenges",
+    columns: ["parent_task_id"],
+  },
+] as const
+
+interface SqliteIndexListRow {
+  readonly name: string
+  readonly unique: number
+  readonly partial: number
+}
+
+/**
+ * Index names are schema-global. `CREATE UNIQUE INDEX IF NOT EXISTS` silently
+ * skips a same-named index even when it lives on another table, so every
+ * canonical guard is checked by name, table, uniqueness, partiality, exact key
+ * columns and predicate instead of trusting the DDL substring. The predicate
+ * comparison accepts legal case/whitespace/quoting/parentheses formatting
+ * without becoming a general SQL parser.
+ */
+function assertRecoveryGuardIndex(
+  db: Database,
+  guard: (typeof RECOVERY_GUARD_INDEXES)[number],
+  code: "unsupported_schema" | "corrupt",
+  where: string,
+): void {
+  const row = db.query("SELECT type, tbl_name, sql FROM sqlite_master WHERE name = ?").get(guard.name) as
+    | { type: string; tbl_name: string; sql: string | null }
+    | null
+  if (row === null || row.type !== "index" || row.tbl_name !== guard.table) {
+    throw new LedgerFailure(code, `${where}: the guard index ${guard.name} is missing or on the wrong table`)
+  }
+  const listed = db.query(`PRAGMA index_list(${guard.table})`).all() as SqliteIndexListRow[]
+  const entry = listed.find((index) => index.name === guard.name)
+  if (entry === undefined || entry.unique !== 1 || entry.partial !== 1) {
+    throw new LedgerFailure(code, `${where}: the guard index ${guard.name} is not a unique partial index`)
+  }
+  const info = db.query(`PRAGMA index_info(${guard.name})`).all() as Array<{ name: string | null }>
+  if (
+    info.length !== guard.columns.length ||
+    info.some((column, position) => column.name !== guard.columns[position])
+  ) {
+    throw new LedgerFailure(code, `${where}: the guard index ${guard.name} covers the wrong columns`)
+  }
+  const predicate = row.sql === null ? undefined : /\bwhere\b([\s\S]*)$/i.exec(row.sql)?.[1]
+  const normalized =
+    predicate === undefined ? null : predicate.toLowerCase().replace(/["`\[\]]/g, "").replace(/[()\s]/g, "")
+  if (normalized !== "consumed_atisnull") {
+    throw new LedgerFailure(code, `${where}: the guard index ${guard.name} has the wrong predicate`)
+  }
+}
+
 function assertNoUnmanagedDelegatedSchemaObjects(db: Database): void {
   const tables = new Set<string>(DELEGATED_RECOVERY_V14_REBUILD_TABLES)
-  const allowedIndexes = new Map([
-    ["one_open_delegated_recovery_challenge", "watch_delegated_recovery_challenges"],
-    ["one_open_parent_cascade_challenge", "watch_parent_cascade_challenges"],
-  ])
-  const rows = db
-    .query("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('index','trigger','view')")
-    .all() as Array<{ type: string; name: string; tbl_name: string; sql: string | null }>
+  const rows = db.query("SELECT type, name, tbl_name, sql FROM sqlite_master").all() as Array<{
+    type: string
+    name: string
+    tbl_name: string
+    sql: string | null
+  }>
   for (const row of rows) {
+    const guard = RECOVERY_GUARD_INDEXES.find((index) => index.name === row.name)
+    if (guard !== undefined) {
+      // A guard name on another object would make the rebuild's
+      // `CREATE ... IF NOT EXISTS` silently skip the real guard.
+      if (row.type !== "index" || row.tbl_name !== guard.table) {
+        throw new LedgerFailure(
+          "unsupported_schema",
+          `the guard index ${row.name} exists as ${row.type} on ${row.tbl_name}, not ${guard.table}`,
+        )
+      }
+      assertRecoveryGuardIndex(db, guard, "unsupported_schema", "the schema migration")
+      continue
+    }
+    if (row.type !== "index" && row.type !== "trigger" && row.type !== "view") continue
     if (row.type === "view") {
       if (row.sql !== null && [...tables].some((table) => row.sql!.includes(table))) {
         throw new LedgerFailure("unsupported_schema", `view ${row.name} depends on a rebuilt recovery table`)
@@ -1809,13 +1882,7 @@ function assertNoUnmanagedDelegatedSchemaObjects(db: Database): void {
       continue
     }
     if (!tables.has(row.tbl_name)) continue
-    if (
-      row.type === "index" &&
-      (row.sql === null ||
-        (allowedIndexes.get(row.name) === row.tbl_name && row.sql.includes("WHERE consumed_at IS NULL")))
-    ) {
-      continue
-    }
+    if (row.type === "index" && row.sql === null) continue
     throw new LedgerFailure(
       "unsupported_schema",
       `unmanaged ${row.type} ${row.name} exists on ${row.tbl_name}; refusing to drop it`,
@@ -1854,6 +1921,9 @@ function assertSchema14DelegatedRecovery(db: Database): void {
     if (row?.sql === null || row?.sql === undefined || !row.sql.includes("resume-monitoring")) {
       throw new LedgerFailure("corrupt", `the ${table} table does not accept the resume intent`)
     }
+  }
+  for (const guard of RECOVERY_GUARD_INDEXES) {
+    assertRecoveryGuardIndex(db, guard, "corrupt", "schema 14")
   }
   assertDelegatedRecoveryForeignKeys(db)
   assertNoForeignKeyViolations(db)
