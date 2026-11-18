@@ -1054,4 +1054,638 @@ describeStop("one-task pause/drain", () => {
     }
   })
 
+  test("a paused delegated child recovers through its own root without the parent fence deadlock", async () => {
+    const state = mkdtempSync(join(tmpdir(), "session-peers-root-fence-"))
+    scratch.push(state)
+    const parentSession = "ses_root_parent"
+    const childSession = "ses_root_child"
+    const childCSession = "ses_root_child_c"
+    const host = fakeHost({ sessions: [parentSession, childSession, childCSession], caller: parentSession })
+    const ports = createHost(host.context)
+    const directory = ports.location.directory
+    const path = join(state, "watch-ledger.sqlite3")
+    let observer: ReturnType<typeof createWatchObserver> | undefined
+    let coordinator: TaskStopCoordinator | undefined
+    const app = createWatchApplication({
+      ledgerPath: path,
+      activationID: "activation-a",
+      runtime: { appName: "opencode", appVersion: "2.3.0", platform: "linux", arch: "x64" },
+      now: () => ports.scheduler.now(),
+      sessionAtLocation: (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+      observationFor: (taskID) => observer?.observationFor(taskID) ?? null,
+      onTaskPaused: (task) => coordinator?.begin(task),
+      recoveryPort: () => ({
+        async scope(sessionID) {
+          return sessionID === parentSession || sessionID === childSession || sessionID === childCSession
+            ? { directory, peerScope: "default", version: "scope-v1" }
+            : null
+        },
+        async sessionFacts(sessionID) {
+          if (sessionID === parentSession) return { parentID: null, directory }
+          if (sessionID === childSession || sessionID === childCSession) {
+            return { parentID: parentSession, directory }
+          }
+          return null
+        },
+      }),
+    })
+    const authority = app.correctionAuthority()
+    if (authority === undefined) throw new Error(`no authority: ${app.status().reason ?? "unknown"}`)
+    const executor = createCorrectionExecutor({
+      authority,
+      observationFor: (taskID) => observer?.observationFor(taskID) ?? null,
+      refreshObservation: async (taskID) => (await observer?.refresh(taskID)) ?? null,
+      sameLocation: async (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+      runtime: () => ({
+        appVersion: "2.3.0",
+        platform: "linux",
+        arch: "x64",
+        sqliteVersion: "3.53.4",
+        journalMode: "wal",
+        synchronous: 2,
+        busyTimeoutMs: 500,
+        filesystem: "tmpfs",
+      }),
+      gate: correctionGateWithVerifiedTuples(["2.3.0/linux/x64"]),
+      delivery: { async send() { return { kind: "accepted", admissionID: "must-not-send" } } },
+      activationID: "activation-a",
+      now: () => ports.scheduler.now(),
+      warn: () => {},
+    })
+    observer = createWatchObserver({
+      config: WATCH_OPTIONS,
+      directory,
+      sessions: ports.sessions,
+      permissions: ports.permissions,
+      events: ports.events,
+      scheduler: ports.scheduler,
+      store: app,
+      asks: ports.storage.asks,
+      replies: ports.storage.replies,
+      warn: () => {},
+    })
+    coordinator = createTaskStopCoordinator({ executor, observer, service: app, timeoutMs: 1_000 })
+    observer.start()
+    const ledgerResult = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => host.now() })
+    if (!ledgerResult.ok) throw new Error(`${ledgerResult.code}: ${ledgerResult.detail}`)
+    const ledger: WatchLedger = ledgerResult.ledger
+    try {
+      const parentEnrolled = app.enroll({
+        callerSessionID: parentSession,
+        requestID: "root-parent",
+        goal: "parent goal",
+        targetSessionID: parentSession,
+      })
+      if (!parentEnrolled.ok || parentEnrolled.task === null) {
+        throw new Error(JSON.stringify(parentEnrolled.failure))
+      }
+      const parentBegan = app.report({
+        callerSessionID: parentSession,
+        taskID: parentEnrolled.task.taskID,
+        expectedVersion: parentEnrolled.task.version,
+        reportID: "root-parent-begin",
+        kind: "begin",
+        evidence: {},
+      })
+      if (!parentBegan.ok || parentBegan.task === null) throw new Error(JSON.stringify(parentBegan.failure))
+      const parentRecord = ledger.show({ taskID: parentBegan.task.taskID, sessionID: parentSession })
+      if (!parentRecord.ok || parentRecord.value === null) throw new Error("parent record missing")
+      const grantPrepared = ledger.prepareDelegationGrant({
+        taskId: parentRecord.value.taskID,
+        callerSessionId: parentSession,
+        ownerActivation: "activation-a",
+        expectedVersion: parentRecord.value.version,
+        targetSessionId: childSession,
+        mode: "alert",
+        scopeDirectory: directory,
+        scopePeerScope: "default",
+        at: host.now(),
+      })
+      if (!grantPrepared.ok) throw new Error(`${grantPrepared.code}: ${grantPrepared.detail}`)
+      const grantConfirmed = ledger.confirmDelegationGrant({
+        challenge: grantPrepared.value.challenge,
+        taskId: parentRecord.value.taskID,
+        callerSessionId: parentSession,
+        ownerActivation: "activation-a",
+        expectedVersion: grantPrepared.value.expectedVersion,
+        generation: grantPrepared.value.generation,
+        targetSessionId: grantPrepared.value.targetSessionID,
+        mode: grantPrepared.value.mode,
+        scopeDirectory: grantPrepared.value.scopeDirectory,
+        scopePeerScope: grantPrepared.value.scopePeerScope,
+        termsDigest: grantPrepared.value.termsDigest,
+        at: host.now() + 1,
+      })
+      if (!grantConfirmed.ok) throw new Error(`${grantConfirmed.code}: ${grantConfirmed.detail}`)
+      const childEnrolled = ledger.delegatedEnroll({
+        requestId: "root-child",
+        initiatorSessionId: parentSession,
+        targetSessionId: childSession,
+        parentTaskId: parentRecord.value.taskID,
+        goal: "child goal",
+        mode: "alert",
+        ownerActivation: "activation-a",
+        expectedVersion: parentRecord.value.version,
+        grantId: grantConfirmed.value.grant.grantID,
+        grantVersion: grantConfirmed.value.grant.version,
+        verifiedParentId: parentSession,
+        verifiedDirectory: directory,
+        verifiedScope: "default",
+        verifiedScopeSource: "recorded",
+      })
+      if (!childEnrolled.ok) throw new Error(`${childEnrolled.code}: ${childEnrolled.detail}`)
+      const child = childEnrolled.value.task
+      const paused = app.control({
+        callerSessionID: parentSession,
+        taskID: child.taskID,
+        expectedVersion: child.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(JSON.stringify(paused.failure))
+      await app.settled(2_000)
+      const childRecord = ledger.show({ taskID: child.taskID, sessionID: childSession })
+      if (!childRecord.ok || childRecord.value === null) throw new Error("child record missing")
+      expect(
+        ledger.executorStopState({
+          taskID: child.taskID,
+          generation: childRecord.value.generation,
+          ownerActivation: "activation-a",
+        }),
+      ).toMatchObject({ ok: true, value: { state: "quiesced" } })
+
+      const prepared = await app.prepareDelegatedRecovery({
+        callerSessionID: parentSession,
+        parentTaskID: parentRecord.value.taskID,
+        childTaskID: child.taskID,
+        expectedVersion: childRecord.value.version,
+        expectedParentVersion: parentRecord.value.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      // The same-owner transfer is a legal ledger refusal, not a fake success.
+      expect(prepared).toMatchObject({ ok: false, challenge: null })
+      expect(prepared.failure?.code).not.toBe("E_WATCH_UNSUPPORTED")
+      expect(prepared.failure?.reason ?? "").not.toContain("fencing")
+      expect(prepared.failure?.code).toBe("E_WATCH_INVALID_TRANSITION")
+      // The ledger itself still refuses the same-owner transfer; the service
+      // fence is not masking a fake success.
+      expect(
+        ledger.prepareDelegatedRecovery({
+          taskId: child.taskID,
+          callerSessionId: parentSession,
+          oldOwnerActivation: "activation-a",
+          oldGeneration: childRecord.value.generation,
+          expectedVersion: childRecord.value.version,
+          expectedParentVersion: parentRecord.value.version,
+          newOwnerActivation: "activation-a",
+          targetSessionId: childSession,
+          directory,
+          peerScope: "default",
+          mode: "alert",
+          intent: "transfer-only",
+          at: host.now(),
+        }),
+      ).toMatchObject({ ok: false, code: "invalid_input" })
+
+      // A relation read failure keeps the primary fence but cannot finalize a
+      // proof; a controlled retry restores the parent participant and drains.
+      const parentCurrent = ledger.show({ taskID: parentRecord.value.taskID, sessionID: parentSession })
+      if (!parentCurrent.ok || parentCurrent.value === null) throw new Error("parent current missing")
+      const cGrantPrepared = ledger.prepareDelegationGrant({
+        taskId: parentRecord.value.taskID,
+        callerSessionId: parentSession,
+        ownerActivation: "activation-a",
+        expectedVersion: parentCurrent.value.version,
+        targetSessionId: childCSession,
+        mode: "alert",
+        scopeDirectory: directory,
+        scopePeerScope: "default",
+        at: host.now() + 2,
+      })
+      if (!cGrantPrepared.ok) throw new Error(`${cGrantPrepared.code}: ${cGrantPrepared.detail}`)
+      const cGrantConfirmed = ledger.confirmDelegationGrant({
+        challenge: cGrantPrepared.value.challenge,
+        taskId: parentRecord.value.taskID,
+        callerSessionId: parentSession,
+        ownerActivation: "activation-a",
+        expectedVersion: cGrantPrepared.value.expectedVersion,
+        generation: cGrantPrepared.value.generation,
+        targetSessionId: cGrantPrepared.value.targetSessionID,
+        mode: cGrantPrepared.value.mode,
+        scopeDirectory: cGrantPrepared.value.scopeDirectory,
+        scopePeerScope: cGrantPrepared.value.scopePeerScope,
+        termsDigest: cGrantPrepared.value.termsDigest,
+        at: host.now() + 3,
+      })
+      if (!cGrantConfirmed.ok) throw new Error(`${cGrantConfirmed.code}: ${cGrantConfirmed.detail}`)
+      const cEnrolled = ledger.delegatedEnroll({
+        requestId: "root-child-c",
+        initiatorSessionId: parentSession,
+        targetSessionId: childCSession,
+        parentTaskId: parentRecord.value.taskID,
+        goal: "child c goal",
+        mode: "alert",
+        ownerActivation: "activation-a",
+        expectedVersion: parentCurrent.value.version,
+        grantId: cGrantConfirmed.value.grant.grantID,
+        grantVersion: cGrantConfirmed.value.grant.version,
+        verifiedParentId: parentSession,
+        verifiedDirectory: directory,
+        verifiedScope: "default",
+        verifiedScopeSource: "recorded",
+      })
+      if (!cEnrolled.ok) throw new Error(`${cEnrolled.code}: ${cEnrolled.detail}`)
+      const raw = new Database(path)
+      raw.run("ALTER TABLE watch_delegated_tasks RENAME TO watch_delegated_tasks_hidden")
+      raw.close()
+      const pausedC = app.control({
+        callerSessionID: parentSession,
+        taskID: cEnrolled.value.task.taskID,
+        expectedVersion: cEnrolled.value.task.version,
+        operation: "pause",
+      })
+      expect(pausedC.ok).toBe(true)
+      await app.settled(1_000)
+      const cRecord = ledger.show({ taskID: cEnrolled.value.task.taskID, sessionID: childCSession })
+      if (!cRecord.ok || cRecord.value === null) throw new Error("child C record missing")
+      expect(
+        ledger.executorStopState({
+          taskID: cRecord.value.taskID,
+          generation: cRecord.value.generation,
+          ownerActivation: "activation-a",
+        }),
+      ).toMatchObject({ ok: true, value: { state: "stopping" } })
+      expect(await app.settleTaskForStop(cRecord.value.taskID)).toMatchObject({ drained: false })
+      expect(
+        await app.prepareDelegatedRecovery({
+          callerSessionID: parentSession,
+          parentTaskID: parentRecord.value.taskID,
+          childTaskID: cRecord.value.taskID,
+          expectedVersion: cRecord.value.version,
+          expectedParentVersion: parentCurrent.value.version,
+          mode: "alert",
+          intent: "transfer-only",
+        }),
+      ).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_UNSUPPORTED" } })
+      expect(
+        await app.prepareParentCascade({
+          callerSessionID: parentSession,
+          parentTaskID: parentRecord.value.taskID,
+          expectedVersion: parentCurrent.value.version,
+          mode: "alert",
+          intent: "transfer-only",
+        }),
+      ).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_UNSUPPORTED" } })
+
+      const restore = new Database(path)
+      restore.run("ALTER TABLE watch_delegated_tasks_hidden RENAME TO watch_delegated_tasks")
+      restore.close()
+      const retry = await coordinator!.begin(cRecord.value)
+      expect(retry).toMatchObject({ quiesced: true, barrier: "stored" })
+      expect(
+        ledger.executorStopState({
+          taskID: cRecord.value.taskID,
+          generation: cRecord.value.generation,
+          ownerActivation: "activation-a",
+        }),
+      ).toMatchObject({ ok: true, value: { state: "quiesced" } })
+      const afterC = await app.prepareDelegatedRecovery({
+        callerSessionID: parentSession,
+        parentTaskID: parentRecord.value.taskID,
+        childTaskID: cRecord.value.taskID,
+        expectedVersion: cRecord.value.version,
+        expectedParentVersion: parentCurrent.value.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(afterC).toMatchObject({ ok: false, challenge: null })
+      expect(afterC.failure?.reason ?? "").not.toContain("fencing")
+    } finally {
+      await app.whenSettled()
+      observer?.dispose()
+      app.dispose()
+      ledger.close()
+    }
+  })
+
+  test("root fences release only the changed root and keep a sibling parent fence", async () => {
+    const state = mkdtempSync(join(tmpdir(), "session-peers-root-overlap-"))
+    scratch.push(state)
+    const parentSession = "ses_root_parent_b"
+    const childA = "ses_root_child_a"
+    const childB = "ses_root_child_b"
+    const host = fakeHost({ sessions: [parentSession, childA, childB], caller: parentSession })
+    const ports = createHost(host.context)
+    const directory = ports.location.directory
+    const path = join(state, "watch-ledger.sqlite3")
+    const appA = createWatchApplication({
+      ledgerPath: path,
+      activationID: "activation-a",
+      runtime: { appName: "opencode", appVersion: "2.3.0", platform: "linux", arch: "x64" },
+      now: () => ports.scheduler.now(),
+      sessionAtLocation: (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+      recoveryPort: () => ({
+        async scope(sessionID) {
+          return sessionID === parentSession || sessionID === childA || sessionID === childB
+            ? { directory, peerScope: "default", version: "scope-v1" }
+            : null
+        },
+        async sessionFacts(sessionID) {
+          if (sessionID === parentSession) return { parentID: null, directory }
+          if (sessionID === childA || sessionID === childB) return { parentID: parentSession, directory }
+          return null
+        },
+      }),
+    })
+    const ledgerResult = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => host.now() })
+    if (!ledgerResult.ok) throw new Error(`${ledgerResult.code}: ${ledgerResult.detail}`)
+    const ledger: WatchLedger = ledgerResult.ledger
+    try {
+      const parentEnrolled = appA.enroll({
+        callerSessionID: parentSession,
+        requestID: "root-overlap-parent",
+        goal: "parent goal",
+        targetSessionID: parentSession,
+      })
+      if (!parentEnrolled.ok || parentEnrolled.task === null) throw new Error(JSON.stringify(parentEnrolled.failure))
+      const parentRecord = ledger.show({ taskID: parentEnrolled.task.taskID, sessionID: parentSession })
+      if (!parentRecord.ok || parentRecord.value === null) throw new Error("parent record missing")
+
+      const delegateChild = (target: string, requestID: string, owner: string) => {
+        const grantPrepared = ledger.prepareDelegationGrant({
+          taskId: parentRecord.value!.taskID,
+          callerSessionId: parentSession,
+          ownerActivation: owner,
+          expectedVersion: parentRecord.value!.version,
+          targetSessionId: target,
+          mode: "alert",
+          scopeDirectory: directory,
+          scopePeerScope: "default",
+          at: host.now(),
+        })
+        if (!grantPrepared.ok) throw new Error(`${grantPrepared.code}: ${grantPrepared.detail}`)
+        const grantConfirmed = ledger.confirmDelegationGrant({
+          challenge: grantPrepared.value.challenge,
+          taskId: parentRecord.value!.taskID,
+          callerSessionId: parentSession,
+          ownerActivation: owner,
+          expectedVersion: grantPrepared.value.expectedVersion,
+          generation: grantPrepared.value.generation,
+          targetSessionId: grantPrepared.value.targetSessionID,
+          mode: grantPrepared.value.mode,
+          scopeDirectory: grantPrepared.value.scopeDirectory,
+          scopePeerScope: grantPrepared.value.scopePeerScope,
+          termsDigest: grantPrepared.value.termsDigest,
+          at: host.now() + 1,
+        })
+        if (!grantConfirmed.ok) throw new Error(`${grantConfirmed.code}: ${grantConfirmed.detail}`)
+        const child = ledger.delegatedEnroll({
+          requestId: requestID,
+          initiatorSessionId: parentSession,
+          targetSessionId: target,
+          parentTaskId: parentRecord.value!.taskID,
+          goal: `child ${target}`,
+          mode: "alert",
+          ownerActivation: owner,
+          expectedVersion: parentRecord.value!.version,
+          grantId: grantConfirmed.value.grant.grantID,
+          grantVersion: grantConfirmed.value.grant.version,
+          verifiedParentId: parentSession,
+          verifiedDirectory: directory,
+          verifiedScope: "default",
+          verifiedScopeSource: "recorded",
+        })
+        if (!child.ok) throw new Error(`${child.code}: ${child.detail}`)
+        const paused = ledger.control({
+          taskId: child.value.task.taskID,
+          callerSessionId: parentSession,
+          expectedVersion: child.value.task.version,
+          operation: "pause",
+        })
+        if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+        const stop = ledger.beginExecutorStop({
+          tasks: [
+            {
+              taskID: child.value.task.taskID,
+              generation: paused.value.task.generation,
+              ownerActivation: owner,
+            },
+          ],
+          at: host.now(),
+          inFlightAtStop: 0,
+        })
+        if (!stop.ok) throw new Error(`${stop.code}: ${stop.detail}`)
+        const closed = ledger.completeExecutorStop({
+          taskID: child.value.task.taskID,
+          generation: paused.value.task.generation,
+          ownerActivation: owner,
+          at: host.now(),
+          inFlightAtStop: 0,
+        })
+        if (!closed.ok) throw new Error(`${closed.code}: ${closed.detail}`)
+        return paused.value.task
+      }
+
+      const childATask = delegateChild(childA, "root-overlap-a", "activation-a")
+      const childBTask = delegateChild(childB, "root-overlap-b", "activation-a")
+      const fencedA = appA.fenceTaskForStop({
+        taskID: childATask.taskID,
+        ownerActivation: "activation-a",
+        generation: childATask.generation,
+      })
+      const fencedB = appA.fenceTaskForStop({
+        taskID: childBTask.taskID,
+        ownerActivation: "activation-a",
+        generation: childBTask.generation,
+      })
+      expect(fencedA.ok).toBe(true)
+      expect(fencedB.ok).toBe(true)
+
+      // Move the parent to activation-b through the real cascade transaction.
+      const parentStop = ledger.beginExecutorStop({
+        tasks: [
+          {
+            taskID: parentRecord.value.taskID,
+            generation: parentRecord.value.generation,
+            ownerActivation: "activation-a",
+          },
+        ],
+        at: host.now(),
+        inFlightAtStop: 0,
+      })
+      if (!parentStop.ok) throw new Error(`${parentStop.code}: ${parentStop.detail}`)
+      const parentClosed = ledger.completeExecutorStop({
+        taskID: parentRecord.value.taskID,
+        generation: parentRecord.value.generation,
+        ownerActivation: "activation-a",
+        at: host.now(),
+        inFlightAtStop: 0,
+      })
+      if (!parentClosed.ok) throw new Error(`${parentClosed.code}: ${parentClosed.detail}`)
+      const cascadePrepared = ledger.prepareParentCascade({
+        parentTaskId: parentRecord.value.taskID,
+        callerSessionId: parentSession,
+        oldOwnerActivation: "activation-a",
+        oldGeneration: parentRecord.value.generation,
+        expectedVersion: parentRecord.value.version,
+        newOwnerActivation: "activation-b",
+        targetSessionId: parentSession,
+        directory,
+        peerScope: "default",
+        mode: "alert",
+        intent: "transfer-only",
+        at: host.now(),
+      })
+      if (!cascadePrepared.ok) throw new Error(`${cascadePrepared.code}: ${cascadePrepared.detail}`)
+      const cascadeConfirmed = ledger.confirmParentCascade({
+        parentTaskId: parentRecord.value.taskID,
+        callerSessionId: parentSession,
+        oldOwnerActivation: "activation-a",
+        oldGeneration: parentRecord.value.generation,
+        expectedVersion: parentRecord.value.version,
+        newOwnerActivation: "activation-b",
+        targetSessionId: parentSession,
+        directory,
+        peerScope: "default",
+        mode: "alert",
+        intent: "transfer-only",
+        challenge: cascadePrepared.value.challenge,
+        termsDigest: cascadePrepared.value.termsDigest,
+        at: host.now() + 1,
+      })
+      if (!cascadeConfirmed.ok) throw new Error(`${cascadeConfirmed.code}: ${cascadeConfirmed.detail}`)
+      const newParent = ledger.show({ taskID: parentRecord.value.taskID, sessionID: parentSession })
+      if (!newParent.ok || newParent.value === null) throw new Error("new parent missing")
+      expect(newParent.value).toMatchObject({ ownerActivation: "activation-b", watchState: "active" })
+
+      // A new source for child A from the transferred parent; then a legal
+      // cross-owner child rebind.
+      const sourcePrepared = ledger.prepareDelegationGrant({
+        taskId: parentRecord.value.taskID,
+        callerSessionId: parentSession,
+        ownerActivation: "activation-b",
+        expectedVersion: newParent.value.version,
+        targetSessionId: childA,
+        mode: "alert",
+        scopeDirectory: directory,
+        scopePeerScope: "default",
+        at: host.now() + 2,
+      })
+      if (!sourcePrepared.ok) throw new Error(`${sourcePrepared.code}: ${sourcePrepared.detail}`)
+      const sourceConfirmed = ledger.confirmDelegationGrant({
+        challenge: sourcePrepared.value.challenge,
+        taskId: parentRecord.value.taskID,
+        callerSessionId: parentSession,
+        ownerActivation: "activation-b",
+        expectedVersion: sourcePrepared.value.expectedVersion,
+        generation: sourcePrepared.value.generation,
+        targetSessionId: sourcePrepared.value.targetSessionID,
+        mode: sourcePrepared.value.mode,
+        scopeDirectory: sourcePrepared.value.scopeDirectory,
+        scopePeerScope: sourcePrepared.value.scopePeerScope,
+        termsDigest: sourcePrepared.value.termsDigest,
+        at: host.now() + 3,
+      })
+      if (!sourceConfirmed.ok) throw new Error(`${sourceConfirmed.code}: ${sourceConfirmed.detail}`)
+      const childANow = ledger.show({ taskID: childATask.taskID, sessionID: childA })
+      if (!childANow.ok || childANow.value === null) throw new Error("child A missing")
+      const appB = createWatchApplication({
+        ledgerPath: path,
+        activationID: "activation-b",
+        runtime: { appName: "opencode", appVersion: "2.3.0", platform: "linux", arch: "x64" },
+        now: () => ports.scheduler.now(),
+        sessionAtLocation: (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+        recoveryPort: () => ({
+          async scope(sessionID) {
+            return sessionID === parentSession || sessionID === childA || sessionID === childB
+              ? { directory, peerScope: "default", version: "scope-v1" }
+              : null
+          },
+          async sessionFacts(sessionID) {
+            if (sessionID === parentSession) return { parentID: null, directory }
+            if (sessionID === childA || sessionID === childB) return { parentID: parentSession, directory }
+            return null
+          },
+        }),
+      })
+      try {
+        const preparedA = await appB.prepareDelegatedRecovery({
+          callerSessionID: parentSession,
+          parentTaskID: parentRecord.value.taskID,
+          childTaskID: childATask.taskID,
+          expectedVersion: childANow.value.version,
+          expectedParentVersion: newParent.value.version,
+          mode: "alert",
+          intent: "transfer-only",
+        })
+        if (!preparedA.ok || preparedA.challenge === null) throw new Error(JSON.stringify(preparedA.failure))
+        const confirmedA = await appB.confirmDelegatedRecovery({
+          callerSessionID: parentSession,
+          parentTaskID: parentRecord.value.taskID,
+          childTaskID: childATask.taskID,
+          expectedVersion: childANow.value.version,
+          expectedParentVersion: newParent.value.version,
+          challenge: preparedA.challenge.challenge,
+          termsDigest: preparedA.challenge.termsDigest,
+          mode: "alert",
+          intent: "transfer-only",
+        })
+        if (!confirmedA.ok) throw new Error(JSON.stringify(confirmedA.failure))
+        expect(ledger.show({ taskID: childATask.taskID, sessionID: childA })).toMatchObject({
+          ok: true,
+          value: { ownerActivation: "activation-b", generation: childANow.value.generation + 1, watchState: "paused" },
+        })
+      } finally {
+        appB.dispose()
+      }
+
+      // appA's child-A root is stale now; it must not keep blocking A.
+      const afterA = await appA.prepareDelegatedRecovery({
+        callerSessionID: parentSession,
+        parentTaskID: parentRecord.value.taskID,
+        childTaskID: childATask.taskID,
+        expectedVersion: childANow.value.version,
+        expectedParentVersion: newParent.value.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(afterA).toMatchObject({ ok: false, challenge: null })
+      expect(afterA.failure?.reason ?? "").not.toContain("fencing")
+
+      // B's live root still pins the parent in appA.
+      expect(
+        await appA.prepareParentCascade({
+          callerSessionID: parentSession,
+          parentTaskID: parentRecord.value.taskID,
+          expectedVersion: newParent.value.version,
+          mode: "alert",
+          intent: "transfer-only",
+        }),
+      ).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_UNSUPPORTED" } })
+
+      // A parent's own root blocks child B even though B's root is the only child root left.
+      expect(
+        appA.fenceTaskForStop({
+          taskID: parentRecord.value.taskID,
+          ownerActivation: "activation-b",
+          generation: newParent.value.generation,
+        }).ok,
+      ).toBe(true)
+      const childBWithParent = await appA.prepareDelegatedRecovery({
+        callerSessionID: parentSession,
+        parentTaskID: parentRecord.value.taskID,
+        childTaskID: childBTask.taskID,
+        expectedVersion: childBTask.version,
+        expectedParentVersion: newParent.value.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(childBWithParent).toMatchObject({ ok: false, challenge: null })
+      expect(childBWithParent.failure?.reason ?? "").toContain("fencing")
+    } finally {
+      appA.dispose()
+      ledger.close()
+    }
+  })
+
 })

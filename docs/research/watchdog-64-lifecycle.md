@@ -307,3 +307,58 @@ The frozen host's separate core/journal probe results are recorded in
 permission/ask evidence, new-generation resume and complete real-host recovery
 acceptance are still outstanding. This checkpoint is not #64 completion and
 does not change either production runtime whitelist.
+
+## Root-aware service fences (S4a0)
+
+The one-task pause barrier used to store a flat map keyed by every affected task.
+Pausing a child therefore wrote a parent entry that was indistinguishable from
+a parent's own pause. The parent entry survived the child's new generation, and
+multiple child pauses overwrote each other.
+
+The service now stores one in-memory root per `rootTaskID`:
+
+- root owner/generation plus a participants map and `relations: known|unknown`;
+- the primary participant is recorded before any `ensure()`/relationship read;
+- only a successful fresh read proving the root task's own owner/generation
+  changed removes the whole root (and its derived parent/child entries);
+- a participant binding change does not remove the root;
+- an unreadable root or relationship keeps the root live and cannot finalize a
+  proof; `settleTaskForStop` returns `drained:false` until a controlled
+  `fenceTaskForStop` retry rebuilds the relation set and the real drain finishes;
+- same-root retries merge participants; a late coordinator cannot overwrite a
+  newer root unless the real task currently proves its input binding.
+
+Delegated child recovery uses a narrow readiness check: only the child's own
+root may be crossed, and only when it is current and its stop is closed/quiesced.
+The parent participant inside that root is derived state, not the parent's own
+pause. A parent root containing the child, a sibling root that contains the
+child, or any unknown root refuses. The ordinary single-task resume helper keeps
+its old narrower semantics. This readiness is used by the existing child
+transfer-only rebind now and will be reused by child resume in S4a1; the ledger
+resume intent remains unsupported in this slice.
+
+The real pause tracer keeps the same one-task composition: parent/child/source
+are established, the child is paused through `control`/task-stop, its stop is
+quiesced, and the existing same-owner child transfer is refused by the reviewed gate
+(`E_WATCH_INVALID_TRANSITION`) rather than by the service fence, and the same
+input is independently refused by the ledger (`invalid_input`) so no fake
+transfer is claimed. A second
+fixture moves the parent to another activation through the real cascade
+transaction, then performs a legal cross-owner child rebind and proves that only
+the changed child root releases while the sibling root still pins parent
+mutations; a parent root blocks child recovery. The relation-read failure test
+renames the delegated-link table during the pause, proves no quiesced proof or
+child recovery, restores the table, retries the real coordinator, and drains to
+quiescence.
+
+Targeted verification: `watch-task-stop` **7 pass / 94 expectations**,
+`watch-recovery-branch-service` **3 pass / 18 expectations**,
+`watch-recovery-service` **19 pass / 94 expectations**; **29 pass / 206
+expectations** total, `tsc --noEmit` and `git diff --check` clean. A controlled
+red that forced the old flat/fenced behavior failed the same-owner tracer with
+`E_WATCH_UNSUPPORTED`; the root-aware implementation passes.
+
+Not covered here: schema 14, child resume intent, parent-cascade resume,
+production wiring and real-host acceptance. The cross-owner root fixture installs
+the service root through the real `fenceTaskForStop` method after a real ledger
+stop proof; it does not claim a real cross-owner coordinator path.

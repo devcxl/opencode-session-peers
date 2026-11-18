@@ -499,10 +499,18 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
   }
 
   const taskOperationRuns = new Map<string, Set<Promise<unknown>>>()
-  const taskServiceFences = new Map<
-    string,
-    { readonly ownerActivation: string; readonly generation: number }
-  >()
+  interface ServiceFenceParticipant {
+    readonly ownerActivation: string
+    readonly generation: number
+  }
+  interface ServiceRootFence {
+    readonly rootTaskID: string
+    readonly rootOwnerActivation: string
+    readonly rootGeneration: number
+    readonly participants: Map<string, ServiceFenceParticipant>
+    relations: "known" | "unknown"
+  }
+  const taskServiceFences = new Map<string, ServiceRootFence>()
   const trackTaskOperation = <T>(taskIDs: readonly string[], promise: Promise<T>): Promise<T> => {
     const tracked = promise.finally(() => {
       for (const taskID of new Set(taskIDs)) {
@@ -543,22 +551,25 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     if (!related.ok) return true
     const current = ensure()
     if (current.ledger === undefined) return true
-    for (const taskID of related.ids) {
-      const fence = taskServiceFences.get(taskID)
-      if (fence === undefined) continue
-      const facts = current.ledger.recoveryFacts(taskID)
+    for (const root of [...taskServiceFences.values()]) {
+      const facts = current.ledger.recoveryFacts(root.rootTaskID)
       if (!facts.ok) {
-        // A read failure is unknown, not evidence that the fence disappeared.
+        // A root read failure is unknown; never treat it as unfenced.
         return true
       }
       if (
-        facts.value.task.ownerActivation !== fence.ownerActivation ||
-        facts.value.task.generation !== fence.generation
+        facts.value.task.ownerActivation !== root.rootOwnerActivation ||
+        facts.value.task.generation !== root.rootGeneration
       ) {
-        taskServiceFences.delete(taskID)
+        // Only a successful read of the root task itself invalidates the root.
+        taskServiceFences.delete(root.rootTaskID)
         continue
       }
-      return true
+      if (root.relations === "unknown") {
+        // Without complete relations we cannot prove the query task is foreign.
+        return true
+      }
+      if (related.ids.some((taskID) => root.participants.has(taskID))) return true
     }
     return false
   }
@@ -566,7 +577,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
    * Ordinary resume is the only mutation allowed through a still-current pause
    * fence, and only after that pause wrote a closed quiescence proof. The
    * wrapper calls this before tracking itself, so the resume's own promise does
-   * not self-block. Other mutations keep using `isTaskServiceFenced`.
+   * not self-block. A root owned by a parent/sibling is never bypassed here.
    */
   const isTaskServiceFenceResumeReady = (taskID: string): boolean => {
     if (closing || closed) return false
@@ -575,28 +586,75 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     const current = ensure()
     if (current.ledger === undefined) return false
     if ((taskOperationRuns.get(taskID)?.size ?? 0) > 0) return false
-    const fence = taskServiceFences.get(taskID)
-    if (fence === undefined) {
-      // A cross-owner caller has no local pause fence. The ledger still requires
-      // the persisted stop proof, fresh host fence and every ordinary check.
-      return true
+    let ownRoot: ServiceRootFence | undefined
+    for (const root of [...taskServiceFences.values()]) {
+      const facts = current.ledger.recoveryFacts(root.rootTaskID)
+      if (!facts.ok) return false
+      if (
+        facts.value.task.ownerActivation !== root.rootOwnerActivation ||
+        facts.value.task.generation !== root.rootGeneration
+      ) {
+        taskServiceFences.delete(root.rootTaskID)
+        continue
+      }
+      if (root.relations === "unknown") return false
+      if (!root.participants.has(taskID)) continue
+      if (root.rootTaskID !== taskID) return false
+      ownRoot = root
     }
+    if (ownRoot === undefined) return true
     const facts = current.ledger.recoveryFacts(taskID)
     if (!facts.ok) return false
-    const task = facts.value.task
-    if (task.ownerActivation !== fence.ownerActivation || task.generation !== fence.generation) {
-      taskServiceFences.delete(taskID)
-      return true
-    }
     return (
       facts.value.stop.state === "quiesced" &&
       facts.value.stop.closedAt !== null &&
-      facts.value.stop.ownerActivation === fence.ownerActivation &&
-      facts.value.stop.generation === fence.generation
+      facts.value.stop.ownerActivation === ownRoot.rootOwnerActivation &&
+      facts.value.stop.generation === ownRoot.rootGeneration
     )
   }
-  const isAnyTaskServiceFenced = (taskIDs: readonly string[]): boolean =>
-    taskIDs.some((taskID) => isTaskServiceFenced(relatedTaskIDs(taskID)))
+  /**
+   * A delegated child recovery may pass only its own closed/quiesced root. The
+   * parent participant inside that root is derived state and must not be
+   * mistaken for the parent's own pause root. Any parent root that contains the
+   * child, a sibling root that somehow contains it, or an unknown root refuses.
+   */
+  const isDelegatedChildRecoveryReady = (parentID: string, childID: string): boolean => {
+    if (closing || closed) return false
+    const related = relatedTaskIDs(childID)
+    if (!related.ok || related.ids.length !== 2) return false
+    if (!related.ids.includes(parentID) || !related.ids.includes(childID)) return false
+    const current = ensure()
+    if (current.ledger === undefined) return false
+    if ((taskOperationRuns.get(childID)?.size ?? 0) > 0) return false
+    let ownRoot: ServiceRootFence | undefined
+    for (const root of [...taskServiceFences.values()]) {
+      const facts = current.ledger.recoveryFacts(root.rootTaskID)
+      if (!facts.ok) return false
+      if (
+        facts.value.task.ownerActivation !== root.rootOwnerActivation ||
+        facts.value.task.generation !== root.rootGeneration
+      ) {
+        taskServiceFences.delete(root.rootTaskID)
+        continue
+      }
+      if (root.relations === "unknown") return false
+      if (root.rootTaskID === childID) {
+        if (!root.participants.has(childID) || !root.participants.has(parentID)) return false
+        ownRoot = root
+        continue
+      }
+      if (root.participants.has(childID)) return false
+    }
+    if (ownRoot === undefined) return true
+    const facts = current.ledger.recoveryFacts(childID)
+    if (!facts.ok) return false
+    return (
+      facts.value.stop.state === "quiesced" &&
+      facts.value.stop.closedAt !== null &&
+      facts.value.stop.ownerActivation === ownRoot.rootOwnerActivation &&
+      facts.value.stop.generation === ownRoot.rootGeneration
+    )
+  }
 
   const ensure = (): LedgerState => {
     if (state !== undefined) return state
@@ -3375,38 +3433,108 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     },
 
     fenceTaskForStop(input) {
+      // The primary root is recorded before any ledger/relationship lookup. A
+      // ledger outage or unreadable relation must not erase the stopping duty.
+      const previous = taskServiceFences.get(input.taskID)
+      let root: ServiceRootFence
+      if (
+        previous !== undefined &&
+        previous.rootOwnerActivation === input.ownerActivation &&
+        previous.rootGeneration === input.generation
+      ) {
+        root = previous
+      } else if (previous !== undefined) {
+        // A late coordinator with a different binding may replace the root only
+        // after the real task proves that binding; otherwise the newer root stays.
+        const current = ensure()
+        if (current.ledger === undefined) {
+          previous.relations = "unknown"
+          return { ok: false, reason: "the watch ledger is unavailable during the task fence" }
+        }
+        const facts = current.ledger.recoveryFacts(input.taskID)
+        if (!facts.ok) {
+          previous.relations = "unknown"
+          return { ok: false, reason: "the root task binding is unreadable during the task fence" }
+        }
+        if (
+          facts.value.task.ownerActivation !== input.ownerActivation ||
+          facts.value.task.generation !== input.generation
+        ) {
+          return { ok: false, reason: "the task fence does not match the current root binding" }
+        }
+        root = {
+          rootTaskID: input.taskID,
+          rootOwnerActivation: input.ownerActivation,
+          rootGeneration: input.generation,
+          participants: new Map(),
+          relations: "unknown",
+        }
+      } else {
+        root = {
+          rootTaskID: input.taskID,
+          rootOwnerActivation: input.ownerActivation,
+          rootGeneration: input.generation,
+          participants: new Map(),
+          relations: "unknown",
+        }
+      }
+      // Same-root retry merges participants; it never drops a previous duty.
+      root.participants.set(input.taskID, {
+        ownerActivation: input.ownerActivation,
+        generation: input.generation,
+      })
+      root.relations = "unknown"
+      taskServiceFences.set(input.taskID, root)
+
       const current = ensure()
       if (current.ledger === undefined) {
         return { ok: false, reason: "the watch ledger is unavailable during the task fence" }
       }
       const related = relatedTaskIDs(input.taskID)
       if (!related.ok) return { ok: false, reason: related.reason }
-      // Fence the primary binding first even if a related read later fails.
-      taskServiceFences.set(input.taskID, {
-        ownerActivation: input.ownerActivation,
-        generation: input.generation,
-      })
       for (const id of related.ids) {
         if (id === input.taskID) continue
         const facts = current.ledger.recoveryFacts(id)
         if (!facts.ok) {
           return { ok: false, reason: `a related task binding is unreadable: ${facts.code}: ${facts.detail}` }
         }
-        taskServiceFences.set(id, {
+        root.participants.set(id, {
           ownerActivation: facts.value.task.ownerActivation,
           generation: facts.value.task.generation,
         })
       }
+      root.relations = "known"
       return { ok: true, reason: null }
     },
 
     async settleTaskForStop(taskID, timeoutMs = 5_000) {
-      const related = relatedTaskIDs(taskID)
-      if (!related.ok) {
+      const root = taskServiceFences.get(taskID)
+      if (root === undefined) {
+        const related = relatedTaskIDs(taskID)
+        if (!related.ok) return { drained: false, timedOut: false, pending: 0 }
+        const pending = new Set<Promise<unknown>>()
+        for (const id of related.ids) {
+          for (const run of taskOperationRuns.get(id) ?? []) pending.add(run)
+        }
+        if (pending.size === 0) return { drained: true, timedOut: false, pending: 0 }
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const timeout = new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs)
+        })
+        const drained = await Promise.race([
+          Promise.allSettled([...pending]).then(() => true),
+          timeout,
+        ])
+        if (timer !== undefined) clearTimeout(timer)
+        return { drained, timedOut: !drained, pending: pending.size }
+      }
+      if (root.relations !== "known") {
+        // Primary completion is not total completion. No proof may be written
+        // until a controlled fence retry rebuilds the relation set.
         return { drained: false, timedOut: false, pending: 0 }
       }
       const pending = new Set<Promise<unknown>>()
-      for (const id of related.ids) {
+      for (const id of root.participants.keys()) {
         for (const run of taskOperationRuns.get(id) ?? []) pending.add(run)
       }
       if (pending.size === 0) return { drained: true, timedOut: false, pending: 0 }
@@ -3479,14 +3607,14 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     viewDelegatedRecovery: (input) => track(application.viewDelegatedRecovery(input)),
     prepareDelegatedRecovery: (input) => {
       const ids = [input.parentTaskID, input.childTaskID]
-      if (isAnyTaskServiceFenced(ids)) {
+      if (!isDelegatedChildRecoveryReady(input.parentTaskID, input.childTaskID)) {
         return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this parent/child; no delegated recovery was prepared.")))
       }
       return track(trackTaskOperation(ids, application.prepareDelegatedRecovery(input)))
     },
     confirmDelegatedRecovery: (input) => {
       const ids = [input.parentTaskID, input.childTaskID]
-      if (isAnyTaskServiceFenced(ids)) {
+      if (!isDelegatedChildRecoveryReady(input.parentTaskID, input.childTaskID)) {
         return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this parent/child; no delegated recovery was confirmed.")))
       }
       return track(trackTaskOperation(ids, application.confirmDelegatedRecovery(input)))
