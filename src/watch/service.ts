@@ -2880,52 +2880,52 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
       })
       if (!read.ok) return recoveryFailure(read.failure)
-      const context = read.value
-      if (!context.authorized || context.missingEvidence !== null || context.scope === null) {
+      const recoveryContext = read.value
+      if (!recoveryContext.authorized || recoveryContext.missingEvidence !== null || recoveryContext.scope === null) {
         return recoveryFailure(
           {
             code: "E_WATCH_INVALID_TRANSITION",
-            reason: `Delegated recovery is not ready: ${context.missingEvidence ?? "missing facts"}.`,
+            reason: `Delegated recovery is not ready: ${recoveryContext.missingEvidence ?? "missing facts"}.`,
           },
-          context.review,
-          context.missingEvidence,
+          recoveryContext.review,
+          recoveryContext.missingEvidence,
         )
       }
-      if (input.mode === "limited-correction" && context.observation === null) {
+      if (input.mode === "limited-correction" && recoveryContext.observation === null) {
         return recoveryFailure(
           unsupported("Limited correction needs a verified host observation adapter; none is wired."),
-          context.review,
+          recoveryContext.review,
           "a verified host observation adapter",
         )
       }
-      const prepared = context.ledger.prepareDelegatedRecovery({
-        taskId: context.child.taskID,
+      const prepared = recoveryContext.ledger.prepareDelegatedRecovery({
+        taskId: recoveryContext.child.taskID,
         callerSessionId: input.callerSessionID,
-        oldOwnerActivation: context.child.ownerActivation,
-        oldGeneration: context.child.generation,
+        oldOwnerActivation: recoveryContext.child.ownerActivation,
+        oldGeneration: recoveryContext.child.generation,
         expectedVersion: input.expectedVersion,
         expectedParentVersion: input.expectedParentVersion,
-        newOwnerActivation: context.parent.ownerActivation,
-        targetSessionId: context.child.targetSessionID,
-        directory: context.scope.directory,
-        peerScope: context.scope.peerScope,
+        newOwnerActivation: recoveryContext.parent.ownerActivation,
+        targetSessionId: recoveryContext.child.targetSessionID,
+        directory: recoveryContext.scope.directory,
+        peerScope: recoveryContext.scope.peerScope,
         mode: input.mode,
         intent: input.intent,
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
-        ...(context.observation === null
+        ...(recoveryContext.observation === null
           ? {}
           : {
-              hostContractVersion: context.observation.contractVersion ?? undefined,
-              hostBootID: context.observation.bootID ?? undefined,
-              hostIncarnation: context.observation.incarnation ?? undefined,
-              hostRevision: context.observation.revision ?? undefined,
-              hostInboxFrontier: context.observation.inboxFrontier ?? undefined,
-              hostInboxCoverage: context.observation.inboxCoverage,
+              hostContractVersion: recoveryContext.observation.contractVersion ?? undefined,
+              hostBootID: recoveryContext.observation.bootID ?? undefined,
+              hostIncarnation: recoveryContext.observation.incarnation ?? undefined,
+              hostRevision: recoveryContext.observation.revision ?? undefined,
+              hostInboxFrontier: recoveryContext.observation.inboxFrontier ?? undefined,
+              hostInboxCoverage: recoveryContext.observation.inboxCoverage,
             }),
         at: options.now?.() ?? Date.now(),
       })
-      if (!prepared.ok) return recoveryFailure(mapLedgerFailure(prepared.code, prepared.detail), context.review)
-      const expectedSource = context.review.sourceGrants[0]
+      if (!prepared.ok) return recoveryFailure(mapLedgerFailure(prepared.code, prepared.detail), recoveryContext.review)
+      const expectedSource = recoveryContext.review.sourceGrants[0]
       if (
         expectedSource === undefined ||
         prepared.value.sourceGrantID !== expectedSource.grantID ||
@@ -2938,18 +2938,18 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
             reason: "The source grant changed before the delegated challenge was issued; review it again.",
             detail: "source-changed",
           },
-          context.review,
+          recoveryContext.review,
           "the reviewed source grant changed",
         )
       }
-      const built = taskView(context.child, context.ledger)
+      const built = taskView(recoveryContext.child, recoveryContext.ledger)
       return {
         ok: true,
         challenge: prepared.value,
         task: "failure" in built ? null : built.view,
         capability: watchCapability(),
         controls: watchControls(null),
-        review: context.review,
+        review: recoveryContext.review,
         missingEvidence: null,
         failure: null,
       }
@@ -2989,62 +2989,62 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
       })
       if (!read.ok) return recoveryFailure(read.failure)
-      const context = read.value
-      if (!context.authorized || context.missingEvidence !== null || context.scope === null) {
+      const recoveryContext = read.value
+      if (!recoveryContext.authorized || recoveryContext.missingEvidence !== null || recoveryContext.scope === null) {
         return recoveryFailure(
           {
             code: "E_WATCH_INVALID_TRANSITION",
-            reason: `Delegated recovery is not ready: ${context.missingEvidence ?? "missing facts"}.`,
+            reason: `Delegated recovery is not ready: ${recoveryContext.missingEvidence ?? "missing facts"}.`,
           },
-          context.review,
-          context.missingEvidence,
+          recoveryContext.review,
+          recoveryContext.missingEvidence,
         )
       }
-      if (input.mode === "limited-correction" && context.observation === null) {
+      if (input.mode === "limited-correction" && recoveryContext.observation === null) {
         return recoveryFailure(
           unsupported("Limited correction needs a verified host observation adapter; none is wired."),
-          context.review,
+          recoveryContext.review,
           "a verified host observation adapter",
         )
       }
-      const confirmed = context.ledger.confirmDelegatedRecovery({
-        taskId: context.child.taskID,
+      const confirmed = recoveryContext.ledger.confirmDelegatedRecovery({
+        taskId: recoveryContext.child.taskID,
         callerSessionId: input.callerSessionID,
-        oldOwnerActivation: context.child.ownerActivation,
-        oldGeneration: context.child.generation,
+        oldOwnerActivation: recoveryContext.child.ownerActivation,
+        oldGeneration: recoveryContext.child.generation,
         expectedVersion: input.expectedVersion,
         expectedParentVersion: input.expectedParentVersion,
-        newOwnerActivation: context.parent.ownerActivation,
-        targetSessionId: context.child.targetSessionID,
-        directory: context.scope.directory,
-        peerScope: context.scope.peerScope,
+        newOwnerActivation: recoveryContext.parent.ownerActivation,
+        targetSessionId: recoveryContext.child.targetSessionID,
+        directory: recoveryContext.scope.directory,
+        peerScope: recoveryContext.scope.peerScope,
         mode: input.mode,
         intent: input.intent,
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
         challenge: challenge.value,
         termsDigest: termsDigest.value,
-        ...(context.observation === null
+        ...(recoveryContext.observation === null
           ? {}
           : {
-              hostContractVersion: context.observation.contractVersion ?? undefined,
-              hostBootID: context.observation.bootID ?? undefined,
-              hostIncarnation: context.observation.incarnation ?? undefined,
-              hostRevision: context.observation.revision ?? undefined,
-              hostInboxFrontier: context.observation.inboxFrontier ?? undefined,
-              hostInboxCoverage: context.observation.inboxCoverage,
+              hostContractVersion: recoveryContext.observation.contractVersion ?? undefined,
+              hostBootID: recoveryContext.observation.bootID ?? undefined,
+              hostIncarnation: recoveryContext.observation.incarnation ?? undefined,
+              hostRevision: recoveryContext.observation.revision ?? undefined,
+              hostInboxFrontier: recoveryContext.observation.inboxFrontier ?? undefined,
+              hostInboxCoverage: recoveryContext.observation.inboxCoverage,
             }),
         at: options.now?.() ?? Date.now(),
       })
-      if (!confirmed.ok) return recoveryFailure(mapLedgerFailure(confirmed.code, confirmed.detail), context.review)
+      if (!confirmed.ok) return recoveryFailure(mapLedgerFailure(confirmed.code, confirmed.detail), recoveryContext.review)
       notify()
-      const built = taskView(confirmed.value.task, context.ledger)
+      const built = taskView(confirmed.value.task, recoveryContext.ledger)
       return {
         ok: true,
         challenge: null,
         task: "failure" in built ? null : built.view,
         capability: watchCapability(),
         controls: watchControls(null),
-        review: context.review,
+        review: recoveryContext.review,
         missingEvidence: null,
         failure: null,
       }
@@ -3071,16 +3071,16 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
       })
       if (!read.ok) return recoveryFailure(read.failure)
-      const context = read.value
-      const built = context.authorized ? taskView(context.parent, context.ledger) : undefined
+      const recoveryContext = read.value
+      const built = recoveryContext.authorized ? taskView(recoveryContext.parent, recoveryContext.ledger) : undefined
       return {
         ok: true,
         challenge: null,
         task: built !== undefined && !("failure" in built) ? built.view : null,
         capability: watchCapability(),
         controls: watchControls(null),
-        review: context.review,
-        missingEvidence: context.missingEvidence,
+        review: recoveryContext.review,
+        missingEvidence: recoveryContext.missingEvidence,
         failure: null,
       }
     },
@@ -3111,53 +3111,53 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
       })
       if (!read.ok) return recoveryFailure(read.failure)
-      const context = read.value
-      if (!context.authorized || context.missingEvidence !== null || context.parentScope === null) {
+      const recoveryContext = read.value
+      if (!recoveryContext.authorized || recoveryContext.missingEvidence !== null || recoveryContext.parentScope === null) {
         return recoveryFailure(
           {
             code: "E_WATCH_INVALID_TRANSITION",
-            reason: `Parent cascade is not ready: ${context.missingEvidence ?? "missing facts"}.`,
+            reason: `Parent cascade is not ready: ${recoveryContext.missingEvidence ?? "missing facts"}.`,
           },
-          context.review,
-          context.missingEvidence,
+          recoveryContext.review,
+          recoveryContext.missingEvidence,
         )
       }
-      if (input.mode === "limited-correction" && context.observation === null) {
+      if (input.mode === "limited-correction" && recoveryContext.observation === null) {
         return recoveryFailure(
           unsupported("Limited correction needs a verified host observation adapter; none is wired."),
-          context.review,
+          recoveryContext.review,
           "a verified host observation adapter",
         )
       }
-      const prepared = context.ledger.prepareParentCascade({
-        parentTaskId: context.parent.taskID,
+      const prepared = recoveryContext.ledger.prepareParentCascade({
+        parentTaskId: recoveryContext.parent.taskID,
         callerSessionId: input.callerSessionID,
-        oldOwnerActivation: context.parent.ownerActivation,
-        oldGeneration: context.parent.generation,
+        oldOwnerActivation: recoveryContext.parent.ownerActivation,
+        oldGeneration: recoveryContext.parent.generation,
         expectedVersion: input.expectedVersion,
         newOwnerActivation: options.activationID,
-        targetSessionId: context.parent.targetSessionID,
-        directory: context.parentScope.directory,
-        peerScope: context.parentScope.peerScope,
+        targetSessionId: recoveryContext.parent.targetSessionID,
+        directory: recoveryContext.parentScope.directory,
+        peerScope: recoveryContext.parentScope.peerScope,
         mode: input.mode,
         intent: input.intent,
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
-        ...(context.observation === null
+        ...(recoveryContext.observation === null
           ? {}
           : {
-              hostContractVersion: context.observation.contractVersion ?? undefined,
-              hostBootID: context.observation.bootID ?? undefined,
-              hostIncarnation: context.observation.incarnation ?? undefined,
-              hostRevision: context.observation.revision ?? undefined,
-              hostInboxFrontier: context.observation.inboxFrontier ?? undefined,
-              hostInboxCoverage: context.observation.inboxCoverage,
+              hostContractVersion: recoveryContext.observation.contractVersion ?? undefined,
+              hostBootID: recoveryContext.observation.bootID ?? undefined,
+              hostIncarnation: recoveryContext.observation.incarnation ?? undefined,
+              hostRevision: recoveryContext.observation.revision ?? undefined,
+              hostInboxFrontier: recoveryContext.observation.inboxFrontier ?? undefined,
+              hostInboxCoverage: recoveryContext.observation.inboxCoverage,
             }),
         at: options.now?.() ?? Date.now(),
       })
-      if (!prepared.ok) return recoveryFailure(mapLedgerFailure(prepared.code, prepared.detail), context.review)
+      if (!prepared.ok) return recoveryFailure(mapLedgerFailure(prepared.code, prepared.detail), recoveryContext.review)
       if (
-        !sameCascadeChildViews(context.review.children, prepared.value.children) ||
-        !sameCascadeSourceViews(context.review.sourceGrants, prepared.value.sourceGrants)
+        !sameCascadeChildViews(recoveryContext.review.children, prepared.value.children) ||
+        !sameCascadeSourceViews(recoveryContext.review.sourceGrants, prepared.value.sourceGrants)
       ) {
         return recoveryFailure(
           {
@@ -3165,18 +3165,18 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
             reason: "The reviewed child/source set changed before the cascade challenge was issued; review it again.",
             detail: "set-changed",
           },
-          context.review,
+          recoveryContext.review,
           "the reviewed child/source set changed",
         )
       }
-      const built = taskView(context.parent, context.ledger)
+      const built = taskView(recoveryContext.parent, recoveryContext.ledger)
       return {
         ok: true,
         challenge: prepared.value,
         task: "failure" in built ? null : built.view,
         capability: watchCapability(),
         controls: watchControls(null),
-        review: context.review,
+        review: recoveryContext.review,
         missingEvidence: null,
         failure: null,
       }
@@ -3212,61 +3212,61 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
       })
       if (!read.ok) return recoveryFailure(read.failure)
-      const context = read.value
-      if (!context.authorized || context.missingEvidence !== null || context.parentScope === null) {
+      const recoveryContext = read.value
+      if (!recoveryContext.authorized || recoveryContext.missingEvidence !== null || recoveryContext.parentScope === null) {
         return recoveryFailure(
           {
             code: "E_WATCH_INVALID_TRANSITION",
-            reason: `Parent cascade is not ready: ${context.missingEvidence ?? "missing facts"}.`,
+            reason: `Parent cascade is not ready: ${recoveryContext.missingEvidence ?? "missing facts"}.`,
           },
-          context.review,
-          context.missingEvidence,
+          recoveryContext.review,
+          recoveryContext.missingEvidence,
         )
       }
-      if (input.mode === "limited-correction" && context.observation === null) {
+      if (input.mode === "limited-correction" && recoveryContext.observation === null) {
         return recoveryFailure(
           unsupported("Limited correction needs a verified host observation adapter; none is wired."),
-          context.review,
+          recoveryContext.review,
           "a verified host observation adapter",
         )
       }
-      const confirmed = context.ledger.confirmParentCascade({
-        parentTaskId: context.parent.taskID,
+      const confirmed = recoveryContext.ledger.confirmParentCascade({
+        parentTaskId: recoveryContext.parent.taskID,
         callerSessionId: input.callerSessionID,
-        oldOwnerActivation: context.parent.ownerActivation,
-        oldGeneration: context.parent.generation,
+        oldOwnerActivation: recoveryContext.parent.ownerActivation,
+        oldGeneration: recoveryContext.parent.generation,
         expectedVersion: input.expectedVersion,
         newOwnerActivation: options.activationID,
-        targetSessionId: context.parent.targetSessionID,
-        directory: context.parentScope.directory,
-        peerScope: context.parentScope.peerScope,
+        targetSessionId: recoveryContext.parent.targetSessionID,
+        directory: recoveryContext.parentScope.directory,
+        peerScope: recoveryContext.parentScope.peerScope,
         mode: input.mode,
         intent: input.intent,
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
         challenge: challenge.value,
         termsDigest: termsDigest.value,
-        ...(context.observation === null
+        ...(recoveryContext.observation === null
           ? {}
           : {
-              hostContractVersion: context.observation.contractVersion ?? undefined,
-              hostBootID: context.observation.bootID ?? undefined,
-              hostIncarnation: context.observation.incarnation ?? undefined,
-              hostRevision: context.observation.revision ?? undefined,
-              hostInboxFrontier: context.observation.inboxFrontier ?? undefined,
-              hostInboxCoverage: context.observation.inboxCoverage,
+              hostContractVersion: recoveryContext.observation.contractVersion ?? undefined,
+              hostBootID: recoveryContext.observation.bootID ?? undefined,
+              hostIncarnation: recoveryContext.observation.incarnation ?? undefined,
+              hostRevision: recoveryContext.observation.revision ?? undefined,
+              hostInboxFrontier: recoveryContext.observation.inboxFrontier ?? undefined,
+              hostInboxCoverage: recoveryContext.observation.inboxCoverage,
             }),
         at: options.now?.() ?? Date.now(),
       })
-      if (!confirmed.ok) return recoveryFailure(mapLedgerFailure(confirmed.code, confirmed.detail), context.review)
+      if (!confirmed.ok) return recoveryFailure(mapLedgerFailure(confirmed.code, confirmed.detail), recoveryContext.review)
       notify()
-      const built = taskView(confirmed.value.parent, context.ledger)
+      const built = taskView(confirmed.value.parent, recoveryContext.ledger)
       return {
         ok: true,
         challenge: null,
         task: "failure" in built ? null : built.view,
         capability: watchCapability(),
         controls: watchControls(null),
-        review: context.review,
+        review: recoveryContext.review,
         missingEvidence: null,
         failure: null,
       }
