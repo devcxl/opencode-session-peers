@@ -1525,7 +1525,7 @@ export function prepareParentCascade(
   input: ParentCascadePrepareInput,
 ): ParentCascadeChallengeRecord {
   const validation = readCascadePrepare(host, input)
-  const fence = readFence(input, validation.mode, "transfer-only")
+  const fence = readFence(input, validation.mode, input.intent)
   const children = validation.children
   const grants = validation.grants
   const termsDigest = parentCascadeTermsDigest({
@@ -1538,7 +1538,7 @@ export function prepareParentCascade(
     directory: input.directory,
     peerScope: input.peerScope,
     mode: validation.mode,
-    intent: "transfer-only",
+    intent: input.intent,
     deployment: input.deployment ?? null,
     parentStopClosedAt: validation.stop.closed_at!,
     children: children.map(childSnapshot),
@@ -1558,7 +1558,7 @@ export function prepareParentCascade(
         scope_peer_scope, mode, intent, deployment_statement, terms_digest, review_summary,
         host_contract_version, host_boot_id, host_incarnation, host_revision, host_inbox_frontier,
         host_inbox_ordinal, host_inbox_coverage, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       challenge,
@@ -1572,6 +1572,7 @@ export function prepareParentCascade(
       input.directory,
       input.peerScope,
       validation.mode,
+      input.intent,
       input.deployment ?? null,
       termsDigest,
       WATCH_PARENT_CASCADE_TERMS,
@@ -1631,7 +1632,7 @@ export function prepareParentCascade(
     directory: input.directory,
     peerScope: input.peerScope,
     mode: validation.mode,
-    intent: "transfer-only",
+    intent: input.intent,
     ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
     termsDigest,
     reviewSummary: WATCH_PARENT_CASCADE_TERMS,
@@ -1669,9 +1670,6 @@ export function confirmParentCascade(
   const validation = readCascadePrepare(host, input)
   const mode = readMode(row.mode)
   const intent = readIntent(row.intent)
-  if (intent !== "transfer-only") {
-    throw new LedgerRecoveryFailure("recovery_evidence_missing", "resume-monitoring is not available")
-  }
   if (
     row.parent_task_id !== validation.parent.task_id ||
     row.caller_session_id !== validation.caller ||
@@ -1688,7 +1686,7 @@ export function confirmParentCascade(
   ) {
     throw new LedgerRecoveryFailure("grant_expired", "the parent cascade challenge does not match this request")
   }
-  const fence = readFence(input, mode, "transfer-only")
+  const fence = readFence(input, mode, intent)
   if (!sameFence(hostFenceFromRow(row), fence)) {
     throw new LedgerRecoveryFailure("not_granted", "the host observation fence changed")
   }
@@ -1704,7 +1702,7 @@ export function confirmParentCascade(
     directory: input.directory,
     peerScope: input.peerScope,
     mode,
-    intent: "transfer-only",
+    intent,
     deployment: input.deployment ?? null,
     parentStopClosedAt: validation.stop.closed_at!,
     children: children.map(childSnapshot),
@@ -1792,22 +1790,41 @@ export function confirmParentCascade(
   }
   const newParentGeneration = validation.parent.generation + 1
   const newParentVersion = validation.parent.version + 1
-  const parentUpdate = host.db
-    .query(
-      `UPDATE watch_tasks SET owner_activation = ?, generation = ?, version = ?, mode = ?, updated_at = ?
-       WHERE task_id = ? AND owner_activation = ? AND generation = ? AND version = ?`,
-    )
-    .run(
-      input.newOwnerActivation,
-      newParentGeneration,
-      newParentVersion,
-      mode,
-      input.at,
-      validation.parent.task_id,
-      validation.parent.owner_activation,
-      validation.parent.generation,
-      validation.parent.version,
-    )
+  const parentUpdate = intent === "resume-monitoring"
+    ? host.db
+        .query(
+          `UPDATE watch_tasks
+              SET watch_state = 'active', owner_activation = ?, generation = ?, version = ?, mode = ?, updated_at = ?
+            WHERE task_id = ? AND watch_state = ? AND owner_activation = ? AND generation = ? AND version = ?`,
+        )
+        .run(
+          input.newOwnerActivation,
+          newParentGeneration,
+          newParentVersion,
+          mode,
+          input.at,
+          validation.parent.task_id,
+          validation.parent.watch_state,
+          validation.parent.owner_activation,
+          validation.parent.generation,
+          validation.parent.version,
+        )
+    : host.db
+        .query(
+          `UPDATE watch_tasks SET owner_activation = ?, generation = ?, version = ?, mode = ?, updated_at = ?
+           WHERE task_id = ? AND owner_activation = ? AND generation = ? AND version = ?`,
+        )
+        .run(
+          input.newOwnerActivation,
+          newParentGeneration,
+          newParentVersion,
+          mode,
+          input.at,
+          validation.parent.task_id,
+          validation.parent.owner_activation,
+          validation.parent.generation,
+          validation.parent.version,
+        )
   if (parentUpdate.changes !== 1) {
     throw new LedgerRecoveryFailure("stale_version", "the parent task changed during the cascade")
   }
@@ -1841,7 +1858,7 @@ export function confirmParentCascade(
         host_inbox_ordinal, host_inbox_coverage,
         old_parent_grant_id, old_parent_grant_version, new_parent_grant_id, new_parent_grant_version,
         challenge_ref, confirmed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       cascadeID,
@@ -1857,6 +1874,7 @@ export function confirmParentCascade(
       input.directory,
       input.peerScope,
       mode,
+      intent,
       input.deployment ?? null,
       currentTerms,
       validation.stop.closed_at,
@@ -2090,12 +2108,6 @@ function readCascadePrepare(
   if (!mode.ok) throw new LedgerRecoveryFailure("invalid_input", mode.reason)
   const intent = readRecoveryIntent(input.intent)
   if (!intent.ok) throw new LedgerRecoveryFailure("invalid_input", intent.reason)
-  if (intent.value === "resume-monitoring") {
-    throw new LedgerRecoveryFailure(
-      "recovery_evidence_missing",
-      "resume-monitoring needs the verified new observation baseline and is not available",
-    )
-  }
   requirePositive(input.oldGeneration, "oldGeneration")
   requirePositive(input.expectedVersion, "expectedVersion")
   requireTimestamp(input.at, "at")
@@ -2129,8 +2141,13 @@ function readCascadePrepare(
     throw new LedgerRecoveryFailure("invalid_transition", "only an active or paused parent can be transferred")
   }
   if (newOwner === parent.owner_activation) {
-    throw new LedgerRecoveryFailure("invalid_input", "the parent's new owner must differ from its old owner")
+    // Same-activation parent resume is the only same-owner path and needs a
+    // real pause. Same-owner active resume/transfer are refused.
+    if (intent.value !== "resume-monitoring" || parent.watch_state !== "paused") {
+      throw new LedgerRecoveryFailure("invalid_input", "the parent's new owner must differ from its old owner")
+    }
   }
+  if (intent.value === "resume-monitoring") requireNoOpenReportedWait(host, parentID)
   const stop = stopRow(host.db, parentID, parent.generation, parent.owner_activation)
   if (stop === null || stop.state !== "quiesced" || stop.closed_at === null) {
     throw new LedgerRecoveryFailure("not_claimable", "the parent executor has no closed quiescence record")

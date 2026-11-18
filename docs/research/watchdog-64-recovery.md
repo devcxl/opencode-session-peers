@@ -9,7 +9,7 @@ challenge/confirm/terms/audit rows for all three branches. S3b adds the sole
 ordinary baseline/confirm transaction for resume: same-activation resume is
 paused-only, while cross-owner active/paused resume keeps the existing full
 baseline rules. S4a1 adds schema 14 and the delegated child-rebind resume;
-parent-cascade resume remains unsupported. Production wires the recovery
+parent-cascade resume is implemented by S4b. Production wires the recovery
 evidence port in `src/index.ts`, but `VERIFIED_OBSERVATION_TUPLES` is empty, so
 no verified observation port is available and production limited/resume
 remains unavailable. The model-facing `resume`/`transfer` operations
@@ -369,8 +369,9 @@ compare the persisted fence, including the ordinal.
   extra queue; normal sampling/reporting starts the new generation from unknown.
 
 Production still has no verified evidence tuple, so this transaction is
-reachable only through the internal service test seam today. Delegated/cascade
-resume and all parent-cascade/child-cascade resume paths remain unsupported.
+reachable only through the internal service test seam today. Ordinary,
+delegated child-rebind and parent-cascade resume are implemented, but child
+tasks still never resume through a parent cascade.
 
 ### Static observation wiring gate
 
@@ -436,19 +437,59 @@ reviewed watch state + owner/generation/version) in the immediate transaction;
 parent/source/siblings and budget/episode/timing rows are untouched. The typed
 `watchRecoveryRpc` child-rebind tracer exercises real pause -> S2 collector ->
 prepare/confirm and checks the child audit ordinal, parent stability and no
-send. Parent-cascade resume is still refused by the service and ledger.
+send. Parent-cascade resume is implemented by S4b below.
 
-Targeted S4a1 verification: `watch-delegated-recovery-ledger` 34 pass,
+Targeted verification before S4b: **151 pass / 925 expectations across 9
+files**; the full recovery set passed **246 / 0 / 1,283**. The schema fixture
+checks a true 13→14 copy with legacy NULL, canonical FKs, a refused unmanaged
+index, refused same-name/wrong-shape guards on schema 13 and cold schema 14, a
+repaired legitimately missing schema-13 guard, and changed-identity/pragma-read
+failures that restore schema 13, history and foreign-key enforcement.
+
+## Parent-cascade resume (S4b)
+
+Parent-cascade `resume-monitoring` reuses the sole full-snapshot cascade
+transaction rather than a parent-only shortcut. Prepare persists the complete
+child/source-grant snapshot; confirm re-reads the current parent, every source
+grant and every child in the immediate transaction, rechecks scope/one-hop,
+closed quiescence, attempts and unresolved sessions, then explicitly revokes
+the reviewed source and derived grants. Non-terminal children become `paused`
+with version +1 while owner/generation stay unchanged; terminal children keep
+their state and version. The parent then CASes on the reviewed old watch state,
+advances generation/version +1 and becomes `active` under the new owner. Task
+budget, episodes and timing rows are never refunded or reset. A zero-row CAS
+rolls the whole transaction back without consuming the challenge.
+
+Same-owner resume is explicit and paused-only; same-owner active resume and
+same-owner transfer are refused, while cross-owner active/paused resume keeps
+the full baseline. Alert resume needs the fresh parent host fence and cleared
+parent reported waits but no deployment or new parent grant: the old parent
+grant is revoked. Limited resume requires the single-host declaration and signs
+a new canonical parent correction grant for the new generation without
+inheriting the old one. Children are never resumed, no child baseline is
+substituted, and a parent cascade never grants a new delegated source by
+itself; that remains a separate controlled delegation grant.
+
+Service root closure uses a dedicated parent readiness check: the parent's own
+paused root plus every reviewed child's own paused root must be current,
+relations-known and closed/quiesced with no held task operation; unknown or
+foreign roots, held operations and closing refuse. After a successful confirm,
+the exact returned child snapshot installs an in-memory scoped retirement
+`{parentID,parentOwnerActivation,parentGeneration}` on each matching child root.
+It is not a root deletion: the child root and child participant stay, the rule
+that only the root task's own binding change deletes a root is unchanged, and
+child-origin operations remain fenced. Parent-origin operations skip only that
+child root while the parent still has the committed active binding. A new or
+retried child stop clears the marker; an absent/mismatched root after commit is
+left fenced rather than fabricated or rolled back.
+
+Targeted S4b verification: `watch-delegated-recovery-ledger` 40 pass,
 `watch-recovery-branch-service` 5, `watch-recovery-entry` 3,
-`watch-recovery-rpc` 4, `watch-task-stop` 7, `watch-lifecycle` 17,
+`watch-recovery-rpc` 4, `watch-task-stop` 8, `watch-lifecycle` 17,
 `watch-correction-ledger` 35, `watch-recovery-ledger` 27 and
-`watch-recovery-service` 19: **151 pass / 925 expectations across 9 files**;
+`watch-recovery-service` 19: **158 pass / 979 expectations across 9 files**;
 the full recovery set (19 files including TUI/RPC/observer/flow) passed
-**246 / 0 / 1,283**. `tsc --noEmit` and `git diff --check` clean. The schema fixture checks a true
-13→14 copy with legacy NULL, canonical FKs, a refused unmanaged index, refused
-same-name/wrong-shape guards on schema 13 and cold schema 14, a repaired
-legitimately missing schema-13 guard, and changed-identity/pragma-read failures
-that restore schema 13, history and foreign-key enforcement. This is
+**252 / 0 / 1,315**. `tsc --noEmit` and `git diff --check` clean. This is
 plugin-side evidence, not production/real-host acceptance.
 
 The parent integrated S4a1 plus the post-disable PRAGMA failure fix and ran
@@ -473,7 +514,7 @@ expectations across 93 files**, followed by a clean `tsc --noEmit` and
 `git diff --check`. The existing OpenTUI `TerminalConsoleCache` listener warning
 was still emitted; it is not a real-host acceptance result. W2 separately passed
 178 real-host checks (see the host-capability document). Parent-cascade resume
-remains unsupported and the production observation tuple list remains empty.
+was added later by S4b; the production observation tuple list remains empty.
 
 ## Fresh recovery evidence (S2)
 
@@ -506,7 +547,8 @@ the scope version two-read check, rechecks owner/generation/task/source/child
 sets and closing after awaits, and keeps the nonce private to prepare. Without a
 production evidence port, production limited/resume stay unavailable; S3b
 opens ordinary resume and S4a1 opens child-rebind resume only through the
-internal test seam, while parent-cascade resume remains unsupported.
+internal test seam, and S4b opens parent-cascade resume only through that same
+seam.
 
 ### Parent-integrated S2 checkpoint
 
@@ -561,8 +603,8 @@ and deliberate fail-closed fixture warnings remain.
 
 These are plugin-side and fake-host composition checks, not production
 resume, real-host recovery or independent two-axis review acceptance.
-Delegated/cascade resume and runtime whitelist changes remain out of this
-checkpoint.
+Delegated/cascade resume and runtime whitelist changes were out of that
+historical checkpoint.
 
 ## Tests
 
@@ -654,7 +696,7 @@ Bun 1.4.4, real SQLite:
   old idle facts before transfer; after transfer they are gone, the late old
   sample cannot seed the new owner, and the new binding starts unknown; a
   paused transfer is not sampled and has no ready observation.
-- `test/watch-delegated-recovery-ledger.test.ts`: 19 pass — fully quiesced
+- `test/watch-delegated-recovery-ledger.test.ts`: 40 pass — fully quiesced
   parent cascade revokes source/derived grants, pauses non-terminal unchanged
   children and keeps budget/window; alert cascade also revokes an old parent
   correction grant while limited signs a canonical new one; source-only parent
@@ -688,16 +730,16 @@ Bun 1.4.4, real SQLite:
 
 ## Next slice plan
 
-1. S3b owns the ordinary baseline/confirm transaction and S4a1 owns the
-   child-rebind resume. Production still has no verified evidence adapter/runtime
-   tuple, so production resume remains unavailable until that lane is wired;
-   parent-cascade resume remains unsupported.
+1. S3b owns the ordinary baseline/confirm transaction, S4a1 the child-rebind
+   resume and S4b the parent-cascade resume. Production still has no verified
+   evidence adapter/runtime tuple, so production resume remains unavailable
+   until that lane is wired.
 2. The recovery TUI consumes the stable branch contract; the raw nonce is never
    a view field and cascade goals stay null. Production evidence wiring and
    verified runtime capability remain separate from the backend transaction.
 3. Real-host/full-suite/two-axis acceptance stays with the parent.
 
 Not implemented/verified: a production verified host observation adapter/runtime
-tuple, production resume enablement, parent-cascade resume, real-host
-multiprocess/fault/full recovery acceptance. No model
+tuple, production resume enablement, real-host multiprocess/fault/full
+recovery acceptance. No model
 force/clear-unknown path is exposed; `resume`/`transfer` remain unavailable.

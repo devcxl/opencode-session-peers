@@ -509,6 +509,12 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     readonly rootGeneration: number
     readonly participants: Map<string, ServiceFenceParticipant>
     relations: "known" | "unknown"
+    /** A committed parent cascade retires only this derived parent association. */
+    cascadeRetirement?: {
+      readonly parentID: string
+      readonly parentOwnerActivation: string
+      readonly parentGeneration: number
+    }
   }
   const taskServiceFences = new Map<string, ServiceRootFence>()
   const trackTaskOperation = <T>(taskIDs: readonly string[], promise: Promise<T>): Promise<T> => {
@@ -547,12 +553,31 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     for (const child of children.value) ids.add(child.task.taskID)
     return { ok: true, ids: [...ids] }
   }
-  const isTaskServiceFenced = (related: RelatedTasks): boolean => {
+  const isTaskServiceFenced = (related: RelatedTasks, originTaskID?: string): boolean => {
     if (!related.ok) return true
     const current = ensure()
-    if (current.ledger === undefined) return true
+    const ledger = current.ledger
+    if (ledger === undefined) return true
+    let originTask: WatchTaskRecord | null | undefined
+    const committedParent = (root: ServiceRootFence): boolean => {
+      if (originTaskID === undefined) return false
+      const retirement = root.cascadeRetirement
+      if (retirement === undefined || retirement.parentID !== originTaskID) return false
+      if (root.rootTaskID === originTaskID || root.relations !== "known") return false
+      if (originTask === undefined) {
+        const facts = ledger.recoveryFacts(originTaskID)
+        originTask = facts.ok ? facts.value.task : null
+      }
+      return (
+        originTask !== null &&
+        originTask !== undefined &&
+        originTask.watchState === "active" &&
+        originTask.ownerActivation === retirement.parentOwnerActivation &&
+        originTask.generation === retirement.parentGeneration
+      )
+    }
     for (const root of [...taskServiceFences.values()]) {
-      const facts = current.ledger.recoveryFacts(root.rootTaskID)
+      const facts = ledger.recoveryFacts(root.rootTaskID)
       if (!facts.ok) {
         // A root read failure is unknown; never treat it as unfenced.
         return true
@@ -569,9 +594,96 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         // Without complete relations we cannot prove the query task is foreign.
         return true
       }
-      if (related.ids.some((taskID) => root.participants.has(taskID))) return true
+      if (!related.ids.some((taskID) => root.participants.has(taskID))) continue
+      // Only an exact committed cascade may retire the derived parent
+      // association of that child's own root for parent-origin operations.
+      if (committedParent(root)) continue
+      return true
     }
     return false
+  }
+  /**
+   * The parent cascade needs the parent's own pause root plus every reviewed
+   * child's own pause root, all current and closed/quiesced. It never accepts
+   * an unknown relation, a foreign root touching this set, or a held task
+   * operation. A fresh instance with no in-memory roots still relies on the
+   * ledger stop proofs read inside the transaction.
+   */
+  const isDelegatedParentCascadeReady = (parentID: string): boolean => {
+    if (closing || closed) return false
+    const related = relatedTaskIDs(parentID)
+    if (!related.ok || related.ids.length === 0) return false
+    const current = ensure()
+    if (current.ledger === undefined) return false
+    const relatedSet = new Set(related.ids)
+    for (const id of related.ids) {
+      if ((taskOperationRuns.get(id)?.size ?? 0) > 0) return false
+    }
+    let ownParent: ServiceRootFence | undefined
+    const ownChildren = new Map<string, ServiceRootFence>()
+    for (const root of [...taskServiceFences.values()]) {
+      const facts = current.ledger.recoveryFacts(root.rootTaskID)
+      if (!facts.ok) return false
+      if (
+        facts.value.task.ownerActivation !== root.rootOwnerActivation ||
+        facts.value.task.generation !== root.rootGeneration
+      ) {
+        taskServiceFences.delete(root.rootTaskID)
+        continue
+      }
+      if (root.relations === "unknown") return false
+      if (root.rootTaskID === parentID) {
+        if (!root.participants.has(parentID)) return false
+        for (const id of related.ids) {
+          if (!root.participants.has(id)) return false
+        }
+        ownParent = root
+        continue
+      }
+      if (![...related.ids].some((id) => root.participants.has(id))) continue
+      if (!relatedSet.has(root.rootTaskID)) return false
+      if (!root.participants.has(root.rootTaskID) || !root.participants.has(parentID)) return false
+      if (ownChildren.has(root.rootTaskID)) return false
+      ownChildren.set(root.rootTaskID, root)
+    }
+    for (const root of ownParent === undefined ? [...ownChildren.values()] : [ownParent, ...ownChildren.values()]) {
+      const facts = current.ledger.recoveryFacts(root.rootTaskID)
+      if (!facts.ok) return false
+      if (
+        facts.value.stop.state !== "quiesced" ||
+        facts.value.stop.closedAt === null ||
+        facts.value.stop.ownerActivation !== root.rootOwnerActivation ||
+        facts.value.stop.generation !== root.rootGeneration
+      ) {
+        return false
+      }
+    }
+    return true
+  }
+  /**
+   * Runs only after a committed cascade returned the exact child snapshot.
+   * It marks a child's own root so parent-origin checks may ignore that root's
+   * derived parent association. The root and the child participant stay; a new
+   * or retried child fence clears the marker. An absent or mismatched root is
+   * left fenced (no rollback, no fabricated proof).
+   */
+  const retireCascadeChildRoots = (
+    parent: WatchTaskRecord,
+    children: readonly WatchTaskRecord[],
+  ): void => {
+    if (parent.watchState !== "active") return
+    for (const child of children) {
+      const root = taskServiceFences.get(child.taskID)
+      if (root === undefined) continue
+      if (root.rootTaskID !== child.taskID || root.relations !== "known") continue
+      if (root.rootOwnerActivation !== child.ownerActivation || root.rootGeneration !== child.generation) continue
+      if (!root.participants.has(parent.taskID)) continue
+      root.cascadeRetirement = {
+        parentID: parent.taskID,
+        parentOwnerActivation: parent.ownerActivation,
+        parentGeneration: parent.generation,
+      }
+    }
   }
   /**
    * Ordinary resume is the only mutation allowed through a still-current pause
@@ -3196,13 +3308,6 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
 
     async prepareParentCascade(input) {
       if (closing) return recoveryFailure(closingFailure())
-      if (input.intent === "resume-monitoring") {
-        return recoveryFailure(
-          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
-          null,
-          "a verified new observation baseline",
-        )
-      }
       const parentID = readIdentifier(input.parentTaskID, "parentTaskID")
       if (!parentID.ok) return recoveryFailure(invalid(parentID.reason))
       if (input.deployment !== undefined && input.mode !== "limited-correction") {
@@ -3231,13 +3336,16 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           recoveryContext.missingEvidence,
         )
       }
-      if (input.mode === "limited-correction" && recoveryContext.evidence?.kind !== "stable") {
+      if (
+        (input.mode === "limited-correction" || input.intent === "resume-monitoring") &&
+        recoveryContext.evidence?.kind !== "stable"
+      ) {
         const reason =
           recoveryContext.evidence?.kind === "missing"
             ? recoveryContext.evidence.reason
             : "fresh typed evidence is unavailable"
         return recoveryFailure(
-          unsupported(`Limited correction needs verified fresh evidence; ${reason}.`),
+          unsupported(`Recovery needs verified fresh evidence; ${reason}.`),
           recoveryContext.review,
           reason,
         )
@@ -3298,13 +3406,6 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
 
     async confirmParentCascade(input) {
       if (closing) return recoveryFailure(closingFailure())
-      if (input.intent === "resume-monitoring") {
-        return recoveryFailure(
-          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
-          null,
-          "a verified new observation baseline",
-        )
-      }
       const parentID = readIdentifier(input.parentTaskID, "parentTaskID")
       if (!parentID.ok) return recoveryFailure(invalid(parentID.reason))
       const challenge = readIdentifier(input.challenge, "challenge")
@@ -3337,13 +3438,16 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           recoveryContext.missingEvidence,
         )
       }
-      if (input.mode === "limited-correction" && recoveryContext.evidence?.kind !== "stable") {
+      if (
+        (input.mode === "limited-correction" || input.intent === "resume-monitoring") &&
+        recoveryContext.evidence?.kind !== "stable"
+      ) {
         const reason =
           recoveryContext.evidence?.kind === "missing"
             ? recoveryContext.evidence.reason
             : "fresh typed evidence is unavailable"
         return recoveryFailure(
-          unsupported(`Limited correction needs verified fresh evidence; ${reason}.`),
+          unsupported(`Recovery needs verified fresh evidence; ${reason}.`),
           recoveryContext.review,
           reason,
         )
@@ -3377,6 +3481,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         at: options.now?.() ?? Date.now(),
       })
       if (!confirmed.ok) return recoveryFailure(mapLedgerFailure(confirmed.code, confirmed.detail), recoveryContext.review)
+      retireCascadeChildRoots(confirmed.value.parent, confirmed.value.children)
       notify()
       const built = taskView(confirmed.value.parent, recoveryContext.ledger)
       return {
@@ -3476,6 +3581,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           relations: "unknown",
         }
       }
+      // A new or retried pause duty invalidates an older cascade retirement.
+      delete root.cascadeRetirement
       // Same-root retry merges participants; it never drops a previous duty.
       root.participants.set(input.taskID, {
         ownerActivation: input.ownerActivation,
@@ -3559,19 +3666,19 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
   return {
     ...application,
     delegate: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
+      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID), input.parentTaskID)) {
         return Promise.resolve(failureOutcome(unsupported("A task stop is fencing this parent; no delegation was accepted.")))
       }
       return track(trackTaskOperation([input.parentTaskID], application.delegate(input)))
     },
     prepareDelegationGrant: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
+      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID), input.parentTaskID)) {
         return Promise.resolve(delegationGrantFailure(unsupported("A task stop is fencing this parent; no grant was prepared.")))
       }
       return track(trackTaskOperation([input.parentTaskID], application.prepareDelegationGrant(input)))
     },
     confirmDelegationGrant: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
+      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID), input.parentTaskID)) {
         return Promise.resolve(delegationGrantFailure(unsupported("A task stop is fencing this parent; no grant was confirmed.")))
       }
       return track(trackTaskOperation([input.parentTaskID], application.confirmDelegationGrant(input)))
@@ -3585,7 +3692,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       const fenced =
         input.intent === "resume-monitoring"
           ? !isTaskServiceFenceResumeReady(input.taskID)
-          : isTaskServiceFenced(relatedTaskIDs(input.taskID))
+          : isTaskServiceFenced(relatedTaskIDs(input.taskID), input.taskID)
       if (fenced) {
         return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this task; no recovery was prepared.")))
       }
@@ -3596,7 +3703,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       const fenced =
         input.intent === "resume-monitoring"
           ? !isTaskServiceFenceResumeReady(input.taskID)
-          : isTaskServiceFenced(relatedTaskIDs(input.taskID))
+          : isTaskServiceFenced(relatedTaskIDs(input.taskID), input.taskID)
       if (fenced) {
         return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this task; no recovery was confirmed.")))
       }
@@ -3619,25 +3726,25 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     },
     viewParentCascade: (input) => track(application.viewParentCascade(input)),
     prepareParentCascade: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
+      if (!isDelegatedParentCascadeReady(input.parentTaskID)) {
         return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this parent; no cascade was prepared.")))
       }
       return track(trackTaskOperation([input.parentTaskID], application.prepareParentCascade(input)))
     },
     confirmParentCascade: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
+      if (!isDelegatedParentCascadeReady(input.parentTaskID)) {
         return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this parent; no cascade was confirmed.")))
       }
       return track(trackTaskOperation([input.parentTaskID], application.confirmParentCascade(input)))
     },
     prepareGrant: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
+      if (isTaskServiceFenced(relatedTaskIDs(input.taskID), input.taskID)) {
         return grantFailure(unsupported("A task stop is fencing this task; no correction grant was prepared."))
       }
       return application.prepareGrant(input)
     },
     confirmGrant: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
+      if (isTaskServiceFenced(relatedTaskIDs(input.taskID), input.taskID)) {
         return grantFailure(unsupported("A task stop is fencing this task; no correction grant was confirmed."))
       }
       return application.confirmGrant(input)

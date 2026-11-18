@@ -1784,16 +1784,18 @@ describeStop("one-task pause/drain", () => {
       expect(afterA).toMatchObject({ ok: false, challenge: null })
       expect(afterA.failure?.reason ?? "").not.toContain("fencing")
 
-      // B's live root still pins the parent in appA.
-      expect(
-        await appA.prepareParentCascade({
-          callerSessionID: parentSession,
-          parentTaskID: parentRecord.value.taskID,
-          expectedVersion: newParent.value.version,
-          mode: "alert",
-          intent: "transfer-only",
-        }),
-      ).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_UNSUPPORTED" } })
+      // Parent readiness now allows the child's own paused root; the ledger
+      // still refuses because that child has no closed proof for its new binding.
+      const cascadeAttempt = await appA.prepareParentCascade({
+        callerSessionID: parentSession,
+        parentTaskID: parentRecord.value.taskID,
+        expectedVersion: newParent.value.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(cascadeAttempt.ok).toBe(false)
+      expect(cascadeAttempt.failure?.reason ?? "").not.toContain("fencing")
+      expect(cascadeAttempt.failure?.code).toBe("E_WATCH_INVALID_TRANSITION")
 
       // A parent's own root blocks child B even though B's root is the only child root left.
       expect(
@@ -1816,6 +1818,417 @@ describeStop("one-task pause/drain", () => {
       expect(childBWithParent.failure?.reason ?? "").toContain("fencing")
     } finally {
       appA.dispose()
+      ledger.close()
+    }
+  })
+
+  test("a paused parent cascade resumes and releases its new parent binding", async () => {
+    const state = mkdtempSync(join(tmpdir(), "session-peers-parent-cascade-resume-"))
+    scratch.push(state)
+    const parentSession = "ses_cascade_parent"
+    const childASession = "ses_cascade_child_a"
+    const childBSession = "ses_cascade_child_b"
+    const host = fakeHost({
+      sessions: [
+        { id: parentSession },
+        { id: childASession, parentID: parentSession },
+        { id: childBSession, parentID: parentSession },
+      ],
+      caller: parentSession,
+    })
+    const ports = createHost(host.context)
+    const directory = ports.location.directory
+    const path = join(state, "watch-ledger.sqlite3")
+    let observer: ReturnType<typeof createWatchObserver> | undefined
+    let coordinator: TaskStopCoordinator | undefined
+    const observation = (sessionID: string): SessionObservationEvidence => ({
+      kind: "available",
+      contractVersion: 1,
+      boot: "boot-parent",
+      incarnation: "inc-parent",
+      observedAt: ports.scheduler.now(),
+      location: { directory },
+      sessionID,
+      execution: {
+        state: "idle",
+        claimed: false,
+        lastBusyAt: ports.scheduler.now(),
+        lastIdleAt: ports.scheduler.now(),
+        outcome: "succeeded",
+      },
+      forms: [],
+      retry: null,
+      inbox: { cursor: 1, ordinal: 4, items: [] },
+      cursor: { revision: 1, inbox: 1 },
+      coverage: { execution: "exact", forms: "exact", retry: "exact", inbox: "exact" },
+    })
+    const evidenceSource = {
+      observation: {
+        async read(sessionID: string) { return observation(sessionID) },
+        diagnostics: () => ({ pending: 0, active: 0, opens: 0, closes: 0, quarantined: null }),
+      } as SessionObservationPort,
+      permissions: { async list() { return [] } } as PermissionLookup,
+      asks: {
+        async list() { return [] },
+        async read() { return undefined },
+        async write() {},
+        async remove() {},
+      } as RecordStore<AskRecord>,
+      replies: {
+        async list() { return [] },
+        async read() { return undefined },
+        async write() {},
+        async remove() {},
+      } as RecordStore<ReplyRecord>,
+    }
+    const app = createWatchApplication({
+      ledgerPath: path,
+      activationID: "activation-a",
+      runtime: { appName: "opencode", appVersion: "2.3.0", platform: "linux", arch: "x64" },
+      now: () => ports.scheduler.now(),
+      sessionAtLocation: (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+      observationFor: (taskID) => observer?.observationFor(taskID) ?? null,
+      onTaskPaused: (task) => coordinator?.begin(task),
+      delegation: (ledger) =>
+        createDelegationAuthority({
+          ledger,
+          sessions: ports.sessions,
+          scopeOf: async () => ({ scope: "default", source: "recorded" }),
+          activationID: "activation-a",
+          closing: () => false,
+          now: () => ports.scheduler.now(),
+        }),
+      recoveryPort: () => ({
+        async scope(sessionID) {
+          return sessionID === parentSession || sessionID === childASession || sessionID === childBSession
+            ? { directory, peerScope: "default", version: "scope-v1" }
+            : null
+        },
+        async sessionFacts(sessionID) {
+          if (sessionID === parentSession) return { parentID: null, directory }
+          if (sessionID === childASession || sessionID === childBSession) {
+            return { parentID: parentSession, directory }
+          }
+          return null
+        },
+        async evidence({ sessionID }) {
+          return collectRecoveryEvidence(evidenceSource, sessionID, { now: () => ports.scheduler.now() })
+        },
+      }),
+    })
+    const authority = app.correctionAuthority()
+    if (authority === undefined) throw new Error(`no authority: ${app.status().reason ?? "unknown"}`)
+    const sent: unknown[] = []
+    const executor = createCorrectionExecutor({
+      authority,
+      observationFor: (taskID) => observer?.observationFor(taskID) ?? null,
+      refreshObservation: async (taskID) => (await observer?.refresh(taskID)) ?? null,
+      sameLocation: async (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+      runtime: () => ({
+        appVersion: "2.3.0",
+        platform: "linux",
+        arch: "x64",
+        sqliteVersion: "3.53.4",
+        journalMode: "wal",
+        synchronous: 2,
+        busyTimeoutMs: 500,
+        filesystem: "tmpfs",
+      }),
+      gate: correctionGateWithVerifiedTuples(["2.3.0/linux/x64"]),
+      delivery: {
+        async send(request) {
+          sent.push(request)
+          return { kind: "accepted", admissionID: "must-not-send" }
+        },
+      },
+      activationID: "activation-a",
+      now: () => ports.scheduler.now(),
+      warn: () => {},
+    })
+    observer = createWatchObserver({
+      config: WATCH_OPTIONS,
+      directory,
+      sessions: ports.sessions,
+      permissions: ports.permissions,
+      events: ports.events,
+      scheduler: ports.scheduler,
+      store: app,
+      asks: ports.storage.asks,
+      replies: ports.storage.replies,
+      warn: () => {},
+    })
+    coordinator = createTaskStopCoordinator({ executor, observer, service: app, timeoutMs: 1_000 })
+    observer.start()
+    const ledgerResult = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => host.now() })
+    if (!ledgerResult.ok) throw new Error(`${ledgerResult.code}: ${ledgerResult.detail}`)
+    const ledger: WatchLedger = ledgerResult.ledger
+    try {
+      const enrolled = app.enroll({ callerSessionID: parentSession, requestID: "cascade-parent", goal: "parent goal" })
+      if (!enrolled.ok || enrolled.task === null) throw new Error(JSON.stringify(enrolled.failure))
+      const began = app.report({
+        callerSessionID: parentSession,
+        taskID: enrolled.task.taskID,
+        expectedVersion: enrolled.task.version,
+        reportID: "cascade-parent-begin",
+        kind: "begin",
+        evidence: {},
+      })
+      if (!began.ok || began.task === null) throw new Error(JSON.stringify(began.failure))
+      const parentRecord = ledger.show({ taskID: began.task.taskID, sessionID: parentSession })
+      if (!parentRecord.ok || parentRecord.value === null) throw new Error("parent record missing")
+
+      const delegateChild = (target: string, requestID: string) => {
+        const prepared = ledger.prepareDelegationGrant({
+          taskId: parentRecord.value!.taskID,
+          callerSessionId: parentSession,
+          ownerActivation: "activation-a",
+          expectedVersion: parentRecord.value!.version,
+          targetSessionId: target,
+          mode: "alert",
+          scopeDirectory: directory,
+          scopePeerScope: "default",
+          at: host.now(),
+        })
+        if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+        const confirmed = ledger.confirmDelegationGrant({
+          challenge: prepared.value.challenge,
+          taskId: parentRecord.value!.taskID,
+          callerSessionId: parentSession,
+          ownerActivation: "activation-a",
+          expectedVersion: prepared.value.expectedVersion,
+          generation: prepared.value.generation,
+          targetSessionId: prepared.value.targetSessionID,
+          mode: prepared.value.mode,
+          scopeDirectory: prepared.value.scopeDirectory,
+          scopePeerScope: prepared.value.scopePeerScope,
+          termsDigest: prepared.value.termsDigest,
+          at: host.now() + 1,
+        })
+        if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+        const child = ledger.delegatedEnroll({
+          requestId: requestID,
+          initiatorSessionId: parentSession,
+          targetSessionId: target,
+          parentTaskId: parentRecord.value!.taskID,
+          goal: `goal ${target}`,
+          mode: "alert",
+          ownerActivation: "activation-a",
+          expectedVersion: parentRecord.value!.version,
+          grantId: confirmed.value.grant.grantID,
+          grantVersion: confirmed.value.grant.version,
+          verifiedParentId: parentSession,
+          verifiedDirectory: directory,
+          verifiedScope: "default",
+          verifiedScopeSource: "recorded",
+        })
+        if (!child.ok) throw new Error(`${child.code}: ${child.detail}`)
+        return child.value.task
+      }
+      const childA = delegateChild(childASession, "cascade-child-a")
+      const childB = delegateChild(childBSession, "cascade-child-b")
+
+      for (const task of [parentRecord.value, childA, childB]) {
+        const paused = app.control({
+          callerSessionID: parentSession,
+          taskID: task.taskID,
+          expectedVersion: task.version,
+          operation: "pause",
+        })
+        if (!paused.ok) throw new Error(JSON.stringify(paused.failure))
+        await app.settled(2_000)
+      }
+      const pausedParent = ledger.show({ taskID: parentRecord.value.taskID, sessionID: parentSession })
+      if (!pausedParent.ok || pausedParent.value === null) throw new Error("paused parent missing")
+      expect(pausedParent.value.watchState).toBe("paused")
+
+      const rpcDeps = { enabled: true, watch: app, sessions: ports.sessions, directory }
+      const cascadeInput = {
+        operation: "prepare" as const,
+        sessionID: parentSession,
+        branch: "parent-cascade" as const,
+        parentTaskID: parentRecord.value.taskID,
+        expectedVersion: pausedParent.value.version,
+        mode: "alert" as const,
+        intent: "resume-monitoring" as const,
+      }
+      const viewed = await watchRecoveryRpc(rpcDeps, { ...cascadeInput, operation: "view" })
+      const viewedPayload = readWatchRecoveryPayload(viewed)
+      if (viewedPayload === undefined) throw new Error("cascade view did not decode")
+      expect(viewedPayload).toMatchObject({ challenge: null, missingEvidence: null })
+      const prepared = await watchRecoveryRpc(rpcDeps, cascadeInput)
+      const preparedPayload = readWatchRecoveryPayload(prepared)
+      if (preparedPayload === undefined || preparedPayload.challenge === null) {
+        throw new Error(JSON.stringify(preparedPayload?.failure))
+      }
+      const nonce = preparedPayload.challenge.challenge
+      const confirmed = await watchRecoveryRpc(rpcDeps, {
+        operation: "confirm",
+        sessionID: parentSession,
+        branch: "parent-cascade",
+        parentTaskID: parentRecord.value.taskID,
+        expectedVersion: pausedParent.value.version,
+        challenge: nonce,
+        termsDigest: preparedPayload.challenge.termsDigest,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      const confirmedPayload = readWatchRecoveryPayload(confirmed)
+      if (confirmedPayload === undefined || confirmedPayload.task === null) {
+        throw new Error(JSON.stringify(confirmedPayload?.failure))
+      }
+      expect(confirmedPayload.ok).toBe(true)
+      expect(JSON.stringify(confirmedPayload)).not.toContain(nonce)
+      const parentAfter = ledger.show({ taskID: parentRecord.value.taskID, sessionID: parentSession })
+      if (!parentAfter.ok || parentAfter.value === null) throw new Error("parent after missing")
+      expect(parentAfter.value).toMatchObject({
+        ownerActivation: "activation-a",
+        generation: pausedParent.value.generation + 1,
+        watchState: "active",
+      })
+      for (const child of [childA, childB]) {
+        const after = ledger.show({ taskID: child.taskID, sessionID: child.targetSessionID })
+        if (!after.ok || after.value === null) throw new Error("child after missing")
+        expect(after.value).toMatchObject({
+          ownerActivation: "activation-a",
+          generation: child.generation,
+          watchState: "paused",
+        })
+      }
+      const auditDb = new Database(path)
+      const audit = auditDb
+        .query("SELECT intent FROM watch_parent_cascade_audit ORDER BY confirmed_at DESC LIMIT 1")
+        .get() as { intent: string }
+      auditDb.close()
+      expect(audit.intent).toBe("resume-monitoring")
+      expect(sent).toEqual([])
+
+      // The committed cascade lets the new parent binding prepare and confirm
+      // the source grant that child A's rebind needs.
+      const grantPrepared = await app.prepareDelegationGrant({
+        callerSessionID: parentSession,
+        parentTaskID: parentRecord.value.taskID,
+        expectedVersion: parentAfter.value.version,
+        targetSessionID: childASession,
+        mode: "alert",
+      })
+      if (!grantPrepared.ok || grantPrepared.challenge === null) {
+        throw new Error(JSON.stringify(grantPrepared.failure))
+      }
+      const grantConfirmed = await app.confirmDelegationGrant({
+        callerSessionID: parentSession,
+        parentTaskID: parentRecord.value.taskID,
+        expectedVersion: grantPrepared.challenge.expectedVersion,
+        generation: grantPrepared.challenge.generation,
+        targetSessionID: grantPrepared.challenge.targetSessionID,
+        mode: grantPrepared.challenge.mode,
+        scopeDirectory: grantPrepared.challenge.scopeDirectory,
+        scopePeerScope: grantPrepared.challenge.scopePeerScope,
+        termsDigest: grantPrepared.challenge.termsDigest,
+        challenge: grantPrepared.challenge.challenge,
+      })
+      if (!grantConfirmed.ok) throw new Error(JSON.stringify(grantConfirmed.failure))
+
+      const childANow = ledger.show({ taskID: childA.taskID, sessionID: childASession })
+      if (!childANow.ok || childANow.value === null) throw new Error("child A missing")
+      const rebindPrepared = await watchRecoveryRpc(rpcDeps, {
+        operation: "prepare",
+        sessionID: parentSession,
+        branch: "child-rebind",
+        parentTaskID: parentRecord.value.taskID,
+        childTaskID: childA.taskID,
+        expectedVersion: childANow.value.version,
+        expectedParentVersion: parentAfter.value.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      const rebindPayload = readWatchRecoveryPayload(rebindPrepared)
+      if (rebindPayload === undefined || rebindPayload.challenge === null) {
+        throw new Error(JSON.stringify(rebindPayload?.failure))
+      }
+      const rebindConfirmed = await watchRecoveryRpc(rpcDeps, {
+        operation: "confirm",
+        sessionID: parentSession,
+        branch: "child-rebind",
+        parentTaskID: parentRecord.value.taskID,
+        childTaskID: childA.taskID,
+        expectedVersion: childANow.value.version,
+        expectedParentVersion: parentAfter.value.version,
+        challenge: rebindPayload.challenge.challenge,
+        termsDigest: rebindPayload.challenge.termsDigest,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      const rebound = readWatchRecoveryPayload(rebindConfirmed)
+      if (rebound === undefined || rebound.task === null) throw new Error(JSON.stringify(rebound?.failure))
+      expect(rebound.ok).toBe(true)
+      const childAAfter = ledger.show({ taskID: childA.taskID, sessionID: childASession })
+      if (!childAAfter.ok || childAAfter.value === null) throw new Error("child A after missing")
+      expect(childAAfter.value).toMatchObject({ generation: childANow.value.generation + 1, watchState: "active" })
+      const childBAfter = ledger.show({ taskID: childB.taskID, sessionID: childBSession })
+      if (!childBAfter.ok || childBAfter.value === null) throw new Error("child B after missing")
+      expect(childBAfter.value).toMatchObject({ generation: childB.generation, watchState: "paused" })
+
+      // Child B keeps its own root and stays fenced until its own recovery.
+      const blocked = await app.prepareRecovery({
+        callerSessionID: parentSession,
+        taskID: childB.taskID,
+        expectedVersion: childBAfter.value.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(blocked).toMatchObject({ ok: false, challenge: null })
+      expect(blocked.failure?.reason ?? "").toContain("task stop is fencing")
+      expect(sent).toEqual([])
+
+      // Unknown relation reads refuse the parent cascade before any mutation.
+      const hidden = new Database(path)
+      hidden.run("ALTER TABLE watch_delegated_tasks RENAME TO watch_delegated_tasks_hidden")
+      hidden.close()
+      const unknown = await app.prepareParentCascade({
+        callerSessionID: parentSession,
+        parentTaskID: parentRecord.value.taskID,
+        expectedVersion: parentAfter.value.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(unknown).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_UNSUPPORTED" } })
+      expect(unknown.failure?.reason ?? "").toContain("fencing")
+      const restored = new Database(path)
+      restored.run("ALTER TABLE watch_delegated_tasks_hidden RENAME TO watch_delegated_tasks")
+      restored.close()
+
+      // A new or retried child stop clears the cascade retirement and blocks
+      // parent-origin operations again.
+      expect(
+        app.fenceTaskForStop({
+          taskID: childB.taskID,
+          ownerActivation: "activation-a",
+          generation: childBAfter.value.generation,
+        }).ok,
+      ).toBe(true)
+      const blockedParent = await app.prepareDelegationGrant({
+        callerSessionID: parentSession,
+        parentTaskID: parentRecord.value.taskID,
+        expectedVersion: parentAfter.value.version,
+        targetSessionID: childASession,
+        mode: "alert",
+      })
+      expect(blockedParent).toMatchObject({ ok: false, challenge: null })
+      expect(blockedParent.failure?.reason ?? "").toContain("task stop is fencing")
+
+      app.dispose()
+      const closingCascade = await app.prepareParentCascade({
+        callerSessionID: parentSession,
+        parentTaskID: parentRecord.value.taskID,
+        expectedVersion: parentAfter.value.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(closingCascade).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_UNSUPPORTED" } })
+      expect(closingCascade.failure?.reason ?? "").toContain("fencing")
+    } finally {
+      observer?.dispose()
+      app.dispose()
       ledger.close()
     }
   })

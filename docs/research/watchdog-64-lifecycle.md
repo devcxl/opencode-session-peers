@@ -358,7 +358,8 @@ expectations** total, `tsc --noEmit` and `git diff --check` clean. A controlled
 red that forced the old flat/fenced behavior failed the same-owner tracer with
 `E_WATCH_UNSUPPORTED`; the root-aware implementation passes.
 
-Not covered here: schema 14, child resume intent, parent-cascade resume,
-production wiring and real-host acceptance. The cross-owner root fixture installs
+This root-fence section does not cover schema 14, child resume intent or
+parent-cascade resume; those are described in the recovery document. Production
+wiring and real-host acceptance remain outside it. The cross-owner root fixture installs
 the service root through the real `fenceTaskForStop` method after a real ledger
 stop proof; it does not claim a real cross-owner coordinator path.
