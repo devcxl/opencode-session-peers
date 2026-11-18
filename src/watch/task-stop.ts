@@ -59,7 +59,6 @@ export function createTaskStopCoordinator(deps: TaskStopDeps): TaskStopCoordinat
       // its paused watch state, so no new observation may be trusted from here.
       const barrier = deps.executor.fenceTask(binding)
       deps.observer.fenceTask(binding)
-      deps.service.fenceTaskForStop(binding.taskID)
       if (barrier.barrier !== "stored") {
         return Promise.resolve({
           taskID: binding.taskID,
@@ -70,6 +69,11 @@ export function createTaskStopCoordinator(deps: TaskStopDeps): TaskStopCoordinat
           reason: barrier.reason ?? "the task stopping barrier was not stored",
         })
       }
+      deps.service.fenceTaskForStop({
+        taskID: binding.taskID,
+        ownerActivation: binding.ownerActivation,
+        generation: binding.generation,
+      })
       return (async (): Promise<TaskStopReport> => {
         const [executorSettled, observerSettled, serviceSettled] = await Promise.all([
           deps.executor.settleTask(binding.taskID, timeoutMs),

@@ -296,7 +296,11 @@ export interface WatchApplication {
   /** Resolve when every tracked async application call really ends. */
   whenSettled(): Promise<void>
   /** Internal task-stop participant: synchronously fence related mutations. */
-  fenceTaskForStop(taskID: string): void
+  fenceTaskForStop(input: {
+    readonly taskID: string
+    readonly ownerActivation: string
+    readonly generation: number
+  }): void
   /** Wait only for already-tracked mutations related to this task. */
   settleTaskForStop(
     taskID: string,
@@ -496,7 +500,10 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
   }
 
   const taskOperationRuns = new Map<string, Set<Promise<unknown>>>()
-  const taskServiceFences = new Set<string>()
+  const taskServiceFences = new Map<
+    string,
+    { readonly ownerActivation: string; readonly generation: number }
+  >()
   const trackTaskOperation = <T>(taskIDs: readonly string[], promise: Promise<T>): Promise<T> => {
     const tracked = promise.finally(() => {
       for (const taskID of new Set(taskIDs)) {
@@ -522,8 +529,25 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     if (children.ok) for (const child of children.value) ids.add(child.task.taskID)
     return [...ids]
   }
-  const isTaskServiceFenced = (taskIDs: readonly string[]): boolean =>
-    taskIDs.some((taskID) => taskServiceFences.has(taskID))
+  const isTaskServiceFenced = (taskIDs: readonly string[]): boolean => {
+    const current = ensure()
+    if (current.ledger === undefined) return false
+    for (const taskID of taskIDs) {
+      const fence = taskServiceFences.get(taskID)
+      if (fence === undefined) continue
+      const facts = current.ledger.recoveryFacts(taskID)
+      if (
+        !facts.ok ||
+        facts.value.task.ownerActivation !== fence.ownerActivation ||
+        facts.value.task.generation !== fence.generation
+      ) {
+        taskServiceFences.delete(taskID)
+        continue
+      }
+      return true
+    }
+    return false
+  }
 
   const ensure = (): LedgerState => {
     if (state !== undefined) return state
@@ -3270,8 +3294,25 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       return protocolNotice(built.view)
     },
 
-    fenceTaskForStop(taskID) {
-      for (const id of relatedTaskIDs(taskID)) taskServiceFences.add(id)
+    fenceTaskForStop(input) {
+      const current = ensure()
+      if (current.ledger === undefined) return
+      for (const id of relatedTaskIDs(input.taskID)) {
+        if (id === input.taskID) {
+          taskServiceFences.set(id, {
+            ownerActivation: input.ownerActivation,
+            generation: input.generation,
+          })
+          continue
+        }
+        const facts = current.ledger.recoveryFacts(id)
+        if (facts.ok) {
+          taskServiceFences.set(id, {
+            ownerActivation: facts.value.task.ownerActivation,
+            generation: facts.value.task.generation,
+          })
+        }
+      }
     },
 
     async settleTaskForStop(taskID, timeoutMs = 5_000) {
@@ -3321,12 +3362,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       }
       return track(trackTaskOperation([input.parentTaskID], application.confirmDelegationGrant(input)))
     },
-    revokeDelegationGrant: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.parentTaskID))) {
-        return Promise.resolve(delegationGrantFailure(unsupported("A task stop is fencing this parent; no grant was revoked.")))
-      }
-      return track(trackTaskOperation([input.parentTaskID], application.revokeDelegationGrant(input)))
-    },
+    revokeDelegationGrant: (input) =>
+      track(trackTaskOperation([input.parentTaskID], application.revokeDelegationGrant(input))),
     delegationView: (input) => track(application.delegationView(input)),
     viewRecovery: (input) => track(application.viewRecovery(input)),
     prepareRecovery: (input) => {
@@ -3381,18 +3418,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       }
       return application.confirmGrant(input)
     },
-    downgradeGrant: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
-        return grantFailure(unsupported("A task stop is fencing this task; no correction grant was downgraded."))
-      }
-      return application.downgradeGrant(input)
-    },
-    receipt: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
-        return Promise.resolve(receiptFailure(unsupported("A task stop is fencing this task; no receipt was accepted.")))
-      }
-      return track(trackTaskOperation([input.taskID], application.receipt(input)))
-    },
+    downgradeGrant: (input) => application.downgradeGrant(input),
+    receipt: (input) => track(trackTaskOperation([input.taskID], application.receipt(input))),
     async settled(timeoutMs = 10_000) {
       const pending = [...inFlight]
       if (pending.length === 0) return { drained: true, timedOut: false, pending: 0 }

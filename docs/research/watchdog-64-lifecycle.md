@@ -126,11 +126,22 @@ global shutdown path:
   owner's `quiesced` proof. The finalizer also rechecks its own run is gone,
   not only an internal `drained` flag, and a failed barrier never calls
   `completeExecutorStop`.
-- The service has a task-local participant: relevant delegation/receipt/recovery
+- The service has a task-local participant: relevant delegation/recovery
   mutations are tracked by task/parent/child binding and synchronously fenced
   when that task is paused. The drain awaits only already-tracked related
   operations; unrelated tasks and the coordinator's own promise are excluded.
   If a participant cannot be attributed, proof is not written.
+- A receipt is monotonic accounting, not a new authority mutation: a paused or
+  fenced task still records `seen` and duplicate receipts with
+  `continuePermit:false`, never a second permit, refund or send. Revoking or
+  downgrading an existing grant is also allowed while paused and tracked; it
+  cannot expand authority.
+- The service fence is bound to task owner+generation and is created only
+  after the correct local activation stored its stopping barrier. A foreign
+  activation may clear its local observer cache but cannot create a permanent
+  service fence for another activation's task; after the old owner's real
+  proof, that task can still be transferred with the ordinary controlled
+  two-step flow, keeping paused state and budget.
 - `observationFor`/`activityFor` synchronously return null for a paused/fenced
   task even before the next tick. Other tasks continue sampling and can still
   be kicked. A repeated pause is idempotent.
@@ -232,10 +243,12 @@ multiprocess fault suite, transfer/private RPC/UI.
 synchronously, A gets one quiesced proof while activation stays open, B keeps
 sampling/kicking, no new send occurs, repeated pause is idempotent, and a held
 sample past the bounded timeout leaves only a `stopping` barrier. It also
-covers a foreign activation that cannot write the old owner's proof, a failed
-barrier that never calls the finalizer, and a held delegation mutation that
-keeps the barrier at `stopping`. The executor tests cover a held delivery queue
-and held delegated-authority await with no second send, no replay and permanent
+covers a foreign activation that cannot write the old owner's proof but can
+still transfer after the real old-owner proof, a failed barrier that never
+calls the finalizer, a held delegation mutation that keeps the barrier at
+`stopping`, and a paused accepted-queue receipt that records seen/duplicate
+without a permit or refund. The executor tests cover a held delivery queue and
+held delegated-authority await with no second send, no replay and permanent
 attempt accounting.
 
 ## Remaining #64 work (not claimed here)

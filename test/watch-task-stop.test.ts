@@ -20,6 +20,7 @@ import { correctionGateWithVerifiedTuples } from "../src/watch/correction.ts"
 import { sessionAtLocation } from "../src/watch/access.ts"
 import { openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
 import { fakeHost } from "./fake-host.ts"
+import { WATCH_CORRECTION_TERMS } from "../src/domain/watch.ts"
 
 const runtimeVersion = (() => {
   const db = new Database(":memory:")
@@ -47,6 +48,7 @@ afterEach(() => {
 const TASK_A = "ses_task_a"
 const TASK_B = "ses_task_b"
 const TASK_C = "ses_task_c"
+const TASK_D = "ses_task_d"
 const WATCH_OPTIONS = {
   idleMs: 2_000,
   runningSilentMs: 10_000,
@@ -60,7 +62,7 @@ describeStop("one-task pause/drain", () => {
   test("task A fences and proves while task B keeps sampling and activation stays open", async () => {
     const state = mkdtempSync(join(tmpdir(), "session-peers-task-stop-"))
     scratch.push(state)
-    const host = fakeHost({ sessions: [TASK_A, TASK_B, TASK_C], caller: TASK_A })
+    const host = fakeHost({ sessions: [TASK_A, TASK_B, TASK_C, TASK_D], caller: TASK_A })
     const ports = createHost(host.context)
     const directory = ports.location.directory
     const path = join(state, "watch-ledger.sqlite3")
@@ -239,6 +241,95 @@ describeStop("one-task pause/drain", () => {
           ownerActivation: recordC.value.ownerActivation,
         }),
       ).toMatchObject({ ok: true, value: { state: "stopping" } })
+
+      // A paused task still accepts a monotonic receipt for an already
+      // accepted queue, but never a continue permit or a second send.
+      const enrolledD = app.enroll({ callerSessionID: TASK_D, requestID: "task-d", goal: "receipt after pause" })
+      if (!enrolledD.ok || enrolledD.task === null) throw new Error("task D enroll failed")
+      const beganD = app.report({
+        callerSessionID: TASK_D,
+        taskID: enrolledD.task.taskID,
+        expectedVersion: enrolledD.task.version,
+        reportID: "task-d-begin",
+        kind: "begin",
+        evidence: {},
+      })
+      if (!beganD.ok || beganD.task === null) throw new Error("task D report failed")
+      const taskDID = beganD.task.taskID
+      const grantPrepared = ledger.prepareCorrectionGrant({
+        taskId: taskDID,
+        callerSessionId: TASK_D,
+        ownerActivation: "activation-a",
+        expectedVersion: beganD.task.version,
+        reviewSummary: WATCH_CORRECTION_TERMS,
+        deployment: "single-host-same-location",
+        at: host.now(),
+      })
+      if (!grantPrepared.ok) throw new Error(`${grantPrepared.code}: ${grantPrepared.detail}`)
+      const grantConfirmed = ledger.confirmCorrectionGrant({
+        challenge: grantPrepared.value.challenge,
+        taskId: taskDID,
+        callerSessionId: TASK_D,
+        ownerActivation: "activation-a",
+        expectedVersion: grantPrepared.value.expectedVersion,
+        generation: grantPrepared.value.generation,
+        termsDigest: grantPrepared.value.termsDigest,
+        deployment: "single-host-same-location",
+        at: host.now(),
+      })
+      if (!grantConfirmed.ok) throw new Error(`${grantConfirmed.code}: ${grantConfirmed.detail}`)
+      const reserved = ledger.reserveCorrection({
+        taskId: taskDID,
+        callerSessionId: TASK_D,
+        ownerActivation: "activation-a",
+        expectedVersion: grantConfirmed.value.task.version,
+        generation: grantConfirmed.value.task.generation,
+        reservationId: "task-d-attempt",
+        at: host.now(),
+      })
+      if (!reserved.ok) throw new Error(`${reserved.code}: ${reserved.detail}`)
+      const claimed = ledger.claimCorrection({
+        taskId: taskDID,
+        reservationId: "task-d-attempt",
+        ownerActivation: "activation-a",
+        expectedVersion: reserved.value.task.version,
+        generation: grantConfirmed.value.task.generation,
+        at: host.now(),
+      })
+      if (!claimed.ok) throw new Error(`${claimed.code}: ${claimed.detail}`)
+      const pausedD = app.control({
+        callerSessionID: TASK_D,
+        taskID: taskDID,
+        expectedVersion: reserved.value.task.version,
+        operation: "pause",
+      })
+      expect(pausedD.ok).toBe(true)
+      if (!pausedD.ok || pausedD.task === null) throw new Error(JSON.stringify(pausedD.failure))
+      const firstReceipt = await app.receipt({
+        callerSessionID: TASK_D,
+        taskID: taskDID,
+        attemptID: "task-d-attempt",
+        correlation: claimed.value.correlation,
+      })
+      expect(firstReceipt).toMatchObject({ ok: true, seen: true, duplicate: false, continuePermit: false })
+      const duplicateReceipt = await app.receipt({
+        callerSessionID: TASK_D,
+        taskID: taskDID,
+        attemptID: "task-d-attempt",
+        correlation: claimed.value.correlation,
+      })
+      expect(duplicateReceipt).toMatchObject({ ok: true, seen: true, duplicate: true, continuePermit: false })
+      expect(ledger.correction(taskDID)).toMatchObject({
+        ok: true,
+        value: { attempts: [{ reservationID: "task-d-attempt" }] },
+      })
+      const downgraded = app.downgradeGrant({
+        callerSessionID: TASK_D,
+        taskID: taskDID,
+        expectedVersion: pausedD.task.version,
+      })
+      expect(downgraded.ok).toBe(true)
+      expect(sent).toEqual([])
     } finally {
       await app.whenSettled()
       observer?.dispose()
@@ -274,6 +365,16 @@ describeStop("one-task pause/drain", () => {
       sessionAtLocation: (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
       observationFor: (taskID) => observerB?.observationFor(taskID) ?? null,
       onTaskPaused: (task) => coordinatorB?.begin(task),
+      recoveryPort: () => ({
+        async scope(sessionID) {
+          return sessionID === TASK_A
+            ? { directory, peerScope: "default", version: "scope-v1" }
+            : null
+        },
+        async sessionFacts(sessionID) {
+          return sessionID === TASK_A ? { parentID: null, directory } : null
+        },
+      }),
     })
     const authorityA = appA.correctionAuthority()
     const authorityB = appB.correctionAuthority()
@@ -371,6 +472,39 @@ describeStop("one-task pause/drain", () => {
           ownerActivation: record.value.ownerActivation,
         }),
       ).toMatchObject({ ok: true, value: { state: "quiesced" } })
+
+      const view = await appB.viewRecovery({
+        callerSessionID: TASK_A,
+        taskID,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(view).toMatchObject({ ok: true, challenge: null })
+      const prepared = await appB.prepareRecovery({
+        callerSessionID: TASK_A,
+        taskID,
+        expectedVersion: record.value.version + 1,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      const confirmed = await appB.confirmRecovery({
+        callerSessionID: TASK_A,
+        taskID,
+        expectedVersion: record.value.version + 1,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
+      expect(confirmed.task).toMatchObject({
+        taskID,
+        watchState: "paused",
+        ownership: "this-instance",
+        generation: record.value.generation + 1,
+        attempts: { used: 0 },
+      })
     } finally {
       observerA.dispose()
       observerB.dispose()
