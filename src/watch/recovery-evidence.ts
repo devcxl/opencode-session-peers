@@ -156,10 +156,14 @@ export async function collectRecoveryEvidence(
       controller.abort()
     }, timeoutMs)
     try {
-      run(controller.signal).then(
-        (value) => finish(value),
-        () => finish(FAILED),
-      )
+      try {
+        run(controller.signal).then(
+          (value) => finish(value),
+          () => finish(FAILED),
+        )
+      } catch {
+        finish(FAILED)
+      }
       return await result
     } finally {
       if (timer !== undefined) clearTimeout(timer)
