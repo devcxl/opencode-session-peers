@@ -352,10 +352,11 @@ Bun 1.4.4, real SQLite:
   identity/budget and paused state; ambiguous branch fields and stale confirm
   are refused; one-hop/source/closing changes during prepare refuse without a
   returned challenge; no model calls or raw nonce leakage.
-- `test/watch-recovery-branch-service.test.ts`: 2 pass — stable null parent
+- `test/watch-recovery-branch-service.test.ts`: 3 pass — stable null parent
   facts and stable session/scope directory contradictions refuse both
   child-rebind and parent-cascade prepare/confirm without consuming or changing
-  owner/grant; a nested self-enrolled parent is allowed.
+  owner/grant; missing fresh permission/ask evidence refuses both limited
+  branches; a nested self-enrolled parent is allowed.
 - `test/watch-recovery-ledger.test.ts`: 12 pass — limited forward keeps task/
   goal/target/session/budget, old grant revoked, new explicit grant, new owner
   reserve allowed and old owner denied; alert revokes grant/no new grant;
@@ -366,7 +367,9 @@ Bun 1.4.4, real SQLite:
   strict/digest-bound and live coverage is refused; audit/grant keep only
   `challenge_ref`; limited full review required; schema 11→12 additive
   migration keeps task/grant/stop history.
-- `test/watch-recovery-service.test.ts`: 9 pass — view is read-only and shows
+- `test/watch-recovery-service.test.ts`: 11 pass — alert transfer-only never
+  opens fresh evidence; limited reports permission-pending and rejects a
+  location mismatch; view is read-only and shows
   missing evidence; prepare/confirm keep identity/budget, hide the nonce from
   view/audit and keep it only in the private challenge row; paused
   transfer-only stays paused; resume-monitoring is refused; limited is

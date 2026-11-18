@@ -17,6 +17,7 @@ import {
   type WatchApplication,
   type WatchRecoveryPort,
 } from "../src/watch/service.ts"
+import type { RecoveryEvidence } from "../src/watch/recovery-evidence.ts"
 
 const runtimeVersion = (() => {
   const db = new Database(":memory:")
@@ -234,7 +235,11 @@ function newSource(ledger: WatchLedger, parent: WatchTaskRecord, clock: { value:
   return confirmed.value.grant
 }
 
-function harness(seed: (ledger: WatchLedger, clock: { value: number }) => { parent: WatchTaskRecord; child: WatchTaskRecord }, clock: { value: number }): Seed {
+function harness(
+  seed: (ledger: WatchLedger, clock: { value: number }) => { parent: WatchTaskRecord; child: WatchTaskRecord },
+  clock: { value: number },
+  options: { readonly evidence?: RecoveryEvidence } = {},
+): Seed {
   const { ledger, path } = open(clock)
   const seeded = seed(ledger, clock)
   const facts: Seed["facts"] = {
@@ -252,6 +257,7 @@ function harness(seed: (ledger: WatchLedger, clock: { value: number }) => { pare
       if (sessionID === CHILD) return facts.child
       return null
     },
+    ...(options.evidence === undefined ? {} : { async evidence() { return options.evidence! } }),
   }
   const app = createWatchApplication({
     ledgerPath: path,
@@ -273,7 +279,7 @@ function harness(seed: (ledger: WatchLedger, clock: { value: number }) => { pare
   }
 }
 
-function cascadeSeed(ledger: WatchLedger, clock: { value: number }): { parent: WatchTaskRecord; child: WatchTaskRecord } {
+function cascadeSeedFn(ledger: WatchLedger, clock: { value: number }): { parent: WatchTaskRecord; child: WatchTaskRecord } {
   const parent = enrollParent(ledger)
   const source = grant(ledger, parent, clock)
   const child = enrollChild(ledger, parent, source, clock)
@@ -297,7 +303,7 @@ function rebindSeed(ledger: WatchLedger, clock: { value: number }): { parent: Wa
 describeService("delegated recovery service evidence", () => {
   test("cascade refuses stable null/contradictory session facts without consuming", async () => {
     const clock = { value: 1_000 }
-    const seed = harness(cascadeSeed, clock)
+    const seed = harness(cascadeSeedFn, clock)
     try {
       seed.facts.parent = null
       const view = await seed.app.viewParentCascade({
@@ -435,6 +441,44 @@ describeService("delegated recovery service evidence", () => {
       expect(nestedParent.ok).toBe(true)
     } finally {
       seed.close()
+    }
+  })
+
+  test("limited child/cascade refuses missing fresh waits without a challenge", async () => {
+    const missing: RecoveryEvidence = { kind: "missing", reason: "permission-pending", detail: null }
+    const clock = { value: 1_000 }
+    const childSeed = harness(rebindSeed, clock, { evidence: missing })
+    try {
+      const prepared = await childSeed.app.prepareDelegatedRecovery({
+        callerSessionID: PARENT,
+        parentTaskID: childSeed.parent.taskID,
+        childTaskID: childSeed.child.taskID,
+        expectedVersion: childSeed.child.version,
+        expectedParentVersion: childSeed.parent.version,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+      })
+      expect(prepared).toMatchObject({ ok: false, challenge: null, missingEvidence: "fresh recovery evidence: permission-pending" })
+      expect(current(childSeed.ledger, childSeed.child).ownerActivation).toBe(OLD_OWNER)
+    } finally {
+      childSeed.close()
+    }
+
+    const cascadeSeed = harness(cascadeSeedFn, clock, { evidence: missing })
+    try {
+      const prepared = await cascadeSeed.app.prepareParentCascade({
+        callerSessionID: PARENT,
+        parentTaskID: cascadeSeed.parent.taskID,
+        expectedVersion: cascadeSeed.parent.version,
+        mode: "limited-correction",
+        intent: "transfer-only",
+        deployment: "single-host-same-location",
+      })
+      expect(prepared).toMatchObject({ ok: false, challenge: null, missingEvidence: "fresh recovery evidence: permission-pending" })
+      expect(current(cascadeSeed.ledger, cascadeSeed.parent).ownerActivation).toBe(OLD_OWNER)
+    } finally {
+      cascadeSeed.close()
     }
   })
 })
