@@ -2088,6 +2088,14 @@ describeStop("one-task pause/drain", () => {
       const stillPaused = ledger.show({ taskID: parentRecord.value.taskID, sessionID: parentSession })
       if (!stillPaused.ok || stillPaused.value === null) throw new Error("paused parent missing")
       expect(stillPaused.value.watchState).toBe("paused")
+      const heldDb = new Database(path, { readonly: true })
+      try {
+        expect(
+          heldDb.query("SELECT consumed_at FROM watch_parent_cascade_challenges WHERE challenge = ?").get(nonce),
+        ).toEqual({ consumed_at: null })
+      } finally {
+        heldDb.close()
+      }
       releaseEvidence()
       evidenceGate = undefined
       const confirmed = await heldConfirm
@@ -2119,6 +2127,19 @@ describeStop("one-task pause/drain", () => {
         .get() as { intent: string; host_inbox_ordinal: number }
       auditDb.close()
       expect(audit).toEqual({ intent: "resume-monitoring", host_inbox_ordinal: 4 })
+      const oldParentProof = await executor.finalizeTaskQuiescence({
+        taskID: parentRecord.value.taskID,
+        ownerActivation: pausedParent.value.ownerActivation,
+        generation: pausedParent.value.generation,
+        drained: true,
+        timedOut: false,
+      })
+      expect(oldParentProof).toMatchObject({
+        quiesced: false,
+        reason: "the task binding changed before proof",
+      })
+      const newParentFacts = ledger.recoveryFacts(parentRecord.value.taskID)
+      expect(newParentFacts).toMatchObject({ ok: true, value: { stop: { state: "missing" } } })
       expect(observer.observationFor(parentRecord.value.taskID)).toBeNull()
       for (const child of [childA, childB]) {
         expect(observer.observationFor(child.taskID)).toBeNull()
