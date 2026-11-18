@@ -1881,6 +1881,7 @@ describeStop("one-task pause/drain", () => {
         async remove() {},
       } as RecordStore<ReplyRecord>,
     }
+    let evidenceGate: Promise<void> | undefined
     const app = createWatchApplication({
       ledgerPath: path,
       activationID: "activation-a",
@@ -1912,6 +1913,7 @@ describeStop("one-task pause/drain", () => {
           return null
         },
         async evidence({ sessionID }) {
+          if (evidenceGate !== undefined) await evidenceGate
           return collectRecoveryEvidence(evidenceSource, sessionID, { now: () => ports.scheduler.now() })
         },
       }),
@@ -2061,17 +2063,34 @@ describeStop("one-task pause/drain", () => {
         throw new Error(JSON.stringify(preparedPayload?.failure))
       }
       const nonce = preparedPayload.challenge.challenge
-      const confirmed = await watchRecoveryRpc(rpcDeps, {
-        operation: "confirm",
+      const confirmInput = {
+        operation: "confirm" as const,
         sessionID: parentSession,
-        branch: "parent-cascade",
+        branch: "parent-cascade" as const,
         parentTaskID: parentRecord.value.taskID,
         expectedVersion: pausedParent.value.version,
         challenge: nonce,
         termsDigest: preparedPayload.challenge.termsDigest,
-        mode: "alert",
-        intent: "resume-monitoring",
+        mode: "alert" as const,
+        intent: "resume-monitoring" as const,
+      }
+      // A real tracked confirm holds on the fresh evidence await; a second
+      // confirm is fenced while the first is in flight, and nothing is consumed.
+      let releaseEvidence!: () => void
+      evidenceGate = new Promise((resolve) => {
+        releaseEvidence = resolve
       })
+      const heldConfirm = watchRecoveryRpc(rpcDeps, confirmInput)
+      const fencedConfirm = await watchRecoveryRpc(rpcDeps, confirmInput)
+      expect(fencedConfirm).toMatchObject({ ok: false, failure: { code: "E_WATCH_UNSUPPORTED" } })
+      const fencedPrepare = await watchRecoveryRpc(rpcDeps, cascadeInput)
+      expect(fencedPrepare).toMatchObject({ ok: false, failure: { code: "E_WATCH_UNSUPPORTED" } })
+      const stillPaused = ledger.show({ taskID: parentRecord.value.taskID, sessionID: parentSession })
+      if (!stillPaused.ok || stillPaused.value === null) throw new Error("paused parent missing")
+      expect(stillPaused.value.watchState).toBe("paused")
+      releaseEvidence()
+      evidenceGate = undefined
+      const confirmed = await heldConfirm
       const confirmedPayload = readWatchRecoveryPayload(confirmed)
       if (confirmedPayload === undefined || confirmedPayload.task === null) {
         throw new Error(JSON.stringify(confirmedPayload?.failure))
@@ -2096,10 +2115,14 @@ describeStop("one-task pause/drain", () => {
       }
       const auditDb = new Database(path)
       const audit = auditDb
-        .query("SELECT intent FROM watch_parent_cascade_audit ORDER BY confirmed_at DESC LIMIT 1")
-        .get() as { intent: string }
+        .query("SELECT intent, host_inbox_ordinal FROM watch_parent_cascade_audit ORDER BY confirmed_at DESC LIMIT 1")
+        .get() as { intent: string; host_inbox_ordinal: number }
       auditDb.close()
-      expect(audit.intent).toBe("resume-monitoring")
+      expect(audit).toEqual({ intent: "resume-monitoring", host_inbox_ordinal: 4 })
+      expect(observer.observationFor(parentRecord.value.taskID)).toBeNull()
+      for (const child of [childA, childB]) {
+        expect(observer.observationFor(child.taskID)).toBeNull()
+      }
       expect(sent).toEqual([])
 
       // The committed cascade lets the new parent binding prepare and confirm

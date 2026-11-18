@@ -449,7 +449,9 @@ failures that restore schema 13, history and foreign-key enforcement.
 ## Parent-cascade resume (S4b)
 
 Parent-cascade `resume-monitoring` reuses the sole full-snapshot cascade
-transaction rather than a parent-only shortcut. Prepare persists the complete
+transaction rather than a parent-only shortcut. Confirm binds both the stored
+and requested intent and mode before any fence/terms/CAS work: a challenge
+prepared for one intent or mode cannot be replayed under the other. Prepare persists the complete
 child/source-grant snapshot; confirm re-reads the current parent, every source
 grant and every child in the immediate transaction, rechecks scope/one-hop,
 closed quiescence, attempts and unresolved sessions, then explicitly revokes
@@ -473,8 +475,10 @@ itself; that remains a separate controlled delegation grant.
 Service root closure uses a dedicated parent readiness check: the parent's own
 paused root plus every reviewed child's own paused root must be current,
 relations-known and closed/quiesced with no held task operation; unknown or
-foreign roots, held operations and closing refuse. After a successful confirm,
-the exact returned child snapshot installs an in-memory scoped retirement
+foreign roots, held operations and closing refuse. The typed tracer also holds
+a real tracked confirm on its fresh evidence await and proves a second confirm
+is fenced without consuming the challenge or installing retirement. After a
+successful confirm, the exact returned child snapshot installs an in-memory scoped retirement
 `{parentID,parentOwnerActivation,parentGeneration}` on each matching child root.
 It is not a root deletion: the child root and child participant stay, the rule
 that only the root task's own binding change deletes a root is unchanged, and
@@ -483,13 +487,13 @@ child root while the parent still has the committed active binding. A new or
 retried child stop clears the marker; an absent/mismatched root after commit is
 left fenced rather than fabricated or rolled back.
 
-Targeted S4b verification: `watch-delegated-recovery-ledger` 40 pass,
+Targeted S4b verification: `watch-delegated-recovery-ledger` 43 pass,
 `watch-recovery-branch-service` 5, `watch-recovery-entry` 3,
 `watch-recovery-rpc` 4, `watch-task-stop` 8, `watch-lifecycle` 17,
 `watch-correction-ledger` 35, `watch-recovery-ledger` 27 and
-`watch-recovery-service` 19: **158 pass / 979 expectations across 9 files**;
+`watch-recovery-service` 19: **161 pass / 1,003 expectations across 9 files**;
 the full recovery set (19 files including TUI/RPC/observer/flow) passed
-**252 / 0 / 1,315**. `tsc --noEmit` and `git diff --check` clean. This is
+**255 / 0 / 1,333**. `tsc --noEmit` and `git diff --check` clean. This is
 plugin-side evidence, not production/real-host acceptance.
 
 The parent integrated S4a1 plus the post-disable PRAGMA failure fix and ran

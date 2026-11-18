@@ -1291,7 +1291,7 @@ export function confirmDelegatedRecovery(
     row.target_session_id !== validation.child.target_session_id ||
     row.scope_directory !== validation.link.verified_directory ||
     row.scope_peer_scope !== validation.link.verified_scope ||
-    row.mode !== mode ||
+    row.mode !== input.mode ||
     row.intent !== input.intent ||
     (row.deployment_statement ?? undefined) !== input.deployment ||
     row.review_summary !== WATCH_DELEGATED_RECOVERY_TERMS
@@ -1680,7 +1680,8 @@ export function confirmParentCascade(
     row.target_session_id !== validation.parent.target_session_id ||
     row.scope_directory !== input.directory ||
     row.scope_peer_scope !== input.peerScope ||
-    row.mode !== mode ||
+    row.mode !== input.mode ||
+    row.intent !== input.intent ||
     (row.deployment_statement ?? undefined) !== input.deployment ||
     row.review_summary !== WATCH_PARENT_CASCADE_TERMS
   ) {
