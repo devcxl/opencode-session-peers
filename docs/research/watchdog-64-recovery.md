@@ -436,6 +436,22 @@ the full recovery set (19 files including TUI/RPC/observer/flow) passed
 changed-identity rollback that restores foreign-key enforcement. This is
 plugin-side evidence, not production/real-host acceptance.
 
+The parent integrated S4a1 plus the post-disable PRAGMA failure fix and ran
+12 focused files: **167 pass / 0 fail / 1,175 expectations**, with typecheck
+and diff checks clean. The new injected PRAGMA-read failure leaves schema 13,
+restores `foreign_keys=ON` and preserves history; reopening then migrates to 14.
+
+A separate two-process opener probe passed **10 rounds / 20 child processes**:
+`/tmp/opencode/watch64-schema14-mp-90z8zj/report.json`. Each round copied the
+stopped W1 schema-13 database, rewrote only the copy's canonical path and
+identity anchor, then released two independent openers from a shared barrier.
+Both opened the same ledger identity at schema 14, the anchor reached 14,
+all table contents except the schema-version metadata were unchanged, and
+`foreign_key_check` was empty. The original W1 database bytes were unchanged.
+This tests concurrent openers with ordinary W1 history, not delegated-history
+coverage, traced lock overlap or crash/power-loss recovery; delegated history
+is covered by the separate migration fixtures above.
+
 ## Fresh recovery evidence (S2)
 
 `src/watch/recovery-evidence.ts` is a read-only collector. One call reads a
