@@ -78,6 +78,8 @@ export function captureInspection(value: unknown): SafeInspection {
 
 export interface SafeChildBinding {
   readonly available: boolean
+  /** Stable owner identifier; never an authorization flag. */
+  readonly ownerActivation: string | null
   readonly watchState: string | null
   readonly taskState: string | null
   readonly version: number | null
@@ -125,6 +127,7 @@ export function captureChildInspection(value: unknown): SafeChildInspection {
       child: null,
       binding: {
         available: false,
+        ownerActivation: null,
         watchState: null,
         taskState: null,
         version: null,
@@ -155,6 +158,7 @@ export function captureChildInspection(value: unknown): SafeChildInspection {
     child: captureWaitTask(field(value, "child")),
     binding: {
       available: binding !== null && field(binding, "available") === true,
+      ownerActivation: binding === null ? null : safeString(field(binding, "ownerActivation")),
       watchState: binding === null ? null : safeString(field(binding, "watchState")),
       taskState: binding === null ? null : safeString(field(binding, "taskState")),
       version: binding === null ? null : safeInteger(field(binding, "version")),

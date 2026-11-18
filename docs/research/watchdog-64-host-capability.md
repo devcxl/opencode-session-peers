@@ -862,6 +862,87 @@ correction, cross-owner transfer, sibling child matrices, running-child stop,
 child permission/form pending or production-entry/tuple support. The
 production observation tuple list remains empty.
 
+## W4 private parent-cascade probe
+
+`scripts/research/watchdog-64/run-cascade-probe.ts` is a separate opt-in W4
+runner. It uses the actual frozen host and actual watch modules through the
+private plugin, with the same source literal
+`cli/2.3.0-watchdog-lifecycle.1/linux/x64`. It never prompts, generates,
+interrupts, steers or starts a model turn.
+
+The positive chain:
+
+1. a root parent session and self-enrolled active alert task;
+2. two real one-hop children via `POST /api/session { parentID }`, read back
+   through the public session info;
+3. two controlled source grants through the actual `watchDelegationRpc`
+   prepare/confirm, then two actual `watch.delegate` enrollments;
+4. actual control pauses for child A, child B and the parent, each with a real
+   stored/drained/not-timed-out/quiesced `TaskStopReport`; children are paused
+   while the parent is still active so the actual delegation view remains
+   authorized;
+5. actual `watchRecoveryRpc` **parent-cascade** view/prepare/confirm with the
+   parent paused, alert, same-owner `resume-monitoring`, the correct expected
+   parent version and the candidate fresh collector;
+6. the parent returns active with generation exactly +1 and version exactly +1;
+   both non-terminal children stay paused with version +1 and unchanged owner
+   and generation; all reviewed source grants are revoked with version +1; no
+   new derived grant is claimed for alert children (the limited derived-grant
+   path is a backend fixture, not this real slice);
+7. the parent cascade audit records `intent=resume-monitoring`, the old/new
+   owner/generation/versions and the real parent host inbox ordinal; the old
+   parent finalizer refuses and the parent observer is null/unknown;
+8. a fresh controlled source grant to A only (no inheritance), then an actual
+   child-rebind prepare/confirm: A becomes active with generation +1 and
+   version +1, while B keeps its paused binding and budget and the parent and
+   A source are unchanged by the child rebind;
+9. a real control pause retry on already-paused B produces an actual report and
+   clears the cascade retirement; the parent's new source grant to B is then
+   refused by the new child duty fence before a challenge or any pending grant.
+
+The private RPC adds `cascadeRecovery` (strict view/prepare/confirm, actual
+`watchRecoveryRpc`) and `inspectCascade`. `inspectCascade` first requires the
+actual delegation view to be `ok` and to name the requested parent with a
+non-empty child set; a wrong caller or foreign parent is rejected **before any
+ledger query**. It then opens its own short-lived read-only SQLite connections
+(500 ms busy timeout, closed in `finally`) and reads only safe metadata:
+the latest parent-cascade audit intent/old-new owner/generation/versions, the
+target, scope, mode and real host ordinal/revision; the audit-child old/new
+binding/version and source/derived grant metadata; current source grant states;
+and the current child task binding (owner activation, state, version,
+generation, attempts). It never returns the nonce, terms, digest, goal or raw
+rows and is not an authorization entry; clients cannot supply a stop proof,
+consumed flag, force or consent.
+
+Every actual recovery call is pinned to the intended target session — the parent
+for cascade view/prepare/confirm and child A for its rebind prepare/confirm —
+with two available snapshots whose `sessionID` and `requestedSessionID` match
+that target, two permission rounds, two ask rounds and an empty inbox item list.
+The parent baseline is never substituted for a child target. Actual delivery
+count is zero, parent/A/B public inboxes are empty, and legitimate ordinal
+advances are recorded rather than treated as queued messages. Delegation,
+cascade and child-rebind prepare nonces stay in an in-memory set and are scanned
+literally in the probe log, server log and serialized report; produced output is
+redacted before stdout and marked failed if a nonce ever appears. Delegation
+prepare/confirm ok and typed failure facts are captured before any nonce access,
+and view/confirm are explicitly checked to carry no nonce.
+
+Run only after parent authorization:
+
+```sh
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
+  bun scripts/research/watchdog-64/run-cascade-probe.ts
+```
+
+This is an offline checkpoint: the payload and actual-module composition tests
+use the fake host transport. No real W4 run is recorded yet; the parent performs
+it after the independent backend race fix is integrated. W4 does not claim the
+real held stop race (the B duty/grant fence is demonstrated sequentially), the
+limited-correction derived-grant revocation, cross-owner transfer, sibling or
+grandchild recursion, running-session stop, child permission/form pending,
+production entry/whitelist support or full #64 recovery. The production
+observation tuple list remains empty.
+
 ## Known limits
 
 - No exactly-once or power-loss claim; the journal shares the Bus durable

@@ -130,6 +130,22 @@ interface SafeRecovery {
       readonly targetSessionID: string
       readonly mode: string
     }[]
+    readonly children: readonly {
+      readonly taskID: string
+      readonly targetSessionID: string
+      readonly ownerActivation: string
+      readonly generation: number
+      readonly version: number
+      readonly watchState: string
+      readonly taskState: string
+      readonly stopClosedAt: number | null
+      readonly sourceGrantID: string
+      readonly sourceGrantVersion: number
+      readonly sourceGrantState: string
+      readonly derivedGrantID: string | null
+      readonly derivedGrantVersion: number | null
+      readonly derivedGrantState: string | null
+    }[]
   } | null
   readonly missingEvidence: string | null
   readonly failure: { readonly code: string; readonly reason: string } | null
@@ -325,6 +341,22 @@ function safeRecovery(payload: WatchRecoveryPayload, operation: string): SafeRec
               version: grant.version,
               targetSessionID: grant.targetSessionID,
               mode: grant.mode,
+            })),
+            children: review.children.map((child) => ({
+              taskID: child.taskID,
+              targetSessionID: child.targetSessionID,
+              ownerActivation: child.ownerActivation,
+              generation: child.generation,
+              version: child.version,
+              watchState: child.watchState,
+              taskState: child.taskState,
+              stopClosedAt: child.stopClosedAt,
+              sourceGrantID: child.sourceGrantID,
+              sourceGrantVersion: child.sourceGrantVersion,
+              sourceGrantState: child.sourceGrantState,
+              derivedGrantID: child.derivedGrantID,
+              derivedGrantVersion: child.derivedGrantVersion,
+              derivedGrantState: child.derivedGrantState,
             })),
           },
     missingEvidence: payload.missingEvidence,
@@ -558,6 +590,7 @@ function readPendingDelegatedReview(path: string, taskID: string): PendingDelega
 
 const emptyChildBinding = (): ChildBindingRead => ({
   available: false,
+  ownerActivation: null,
   watchState: null,
   taskState: null,
   version: null,
@@ -567,6 +600,7 @@ const emptyChildBinding = (): ChildBindingRead => ({
 
 interface ChildBindingRead {
   readonly available: boolean
+  readonly ownerActivation: string | null
   readonly watchState: string | null
   readonly taskState: string | null
   readonly version: number | null
@@ -582,13 +616,14 @@ function readChildBinding(path: string, taskID: string): ChildBindingRead {
     database.run("PRAGMA busy_timeout = 500")
     const row = database
       .query(
-        `SELECT watch_state, task_state, version, generation, attempts_used
+        `SELECT owner_activation, watch_state, task_state, version, generation, attempts_used
          FROM watch_tasks WHERE task_id = ?`,
       )
       .get(taskID) as Record<string, unknown> | null
     if (row === null) return emptyChildBinding()
     return {
       available: true,
+      ownerActivation: safeString(row["owner_activation"]),
       watchState: safeString(row["watch_state"]),
       taskState: safeString(row["task_state"]),
       version: safeInteger(row["version"]),
@@ -597,6 +632,161 @@ function readChildBinding(path: string, taskID: string): ChildBindingRead {
     }
   } catch {
     return emptyChildBinding()
+  } finally {
+    try {
+      database?.close()
+    } catch {
+      // Inspection evidence must never fail the host action.
+    }
+  }
+}
+
+interface CascadeAuditRead {
+  readonly available: boolean
+  readonly audit: {
+    readonly oldOwnerActivation: string | null
+    readonly oldGeneration: number | null
+    readonly newOwnerActivation: string | null
+    readonly newGeneration: number | null
+    readonly oldParentVersion: number | null
+    readonly newParentVersion: number | null
+    readonly targetSessionID: string | null
+    readonly scopeDirectory: string | null
+    readonly scopePeerScope: string | null
+    readonly mode: string | null
+    readonly intent: string | null
+    readonly hostInboxOrdinal: number | null
+    readonly hostRevision: number | null
+    readonly confirmedAt: number | null
+  } | null
+  readonly children: readonly {
+    readonly taskID: string
+    readonly oldOwnerActivation: string | null
+    readonly oldGeneration: number | null
+    readonly newGeneration: number | null
+    readonly oldVersion: number | null
+    readonly newVersion: number | null
+    readonly sourceGrantID: string | null
+    readonly sourceGrantVersion: number | null
+    readonly derivedGrantID: string | null
+    readonly derivedGrantVersion: number | null
+    readonly taskStateBefore: string | null
+    readonly stopClosedAt: number | null
+    readonly ownerActivation: string | null
+    readonly watchState: string | null
+    readonly taskState: string | null
+    readonly version: number | null
+    readonly generation: number | null
+    readonly attemptsUsed: number | null
+  }[]
+  readonly grants: readonly {
+    readonly grantID: string | null
+    readonly version: number | null
+    readonly state: string | null
+    readonly mode: string | null
+    readonly targetSessionID: string | null
+  }[]
+}
+
+/** Read-only parent-cascade audit metadata; no nonce, terms, goal or raw rows. */
+function readCascadeAudit(path: string, parentTaskID: string): CascadeAuditRead {
+  let database: Database | undefined
+  try {
+    database = new Database(path, { readonly: true })
+    database.run("PRAGMA busy_timeout = 500")
+    const auditRow = database
+      .query(
+        `SELECT cascade_id, old_owner_activation, old_generation, new_owner_activation, new_generation,
+                old_parent_version, new_parent_version, target_session_id, scope_directory, scope_peer_scope,
+                mode, intent, host_inbox_ordinal, host_revision, confirmed_at
+         FROM watch_parent_cascade_audit
+         WHERE parent_task_id = ?
+         ORDER BY confirmed_at DESC LIMIT 1`,
+      )
+      .get(parentTaskID) as Record<string, unknown> | null
+    if (auditRow === null) {
+      return { available: true, audit: null, children: [], grants: [] }
+    }
+    const cascadeID = safeString(auditRow["cascade_id"])
+    const audit = {
+      oldOwnerActivation: safeString(auditRow["old_owner_activation"]),
+      oldGeneration: safeInteger(auditRow["old_generation"]),
+      newOwnerActivation: safeString(auditRow["new_owner_activation"]),
+      newGeneration: safeInteger(auditRow["new_generation"]),
+      oldParentVersion: safeInteger(auditRow["old_parent_version"]),
+      newParentVersion: safeInteger(auditRow["new_parent_version"]),
+      targetSessionID: safeString(auditRow["target_session_id"]),
+      scopeDirectory: safeString(auditRow["scope_directory"]),
+      scopePeerScope: safeString(auditRow["scope_peer_scope"]),
+      mode: safeString(auditRow["mode"]),
+      intent: safeString(auditRow["intent"]),
+      hostInboxOrdinal: safeInteger(auditRow["host_inbox_ordinal"]),
+      hostRevision: safeInteger(auditRow["host_revision"]),
+      confirmedAt: safeInteger(auditRow["confirmed_at"]),
+    }
+    const children: CascadeAuditRead["children"][number][] = []
+    if (cascadeID !== null) {
+      const rows = database
+        .query(
+          `SELECT task_id, old_owner_activation, old_generation, new_generation, old_version, new_version,
+                  source_grant_id, source_grant_version, derived_grant_id, derived_grant_version,
+                  task_state_before, stop_closed_at
+           FROM watch_parent_cascade_audit_children
+           WHERE cascade_id = ? ORDER BY task_id`,
+        )
+        .all(cascadeID) as Record<string, unknown>[]
+      for (const row of rows) {
+        const taskID = safeString(row["task_id"])
+        const task = taskID === null
+          ? null
+          : (database
+              .query(
+                `SELECT owner_activation, watch_state, task_state, version, generation, attempts_used
+                 FROM watch_tasks WHERE task_id = ?`,
+              )
+              .get(taskID) as Record<string, unknown> | null)
+        children.push({
+          taskID: taskID ?? "",
+          oldOwnerActivation: safeString(row["old_owner_activation"]),
+          oldGeneration: safeInteger(row["old_generation"]),
+          newGeneration: safeInteger(row["new_generation"]),
+          oldVersion: safeInteger(row["old_version"]),
+          newVersion: safeInteger(row["new_version"]),
+          sourceGrantID: safeString(row["source_grant_id"]),
+          sourceGrantVersion: safeInteger(row["source_grant_version"]),
+          derivedGrantID: safeString(row["derived_grant_id"]),
+          derivedGrantVersion: safeInteger(row["derived_grant_version"]),
+          taskStateBefore: safeString(row["task_state_before"]),
+          stopClosedAt: safeInteger(row["stop_closed_at"]),
+          ownerActivation: task === null ? null : safeString(task["owner_activation"]),
+          watchState: task === null ? null : safeString(task["watch_state"]),
+          taskState: task === null ? null : safeString(task["task_state"]),
+          version: task === null ? null : safeInteger(task["version"]),
+          generation: task === null ? null : safeInteger(task["generation"]),
+          attemptsUsed: task === null ? null : safeInteger(task["attempts_used"]),
+        })
+      }
+    }
+    const grantRows = database
+      .query(
+        `SELECT grant_id, version, state, mode, scope_target_session_id
+         FROM watch_delegation_grants WHERE parent_task_id = ? ORDER BY granted_at`,
+      )
+      .all(parentTaskID) as Record<string, unknown>[]
+    return {
+      available: true,
+      audit,
+      children,
+      grants: grantRows.map((row) => ({
+        grantID: safeString(row["grant_id"]),
+        version: safeInteger(row["version"]),
+        state: safeString(row["state"]),
+        mode: safeString(row["mode"]),
+        targetSessionID: safeString(row["scope_target_session_id"]),
+      })),
+    }
+  } catch {
+    return { available: false, audit: null, children: [], grants: [] }
   } finally {
     try {
       database?.close()
@@ -664,9 +854,11 @@ const WATCH_DEFINITION = {
     delegation: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     delegate: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     childRecovery: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    cascadeRecovery: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     show: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     inspect: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     inspectChild: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    inspectCascade: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     diagnostics: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
   },
   events: {},
@@ -1452,6 +1644,142 @@ export async function setupWatchProbe(
         }
       },
 
+      async cascadeRecovery(input: unknown) {
+        try {
+          const source = inputRecord(input, [
+            "operation",
+            "sessionID",
+            "parentTaskID",
+            "mode",
+            "intent",
+            "expectedVersion",
+            "challenge",
+            "termsDigest",
+          ])
+          const operation = requiredLiteral(source, "operation", ["view", "prepare", "confirm"] as const)
+          const sessionID = requiredString(source, "sessionID")
+          const parentTaskID = requiredString(source, "parentTaskID")
+          const mode = requiredLiteral(source, "mode", ["alert", "limited-correction"] as const) as WatchModeValue
+          const intent = requiredLiteral(source, "intent", [
+            "transfer-only",
+            "resume-monitoring",
+          ] as const) as RecoveryIntentValue
+          const expectedVersion = optionalPositive(source, "expectedVersion")
+          const challenge = optionalString(source, "challenge")
+          const termsDigest = optionalString(source, "termsDigest")
+          if (operation !== "view" && expectedVersion === undefined) {
+            return { ok: false, reason: "invalid-input" }
+          }
+          if (operation === "confirm" && (challenge === undefined || termsDigest === undefined)) {
+            return { ok: false, reason: "invalid-input" }
+          }
+          const request: Record<string, unknown> = {
+            operation,
+            branch: "parent-cascade",
+            sessionID,
+            parentTaskID,
+            mode,
+            intent,
+            ...(expectedVersion === undefined ? {} : { expectedVersion }),
+            ...(challenge === undefined ? {} : { challenge }),
+            ...(termsDigest === undefined ? {} : { termsDigest }),
+          }
+
+          const beforeTask =
+            operation === "confirm" ? watch.show({ sessionID, taskID: parentTaskID }).task : null
+          const beforeObservation =
+            operation === "confirm" && observer !== undefined ? observer.observationFor(parentTaskID) : null
+          const beforeReads = observationReads
+          const beforeCounts = {
+            snapshots: snapshotReads,
+            permissions: permissionReads,
+            asks: askReads,
+            replies: replyReads,
+          }
+          const portAvailable = evidencePortAvailable()
+          lastEvidence = null
+          currentSnapshots = []
+          let payload: WatchRecoveryPayload | undefined
+          let snapshots: readonly SafeSnapshotSummary[] = []
+          try {
+            payload = await watchRecoveryRpc(
+              {
+                enabled: true,
+                watch,
+                sessions: host.sessions,
+                directory: host.location.directory,
+                scopeFor: recoveryScopeFor,
+              },
+              request,
+            )
+          } finally {
+            snapshots = currentSnapshots
+            currentSnapshots = null
+          }
+          if (payload === undefined) throw new Error("the cascade recovery call returned no payload")
+          const afterObservation =
+            operation === "confirm" && observer !== undefined ? observer.observationFor(parentTaskID) : null
+          const reads = {
+            snapshots: snapshotReads - beforeCounts.snapshots,
+            permissions: permissionReads - beforeCounts.permissions,
+            asks: askReads - beforeCounts.asks,
+            replies: replyReads - beforeCounts.replies,
+          }
+          let oldFinalizer: { readonly quiesced: boolean; readonly reason: string | null } | null = null
+          if (
+            operation === "confirm" &&
+            payload.ok &&
+            beforeTask !== null &&
+            beforeTask.ownership === "this-instance" &&
+            executor !== undefined
+          ) {
+            oldFinalizer = await executor.finalizeTaskQuiescence({
+              taskID: parentTaskID,
+              ownerActivation: activationID,
+              generation: beforeTask.generation,
+              drained: true,
+              timedOut: false,
+            })
+          }
+          const evidenceNow = lastCollected()
+          const evidenceMissing = evidenceNow?.kind === "missing" ? evidenceNow.reason : null
+          log({
+            kind: "watch-op",
+            op: `cascade-recovery-${operation}`,
+            ok: payload.ok,
+            taskID: parentTaskID,
+            failureCode: payload.failure?.code ?? null,
+            missingReason: payload.missingEvidence ?? evidenceMissing,
+            evidenceMissing,
+            portAvailable,
+            snapshotsRead: reads.snapshots,
+            assistantReads: observationReads - beforeReads,
+            challenge: operation === "prepare" && payload.challenge !== null,
+            oldFinalizerQuiesced: oldFinalizer?.quiesced ?? null,
+          })
+          return {
+            ok: true,
+            operation,
+            payload: safeRecovery(payload, operation),
+            challenge: operation === "prepare" ? (payload.challenge?.challenge ?? null) : null,
+            termsDigest: operation === "prepare" ? (payload.challenge?.termsDigest ?? null) : null,
+            evidence: safeEvidence(evidenceNow),
+            evidenceMissing,
+            portAvailable,
+            snapshots,
+            reads,
+            observerBefore: safeObservation(beforeObservation),
+            observerAfter: safeObservation(afterObservation),
+            observationReads: observationReads - beforeReads,
+            oldTask: safeTask(beforeTask),
+            oldFinalizer,
+          }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
       async inspectChild(input: unknown) {
         try {
           const source = inputRecord(input, ["sessionID", "parentTaskID", "childTaskID"])
@@ -1525,6 +1853,43 @@ export async function setupWatchProbe(
               hostInboxOrdinal: pending.hostInboxOrdinal,
               hostRevision: pending.hostRevision,
             },
+          }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
+      async inspectCascade(input: unknown) {
+        try {
+          const source = inputRecord(input, ["sessionID", "parentTaskID"])
+          const sessionID = requiredString(source, "sessionID")
+          const parentTaskID = requiredString(source, "parentTaskID")
+          const view = await watch.delegationView({ sessionID, parentTaskID })
+          if (!view.ok || view.parentTaskID !== parentTaskID || view.children.length === 0) {
+            log({
+              kind: "watch-op",
+              op: "inspect-cascade",
+              ok: false,
+              taskID: parentTaskID,
+              audit: false,
+            })
+            return { ok: true, view: null, audit: null, children: [], grants: [] }
+          }
+          const audit = readCascadeAudit(ledgerPath, parentTaskID)
+          log({
+            kind: "watch-op",
+            op: "inspect-cascade",
+            ok: true,
+            taskID: parentTaskID,
+            audit: audit.audit !== null,
+          })
+          return {
+            ok: true,
+            view: safeDelegationView(view),
+            audit: audit.audit,
+            children: audit.children,
+            grants: audit.grants,
           }
         } catch (error) {
           if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
