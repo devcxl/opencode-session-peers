@@ -241,6 +241,7 @@ describeStop("one-task pause/drain", () => {
       ).toMatchObject({ ok: true, value: { state: "stopping" } })
     } finally {
       await app.whenSettled()
+      observer?.dispose()
       app.dispose()
       ledger.close()
     }
