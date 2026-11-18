@@ -54,9 +54,15 @@ export interface WatchRecoveryFeed {
   dispose(): void
 }
 
+export interface WatchRecoveryFeedOptions {
+  readonly refreshMs?: number
+  readonly onChange?: (listener: () => void) => () => void
+  readonly onInvalidate?: () => void
+}
+
 export function createWatchRecoveryFeed(
   source: WatchRecoveryFeedSource | undefined,
-  options: { readonly refreshMs?: number } = {},
+  options: WatchRecoveryFeedOptions = {},
 ): WatchRecoveryFeed {
   const refreshMs = options.refreshMs ?? REFRESH_MS
   const [state, setState] = createSignal<RecoveryPaneState>({ kind: "loading" })
@@ -68,10 +74,12 @@ export function createWatchRecoveryFeed(
   let epoch = 0
   let inFlightEpoch: number | undefined
   let timer: ReturnType<typeof setInterval> | undefined
+  let unsubscribeChange: (() => void) | undefined
 
   const read = (): void => {
     if (disposed || !opened || currentRequest === undefined) return
     if (source === undefined) {
+      options.onInvalidate?.()
       setState({
         kind: "failed",
         reason: "Recovery view is unavailable in this host/build.",
@@ -102,16 +110,21 @@ export function createWatchRecoveryFeed(
         if (disposed || !opened || requestEpoch !== epoch) return
         const payload = readWatchRecoveryPayload(answer)
         if (payload === undefined) {
+          options.onInvalidate?.()
           setState({
             kind: "failed",
             reason: "The recovery view response was not understood.",
           })
           return
         }
+        if (!payload.ok || payload.missingEvidence !== null || payload.failure !== null) {
+          options.onInvalidate?.()
+        }
         setState({ kind: "payload", payload })
       })
       .catch(() => {
         if (disposed || !opened || requestEpoch !== epoch) return
+        options.onInvalidate?.()
         setState({ kind: "failed", reason: "Could not read the recovery view." })
       })
       .finally(() => {
@@ -144,7 +157,13 @@ export function createWatchRecoveryFeed(
     opened = true
     if (!same) {
       epoch += 1
+      options.onInvalidate?.()
       setState({ kind: "loading" })
+    }
+    if (options.onChange !== undefined && unsubscribeChange === undefined) {
+      unsubscribeChange = options.onChange(() => {
+        refresh()
+      })
     }
     if (timer === undefined) timer = setInterval(read, refreshMs)
     read()
@@ -156,14 +175,20 @@ export function createWatchRecoveryFeed(
   }
 
   const apply = (payload: WatchRecoveryPayload): void => {
-    if (disposed || !opened) return
+    if (disposed) return
     epoch += 1
+    options.onInvalidate?.()
     setState({ kind: "payload", payload })
   }
 
   const close = (): void => {
     opened = false
     epoch += 1
+    options.onInvalidate?.()
+    if (unsubscribeChange !== undefined) {
+      unsubscribeChange()
+      unsubscribeChange = undefined
+    }
     if (timer !== undefined) {
       clearInterval(timer)
       timer = undefined

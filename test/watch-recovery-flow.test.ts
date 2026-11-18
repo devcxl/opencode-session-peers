@@ -10,6 +10,7 @@ import { describe, expect, test } from "bun:test"
 
 import {
   type RecoveryBranch,
+  type RecoveryCascadeChildView,
   type RecoveryChallengeView,
   type RecoveryReviewView,
   type WatchRecoveryPayload,
@@ -85,6 +86,27 @@ function mockChallenge(overrides: Partial<RecoveryChallengeView> = {}): Recovery
   }
 }
 
+function mockChild(overrides: Partial<RecoveryCascadeChildView> = {}): RecoveryCascadeChildView {
+  return {
+    taskID: "task_child_01",
+    targetSessionID: "ses_child_01",
+    ownerActivation: "act-old",
+    generation: 1,
+    version: 3,
+    watchState: "paused",
+    taskState: "in-progress",
+    stopClosedAt: 1_000,
+    sourceGrantID: "grant_src_01",
+    sourceGrantVersion: 2,
+    sourceGrantState: "granted",
+    derivedGrantID: "grant_der_01",
+    derivedGrantVersion: 1,
+    derivedGrantState: "granted",
+    goal: null,
+    ...overrides,
+  }
+}
+
 function mockPayload(overrides: Partial<WatchRecoveryPayload> = {}): WatchRecoveryPayload {
   return {
     ok: true,
@@ -101,6 +123,7 @@ function mockPayload(overrides: Partial<WatchRecoveryPayload> = {}): WatchRecove
 
 interface Harness {
   readonly flow: RecoveryFlow
+  readonly feed: ReturnType<typeof createWatchRecoveryFeed>
   readonly calls: WatchRecoveryCallRequest[]
   readonly toasts: { message: string; variant?: string }[]
   readonly setOpen: (open: boolean) => void
@@ -186,6 +209,7 @@ function setupHarness(options: {
   }
 
   const feed = createWatchRecoveryFeed(recoverySource)
+  feed.apply(mockPayload({ review: review ?? mockReview() }))
 
   const flow = createRecoveryFlow({
     port,
@@ -211,6 +235,7 @@ function setupHarness(options: {
 
   return {
     flow,
+    feed,
     calls,
     toasts,
     setOpen: (val) => {
@@ -227,6 +252,7 @@ function setupHarness(options: {
     },
     setReview: (r) => {
       review = r
+      if (r !== null) feed.apply(mockPayload({ review: r }))
     },
     nextEpoch: () => {
       epoch += 1
@@ -590,6 +616,222 @@ describe("WatchRecoveryFlow prepare and confirm", () => {
     // Second confirm attempt must NOT send RPC because nonce was consumed before the await
     await h.flow.confirm()
     expect(confirmAttempts).toBe(1)
+
+    h.dispose()
+  })
+
+  test("same count child replaced in prepare response rejects prepare", async () => {
+    const reviewed = mockReview({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      children: [mockChild({ taskID: "child_01" })],
+    })
+
+    const h = setupHarness({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      review: reviewed,
+      onCall: async () => {
+        return mockPayload({
+          challenge: mockChallenge({
+            branch: "parent-cascade",
+            parentTaskID: "task_parent_01",
+            taskID: "task_parent_01",
+            children: [mockChild({ taskID: "child_substitute_99" })], // MISMATCH child ID!
+            reviewSummary: WATCH_PARENT_CASCADE_TERMS,
+          }),
+        })
+      },
+    })
+
+    const prep = await h.flow.prepare()
+    expect(prep).toBeUndefined()
+    expect(h.toasts.some((t) => t.message.includes("does not match the reviewed task facts or collection"))).toBe(true)
+
+    h.dispose()
+  })
+
+  test("source grant version changed in prepare response rejects prepare", async () => {
+    const reviewed = mockReview({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      sourceGrants: [{ grantID: "g1", version: 1, targetSessionID: "ses_c1", mode: "alert" }],
+    })
+
+    const h = setupHarness({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      review: reviewed,
+      onCall: async () => {
+        return mockPayload({
+          challenge: mockChallenge({
+            branch: "parent-cascade",
+            parentTaskID: "task_parent_01",
+            taskID: "task_parent_01",
+            sourceGrants: [{ grantID: "g1", version: 2, targetSessionID: "ses_c1", mode: "alert" }], // MISMATCH version!
+            reviewSummary: WATCH_PARENT_CASCADE_TERMS,
+          }),
+        })
+      },
+    })
+
+    const prep = await h.flow.prepare()
+    expect(prep).toBeUndefined()
+    expect(h.toasts.some((t) => t.message.includes("does not match the reviewed task facts or collection"))).toBe(true)
+
+    h.dispose()
+  })
+
+  test("re-ordered children list with identical items matches and prepares successfully", async () => {
+    const childA = mockChild({ taskID: "child_a" })
+    const childB = mockChild({ taskID: "child_b" })
+
+    const reviewed = mockReview({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      children: [childA, childB],
+    })
+
+    const h = setupHarness({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      review: reviewed,
+      onCall: async () => {
+        return mockPayload({
+          challenge: mockChallenge({
+            branch: "parent-cascade",
+            parentTaskID: "task_parent_01",
+            taskID: "task_parent_01",
+            children: [childB, childA], // REORDERED identical items
+            reviewSummary: WATCH_PARENT_CASCADE_TERMS,
+          }),
+        })
+      },
+    })
+
+    const prep = await h.flow.prepare()
+    expect(prep).toBeDefined()
+    expect(prep?.branch).toBe("parent-cascade")
+
+    h.dispose()
+  })
+
+  test("source grant revoked on server between prepare and confirm rejects confirm", async () => {
+    const initialGrant = { grantID: "g1", version: 1, targetSessionID: "ses_c1", mode: "alert" as const }
+    const reviewed = mockReview({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      sourceGrants: [initialGrant],
+    })
+
+    const h = setupHarness({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      review: reviewed,
+      onCall: async (req) => {
+        if (req.operation === "prepare") {
+          return mockPayload({
+            challenge: mockChallenge({
+              branch: "parent-cascade",
+              parentTaskID: "task_parent_01",
+              taskID: "task_parent_01",
+              sourceGrants: [initialGrant],
+              reviewSummary: WATCH_PARENT_CASCADE_TERMS,
+            }),
+          })
+        }
+        return mockPayload()
+      },
+    })
+
+    await h.flow.prepare()
+    expect(h.calls).toHaveLength(1)
+
+    // Grant is revoked on server -> version changes from 1 to 2, task version stays unchanged
+    const updatedReview = mockReview({
+      branch: "parent-cascade",
+      parentTaskID: "task_parent_01",
+      sourceGrants: [{ grantID: "g1", version: 2, targetSessionID: "ses_c1", mode: "alert" }],
+    })
+    h.setReview(updatedReview)
+
+    // Confirm must fail closed without sending confirm RPC
+    await h.flow.confirm()
+    expect(h.calls.filter((c) => c.operation === "confirm")).toHaveLength(0)
+    expect(h.toasts.some((t) => t.message.includes("task facts, grants or collection changed"))).toBe(true)
+
+    h.dispose()
+  })
+
+  test("new missingEvidence arriving between prepare and confirm rejects confirm", async () => {
+    const h = setupHarness({
+      branch: "ordinary",
+      taskID: "task_01",
+      onCall: async (req) => {
+        if (req.operation === "prepare") {
+          return mockPayload({
+            challenge: mockChallenge({
+              taskID: "task_01",
+              reviewSummary: WATCH_RECOVERY_TERMS,
+            }),
+          })
+        }
+        return mockPayload()
+      },
+    })
+
+    await h.flow.prepare()
+    expect(h.calls).toHaveLength(1)
+
+    // Feed updates with missingEvidence on disk
+    h.feed.apply(
+      mockPayload({
+        missingEvidence: "executor stop proof unconfirmed",
+      }),
+    )
+
+    // Confirm must fail closed without sending confirm RPC
+    await h.flow.confirm()
+    expect(h.calls.filter((c) => c.operation === "confirm")).toHaveLength(0)
+    expect(h.toasts.some((t) => t.message.includes("not available or missing required facts"))).toBe(true)
+
+    h.dispose()
+  })
+
+  test("feed read failure between prepare and confirm rejects confirm without sending confirm RPC", async () => {
+    let failRead = false
+    const h = setupHarness({
+      branch: "ordinary",
+      taskID: "task_01",
+      onCall: async (req) => {
+        if (req.operation === "prepare") {
+          return mockPayload({
+            challenge: mockChallenge({
+              taskID: "task_01",
+              reviewSummary: WATCH_RECOVERY_TERMS,
+            }),
+          })
+        }
+        if (req.operation === "view" && failRead) {
+          throw new Error("RPC network failure")
+        }
+        return mockPayload()
+      },
+    })
+
+    h.feed.open({ sessionID: SELF, taskID: "task_01", mode: "alert", intent: "transfer-only" })
+    await h.flow.prepare()
+    expect(h.calls.filter((c) => c.operation === "prepare")).toHaveLength(1)
+
+    // Trigger feed read failure
+    failRead = true
+    h.feed.refresh()
+    await new Promise((r) => setTimeout(r, 10))
+
+    // Confirm must fail closed
+    await h.flow.confirm()
+    expect(h.calls.filter((c) => c.operation === "confirm")).toHaveLength(0)
+    expect(h.toasts.some((t) => t.message.includes("not available or missing required facts"))).toBe(true)
 
     h.dispose()
   })
