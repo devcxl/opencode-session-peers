@@ -505,6 +505,28 @@ the full recovery set (19 files including TUI/RPC/observer/flow) passed
 **255 / 0 / 1,333**. `tsc --noEmit` and `git diff --check` clean. This is
 plugin-side evidence, not production/real-host acceptance.
 
+### Parent-run concurrent cascade confirmation
+
+At `ed9d784`, two independent processes contended for one prepared parent
+cascade challenge in **10 rounds / 20 processes**:
+`/tmp/opencode/watch64-cascade-confirm-mp-wGS5JN/report.json`. Each round
+committed exactly once; the other confirmer returned `grant_expired`. Parent
+owner/generation/version advanced once, the child retained owner/generation and
+remained paused with version +1, the source grant was revoked once, one audit
+was written, attempts were unchanged and `foreign_key_check` was empty.
+Original W3 database bytes were unchanged.
+
+This is a ledger transaction fixture using copies of the stopped W3 database
+with copy-local identity/path rewrites, real ledger pause/stop APIs and a
+**synthetic typed host fence**. It covers one zero-attempt child, alert mode
+and cross-owner confirmation, not fresh real-host evidence, service-root races,
+coordinator proof, spent-budget races or crash/power-loss recovery. The shared
+release barrier does not trace lock overlap. Nonces stayed in process memory
+and child environments, not the report. An initial harness error referenced
+the nonexistent `attempt_id` column before launching any child; its failed
+report is retained at
+`/tmp/opencode/watch64-cascade-confirm-mp-xrETK0/failed-report.json`.
+
 The parent integrated S4a1 plus the post-disable PRAGMA failure fix and ran
 12 focused files: **167 pass / 0 fail / 1,175 expectations**, with typecheck
 and diff checks clean. The new injected PRAGMA-read failure leaves schema 13,
