@@ -12,7 +12,7 @@ The UI lane implements:
 3. Strict branch routing: validates branch parameters per branch (`ordinary`, `child-rebind`, `parent-cascade`), derives expected versions directly from fresh review, and strictly rejects unknown branches.
 4. Robust challenge nonce security: flow run-tokens (`flowToken`), complete canonical review-to-challenge binding verification (`matchCascadeChildren`, `matchSourceGrants` with JSON-serialized tuples), real-clock expiry checks before confirm (`now() >= challenge.expiresAt`), pre-consumption of local nonce before confirm RPC, and feed close epoch invalidation.
 5. Feed change invalidation closed loop: `watchChanged` synchronously invalidates pending flow tokens and sets loading before read completes; feed revision increments on changes causing dialog to reset to inspect.
-6. Complete collection review and small terminal visibility: paginated review for cascade children (<=64) and source grants (<=64) with tabbed switching so small terminals (height <= 35) never push confirmation buttons off screen; non-secret review metadata preserved in the confirmation safe view.
+6. Complete collection review and small terminal visibility: paginated review for cascade children (<=64) and source grants (<=64), verified with tabbed switching at 140 columns × 35 rows; non-secret review metadata preserved in the confirmation safe view. Smaller dimensions and arbitrarily long content are not covered by that result.
 7. Accurate user copy and eligibility: true `resultingWatchState` reflection (active vs paused), `(not available / hidden)` for `goal === null`, `stopClosedAt === null` rendered as `no closure proof`, `stopClosedAt >= 0` valid timestamp formatting, and disabled prepare actions when missing quiescence facts or authority gates.
 
 ---
@@ -66,7 +66,7 @@ The implementation adheres to the existing OpenTUI modular patterns (`src/tui/`)
   - `review`: Full canonical terms review, quiescence reminders, 3 cumulative attempts budget warning, paginated collection tables. Includes `tab` key handler to toggle between Children and Source Grants tables. If `missingEvidence !== null` or gates closed, prepare action is disabled and view remains read-only.
   - `confirm`: Final challenge review showing terms digest, target, resulting watch state, expiration, and frozen prepared collection tables (`prep.children` and `prep.sourceGrants`) before consumption.
 - Reactive cancellation: feed revision change, task version advancement, or parent version change automatically resets active stages to `inspect` and clears pending challenges.
-- Small terminal layout: compact confirm metadata and tabbed toggle between Children and Source Grants (`tab`) and arrow pagination (`left`/`right`) ensure all critical keys (`y: confirm transfer`, `n: cancel`) are always visible without screen overflow even at height <= 35.
+- Small terminal layout: compact confirm metadata, table tabs and arrow pagination keep the prepare/confirm hints visible in the tested 140 × 35 fixture. The parent additionally checked the full canonical cascade terms and child/source item 64 **before prepare**, then the frozen source item and confirmation hint. Whitespace-only normalization accounts for terminal line wrapping; missing terms or clipped entries still fail the assertions. This does not establish visibility at every smaller terminal size.
 
 ### 2.6 Wiring and Lifecycle: `src/tui/watch-command.tsx` & `src/tui/watch-dialog.tsx`
 - Integrates `r: responsibility recovery` shortcut within the main watch dialog's task pane.
@@ -108,6 +108,13 @@ All tests executed with Bun 1.4.4 (`/tmp/opencode/bun-1.4.4/bun-linux-x64/bun`):
 - `test/boundaries.test.ts`: Strict isolation of `domain/` and `host/` layers without context leakage (7 pass).
 - Aggregate recovery test suite: 106 pass, 0 fail, 0 skip across 13 test files.
 - `tsc --noEmit`: Full TypeScript project compilation passes with 0 errors.
+
+Later parent integration verification: post-await review changes and strict
+child-source fixtures were integrated in `be67f65`; 115 targeted tests across
+12 UI/backend/probe files passed, with typecheck clean. The additional small
+terminal pre-prepare assertions in `e98ffae` passed the focused 64-item dialog
+case (18 expectations). These are targeted checks, not full-suite or real-host
+UI acceptance.
 
 ---
 
