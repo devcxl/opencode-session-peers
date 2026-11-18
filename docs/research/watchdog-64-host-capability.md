@@ -148,7 +148,7 @@ TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=core WATCH6
 TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=journal WATCH64_KEEP_SCRATCH=1 \
   bun scripts/research/watchdog-64/run-probe.ts
 
-# typed S1 port (separate run; prepared, not yet run by this checkpoint)
+# typed S1 port (separate passing run)
 TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 WATCH64_PROBE_SCENARIOS=typed WATCH64_KEEP_SCRATCH=1 \
   bun scripts/research/watchdog-64/run-probe.ts
 ```
@@ -340,7 +340,7 @@ trees are parent-owned; retention and cleanup are the parent's responsibility.
 `modelRequestMeasured` and `externalModelEndpointMeasured` remain `false`; no
 provider-call counter is claimed.
 
-### Typed S1 probe (prepared; awaiting candidate run)
+### Typed S1 probe (candidate run passed)
 
 `WATCH64_PROBE_SCENARIOS=typed` is a separate scenario that validates the real
 S1 port rather than the research decoder. The probe plugin imports the
@@ -364,22 +364,31 @@ no user prompt, starts no journal admission, consumes no event stream and does
 not call prompt/generate/interrupt/steer. It does not repeat the core
 eviction/restart scenarios. Core/journal remain separate runs.
 
-This checkpoint has pure tests for the composition (real plugin setup ->
-`typedRead` -> production `sessionObservation` -> fake `ctx.session.observe`)
-but **has not run the typed scenario on the candidate**. The parent will run it
-and inspect the report. Late abort, close timeout and quarantine remain pure S1
-tests; the real typed run does not claim a subscriber count or blocked-init
-evidence. The planned/verified claims come from the typed checks and are not
-hardcoded.
+Pure composition tests cover real plugin setup -> `typedRead` -> production
+`sessionObservation` -> fake `ctx.session.observe`. The parent also ran the
+same S1 module on the frozen candidate:
+
+- report: `/tmp/opencode/watch64-typed-report.EOFJrH.json`;
+- scratch: `/tmp/opencode/opencode/watchdog-64-observation-buJ8Bi`;
+- `ok=true`, exit 0, **50 checks / 0 failed**, **5 verified claims**;
+- PID 3572437 / port 35279 stopped after SIGTERM, port closed;
+- live registry digest remained `fe79ebf3151c4a3fdb132d6b3193fca2`;
+- the pinned version/hash matched, two reads opened/closed two handles with
+  zero pending/active handles, and missing/cross-location/owning-location
+  results matched the contract. No user prompt was admitted.
+
+Late abort, close timeout and quarantine remain pure S1 tests; this run does
+not claim a subscriber count or blocked-init evidence. Model/provider request
+counters remain unmeasured. These are separate core, journal and typed runs,
+not a combined full recovery protocol.
 
 ### Checkpoint status and residual risk
 
-The probe harness is complete for the covered core/journal scenarios; this
-worktree did not start a serve. The evidence is the parent's fourth/fifth runs
-above. It does **not** add a typed production adapter, whitelist or tuple
-support, and it does not claim full #64 recovery or a full session-peers protocol
-run. Independent advisor review was not available (quota 429), so no
-independent-review pass is claimed.
+The probe harness is complete for the covered core/journal/typed scenarios.
+The S1 host port exists, but production recovery does not consume it. No
+whitelist or tuple support was added, and no full #64 recovery or full
+session-peers protocol acceptance is claimed. Independent acceptance review
+has not been completed; earlier advisory attempts hit quota 429.
 
 The previously listed eviction/cleanup checks passed in core. Remaining work is
 the “Not covered” list: forms, user-input `deliver`/model transitions/retry,
