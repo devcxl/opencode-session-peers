@@ -351,13 +351,58 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
 
     const challenge = payload.challenge
 
-    // Compare challenge parameters against reviewed facts
+    // Compare challenge parameters against reviewed facts with post-await freshness
+    const currentPanel = deps.panel()
     const currentFeedState = deps.feed.state()
+    if (
+      currentFeedState.kind !== "payload" ||
+      !currentFeedState.payload.ok ||
+      currentFeedState.payload.failure !== null ||
+      currentFeedState.payload.missingEvidence !== null
+    ) {
+      port.toast(
+        "Could not prepare responsibility recovery: the recovery view changed or is no longer available.",
+        "error",
+      )
+      pending = undefined
+      preparedEpoch = undefined
+      feed.refresh()
+      return undefined
+    }
+
     const currentReview =
-      panel.review ?? (currentFeedState.kind === "payload" ? currentFeedState.payload.review : null)
+      currentPanel.review ?? currentFeedState.payload.review
     if (!currentReview) {
       port.toast(
         "Could not prepare responsibility recovery: the reviewed task is no longer available.",
+        "error",
+      )
+      pending = undefined
+      preparedEpoch = undefined
+      feed.refresh()
+      return undefined
+    }
+
+    // Verify pre-await activeReview matches post-await currentReview; if review changed, drop challenge
+    const matchReviewedIdentity =
+      currentReview.branch === activeReview.branch &&
+      currentReview.mode === activeReview.mode &&
+      currentReview.intent === activeReview.intent &&
+      currentReview.deployment === activeReview.deployment &&
+      currentReview.oldOwnerActivation === activeReview.oldOwnerActivation &&
+      currentReview.oldGeneration === activeReview.oldGeneration &&
+      currentReview.newOwnerActivation === activeReview.newOwnerActivation &&
+      currentReview.targetSessionID === activeReview.targetSessionID &&
+      currentReview.expectedTaskVersion === activeReview.expectedTaskVersion &&
+      currentReview.expectedParentVersion === activeReview.expectedParentVersion &&
+      currentReview.parentTaskID === activeReview.parentTaskID &&
+      currentReview.childTaskID === activeReview.childTaskID &&
+      matchCascadeChildren(currentReview.children, activeReview.children) &&
+      matchSourceGrants(currentReview.sourceGrants, activeReview.sourceGrants)
+
+    if (!matchReviewedIdentity) {
+      port.toast(
+        "Could not prepare responsibility recovery: the reviewed task facts or grants changed during prepare; review again before confirming.",
         "error",
       )
       pending = undefined
@@ -377,10 +422,10 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
     const matchTargetSession = challenge.targetSessionID === currentReview.targetSessionID
     const expectedTask =
       branch === "child-rebind"
-        ? (currentReview.childTaskID ?? panel.childTaskID)
+        ? (currentReview.childTaskID ?? currentPanel.childTaskID)
         : branch === "parent-cascade"
-          ? (currentReview.parentTaskID ?? panel.parentTaskID)
-          : panel.taskID
+          ? (currentReview.parentTaskID ?? currentPanel.parentTaskID)
+          : currentPanel.taskID
     const matchTaskID = expectedTask !== undefined ? challenge.taskID === expectedTask : true
     const matchExpectedVersion = challenge.expectedTaskVersion === currentReview.expectedTaskVersion
     const matchExpectedParentVersion =
@@ -389,6 +434,26 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
     const matchChildTask = challenge.childTaskID === currentReview.childTaskID
     const matchChildren = matchCascadeChildren(challenge.children, currentReview.children)
     const matchSources = matchSourceGrants(challenge.sourceGrants, currentReview.sourceGrants)
+
+    if (branch === "child-rebind") {
+      const targetChildSession = challenge.targetSessionID
+      const matchingGrant = currentReview.sourceGrants.find(
+        (g) =>
+          g.grantID === challenge.sourceGrantID &&
+          g.version === challenge.sourceGrantVersion &&
+          g.targetSessionID === targetChildSession,
+      )
+      if (!matchingGrant) {
+        port.toast(
+          "Could not prepare responsibility recovery: the child challenge source grant does not match reviewed grants.",
+          "error",
+        )
+        pending = undefined
+        preparedEpoch = undefined
+        feed.refresh()
+        return undefined
+      }
+    }
 
     if (
       !matchBranch ||
@@ -414,26 +479,6 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
       preparedEpoch = undefined
       feed.refresh()
       return undefined
-    }
-
-    if (branch === "child-rebind") {
-      const targetChildSession = challenge.targetSessionID
-      const matchingGrant = currentReview.sourceGrants.find(
-        (g) =>
-          g.grantID === challenge.sourceGrantID &&
-          g.version === challenge.sourceGrantVersion &&
-          g.targetSessionID === targetChildSession,
-      )
-      if (!matchingGrant) {
-        port.toast(
-          "Could not prepare responsibility recovery: the child challenge source grant does not match reviewed grants.",
-          "error",
-        )
-        pending = undefined
-        preparedEpoch = undefined
-        feed.refresh()
-        return undefined
-      }
     }
 
     const canonicalTerms = canonicalTermsFor(branch)
@@ -476,14 +521,14 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
   const confirm = async (): Promise<void> => {
     if (inFlight) return
     const challenge = pending
-    const panel = deps.panel()
+    const currentPanel = deps.panel()
     if (
       challenge === undefined ||
       preparedEpoch === undefined ||
       deps.epoch() !== preparedEpoch ||
       deps.isDisposed() ||
-      !panel.open ||
-      panel.sessionID === undefined
+      !currentPanel.open ||
+      currentPanel.sessionID === undefined
     ) {
       pending = undefined
       preparedEpoch = undefined
@@ -522,7 +567,7 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
     }
 
     // Verify challenge against current active review before confirming
-    const currentReview = panel.review ?? feedState.payload.review
+    const currentReview = currentPanel.review ?? feedState.payload.review
     if (!currentReview) {
       pending = undefined
       preparedEpoch = undefined
@@ -545,10 +590,10 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
     const matchTargetSession = challenge.targetSessionID === currentReview.targetSessionID
     const expectedTask =
       challenge.branch === "child-rebind"
-        ? (currentReview.childTaskID ?? panel.childTaskID)
+        ? (currentReview.childTaskID ?? currentPanel.childTaskID)
         : challenge.branch === "parent-cascade"
-          ? (currentReview.parentTaskID ?? panel.parentTaskID)
-          : panel.taskID
+          ? (currentReview.parentTaskID ?? currentPanel.parentTaskID)
+          : currentPanel.taskID
     const matchTaskID = expectedTask !== undefined ? challenge.taskID === expectedTask : true
     const matchExpectedVersion = challenge.expectedTaskVersion === currentReview.expectedTaskVersion
     const matchExpectedParentVersion =
@@ -557,6 +602,26 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
     const matchChildTask = challenge.childTaskID === currentReview.childTaskID
     const matchChildren = matchCascadeChildren(challenge.children, currentReview.children)
     const matchSources = matchSourceGrants(challenge.sourceGrants, currentReview.sourceGrants)
+
+    if (challenge.branch === "child-rebind") {
+      const targetChildSession = challenge.targetSessionID
+      const matchingGrant = currentReview.sourceGrants.find(
+        (g) =>
+          g.grantID === challenge.sourceGrantID &&
+          g.version === challenge.sourceGrantVersion &&
+          g.targetSessionID === targetChildSession,
+      )
+      if (!matchingGrant) {
+        pending = undefined
+        preparedEpoch = undefined
+        port.toast(
+          "Could not confirm responsibility recovery: the child challenge source grant does not match reviewed grants.",
+          "error",
+        )
+        feed.refresh()
+        return
+      }
+    }
 
     if (
       !matchBranch ||
@@ -584,30 +649,10 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
       return
     }
 
-    if (challenge.branch === "child-rebind") {
-      const targetChildSession = challenge.targetSessionID
-      const matchingGrant = currentReview.sourceGrants.find(
-        (g) =>
-          g.grantID === challenge.sourceGrantID &&
-          g.version === challenge.sourceGrantVersion &&
-          g.targetSessionID === targetChildSession,
-      )
-      if (!matchingGrant) {
-        pending = undefined
-        preparedEpoch = undefined
-        port.toast(
-          "Could not confirm responsibility recovery: the child challenge source grant does not match reviewed grants.",
-          "error",
-        )
-        feed.refresh()
-        return
-      }
-    }
-
     if (
-      challenge.expectedTaskVersion !== panel.expectedVersion ||
+      challenge.expectedTaskVersion !== currentPanel.expectedVersion ||
       (challenge.expectedParentVersion !== null &&
-        challenge.expectedParentVersion !== panel.expectedParentVersion)
+        challenge.expectedParentVersion !== currentPanel.expectedParentVersion)
     ) {
       pending = undefined
       preparedEpoch = undefined
@@ -623,7 +668,7 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
     if (source === undefined) return
 
     const startedEpoch = deps.epoch()
-    const sessionID = panel.sessionID
+    const sessionID = currentPanel.sessionID
     const branch = challenge.branch
 
     // One-time pre-consumption of local nonce BEFORE the await!
