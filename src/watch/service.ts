@@ -1140,8 +1140,20 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     if (!parentLink.ok || parentLink.value !== null) {
       missing.push("the parent task is itself a delegated child; source inheritance is not recursive")
     }
-    if (childSessionA === null || childSessionA.parentID !== parent.targetSessionID) {
-      missing.push("the child's fresh one-hop parent does not match the parent task")
+    if (parentSessionA === null) {
+      missing.push("the parent session's fresh facts are unavailable")
+    } else if (parentScope !== null && parentSessionA.directory !== parentScope.directory) {
+      missing.push("the parent session directory contradicts the current plugin scope")
+    }
+    if (childSessionA === null) {
+      missing.push("the child session's fresh facts are unavailable")
+    } else {
+      if (childSessionA.parentID !== parent.targetSessionID) {
+        missing.push("the child's fresh one-hop parent does not match the parent task")
+      }
+      if (childScope !== null && childSessionA.directory !== childScope.directory) {
+        missing.push("the child session directory contradicts the current plugin scope")
+      }
     }
     if (parentScope === null || childScope === null) {
       missing.push("the current location and plugin scope cannot be verified")
@@ -1425,6 +1437,11 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     if (!parentLink.ok || parentLink.value !== null) {
       missing.push("the parent task is itself a delegated child; source inheritance is not recursive")
     }
+    if (parentSessionB === null) {
+      missing.push("the parent session's fresh facts are unavailable")
+    } else if (parentScope !== null && parentSessionB.directory !== parentScope.directory) {
+      missing.push("the parent session directory contradicts the current plugin scope")
+    }
     for (const child of childReads) {
       if (child.facts.stop.state !== "quiesced" || child.facts.stop.closedAt === null) {
         missing.push(`the child ${child.child.task.taskID} has no closed quiescence proof`)
@@ -1444,8 +1461,15 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       ) {
         missing.push(`the child ${child.child.task.taskID} is at another location or scope`)
       }
-      if (child.session === null || child.session.parentID !== parent.targetSessionID) {
-        missing.push(`the child ${child.child.task.taskID} has no fresh one-hop parent match`)
+      if (child.session === null) {
+        missing.push(`the child ${child.child.task.taskID} has no fresh session facts`)
+      } else {
+        if (child.session.parentID !== parent.targetSessionID) {
+          missing.push(`the child ${child.child.task.taskID} has no fresh one-hop parent match`)
+        }
+        if (child.scope !== null && child.session.directory !== child.scope.directory) {
+          missing.push(`the child ${child.child.task.taskID} session directory contradicts its plugin scope`)
+        }
       }
     }
     for (const grant of activeGrants) {

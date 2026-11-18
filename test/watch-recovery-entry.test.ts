@@ -470,6 +470,7 @@ describeEntry("delegated recovery entry", () => {
     const opened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => oldInstance.host.now() })
     if (!opened.ok) throw new Error(`${opened.code}: ${opened.detail}`)
     const ledger = opened.ledger
+    let newInstanceClosed = false
     try {
       const parent = await enrollParent(oldInstance.host)
       const { childTaskID } = await delegate(oldInstance, parent.taskID, parent.version)
@@ -546,12 +547,13 @@ describeEntry("delegated recovery entry", () => {
       })
       await waitFor(() => newInstance.host.lookups.filter((id) => id === CHILD).length > baseThree)
       const unloading = newInstance.unload()
+      newInstanceClosed = true
       gateThree.resolve()
       const closing = readWatchRecoveryPayload(await pendingThree)
       expect(closing).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_UNAVAILABLE" } })
       await unloading
     } finally {
-      await newInstance.unload()
+      if (!newInstanceClosed) await newInstance.unload()
       await oldInstance.unload()
       ledger.close()
     }

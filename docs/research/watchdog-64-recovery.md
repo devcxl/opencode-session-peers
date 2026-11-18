@@ -209,12 +209,15 @@ instead of silently truncating. `confirm` never accepts a child/source list.
 branch-specific parent/child/expectedParentVersion fields, and requires derived
 grant id/version/state to be all null or all present. Only an omitted branch
 defaults to legacy ordinary. A source-only/limited source echoed in a
-child-rebind challenge keeps its **actual** source mode, not the requested
-child mode. A cascade child's `stopClosedAt: null` means no proof (zero is a
+child-rebind challenge keeps its **actual** source mode (`source_grant_mode`
+is persisted in the private challenge), not the requested child mode. A cascade child's `stopClosedAt: null` means no proof (zero is a
 real epoch), and a redacted child goal is `null`, never a false empty string.
 The service rejects a parent task that is itself a delegated child, while a
 self-enrolled parent may have a real host parent session (no extra root-only
-restriction). The entry-registered test drives parent cascade →
+restriction). A missing parent session fact is never evidence, even when two
+reads agree: both parent and every child session fact must be present and its
+directory must equal the fresh plugin-scope directory. Child-rebind and
+parent-cascade apply the same rule. The entry-registered test drives parent cascade →
 explicit new parent source → original-child same-task rebind with real ledger,
 and asserts no prompt/generation/interrupt/steer and no raw nonce in view/audit.
 
@@ -315,6 +318,10 @@ Bun 1.4.4, real SQLite:
   identity/budget and paused state; ambiguous branch fields and stale confirm
   are refused; one-hop/source/closing changes during prepare refuse without a
   returned challenge; no model calls or raw nonce leakage.
+- `test/watch-recovery-branch-service.test.ts`: 2 pass — stable null parent
+  facts and stable session/scope directory contradictions refuse both
+  child-rebind and parent-cascade prepare/confirm without consuming or changing
+  owner/grant; a nested self-enrolled parent is allowed.
 - `test/watch-recovery-ledger.test.ts`: 12 pass — limited forward keeps task/
   goal/target/session/budget, old grant revoked, new explicit grant, new owner
   reserve allowed and old owner denied; alert revokes grant/no new grant;
