@@ -326,6 +326,38 @@ function cascadedChild(
 }
 
 
+
+/**
+ * Test-only proxy: fail the first `PRAGMA foreign_keys` read after the
+ * migration disabled enforcement. Everything else runs on the real Database.
+ */
+function failFirstForeignKeysRead(db: Database): Database {
+  let failed = false
+  return new Proxy(db, {
+    get(target, property) {
+      if (property === "query") {
+        return (sql: string, ...args: unknown[]) => {
+          const statement = (target.query as (sql: string, ...rest: unknown[]) => unknown)(sql, ...args)
+          if (failed || !sql.includes("PRAGMA foreign_keys")) return statement
+          return new Proxy(statement as object, {
+            get(inner, innerProperty) {
+              if (innerProperty === "get") {
+                return () => {
+                  failed = true
+                  throw new Error("injected foreign_keys read failure")
+                }
+              }
+              return Reflect.get(inner, innerProperty, inner)
+            },
+          })
+        }
+      }
+      const value = Reflect.get(target, property, target)
+      return typeof value === "function" ? Function.prototype.bind.call(value, target) : value
+    },
+  }) as unknown as Database
+}
+
 function downgradeToSchema13(path: string): void {
   const raw = new Database(path)
   const tables = [
@@ -1986,6 +2018,68 @@ describeLedger("delegated recovery ledger", () => {
     expect(version.value).toBe("13")
     expect(fk.foreign_keys).toBe(1)
     expect(sql.sql).not.toContain("resume-monitoring")
+  })
+
+  test("schema 14 restores foreign key enforcement when the post-disable pragma read fails", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    const path = ledger.path
+    const ledgerId = ledger.ledgerId
+    let parentID = ""
+    let cascadeAuditID = ""
+    try {
+      const setup = cascadedChild(ledger, clock)
+      parentID = setup.parent.taskID
+      const inspect = new Database(path)
+      cascadeAuditID = (
+        inspect.query("SELECT cascade_id FROM watch_parent_cascade_audit ORDER BY confirmed_at LIMIT 1").get() as {
+          cascade_id: string
+        }
+      ).cascade_id
+      inspect.close()
+    } finally {
+      ledger.close()
+    }
+    downgradeToSchema13(path)
+
+    const broken = new Database(path)
+    expect(() =>
+      migrateSchema13To14(failFirstForeignKeysRead(broken), {
+        ledgerId,
+        canonicalPath: path,
+        protocolVersion: 1,
+      }),
+    ).toThrow(/injected foreign_keys read failure/)
+    const version = broken.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+      value: string
+    }
+    const fk = broken.query("PRAGMA foreign_keys").get() as { foreign_keys?: number }
+    const sql = broken
+      .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'watch_delegated_recovery_challenges'")
+      .get() as { sql: string }
+    const audits = broken.query("SELECT cascade_id FROM watch_parent_cascade_audit").all()
+    broken.close()
+    expect(version.value).toBe("13")
+    expect(fk.foreign_keys).toBe(1)
+    expect(sql.sql).not.toContain("resume-monitoring")
+    expect(audits).toEqual([{ cascade_id: cascadeAuditID }])
+
+    // With the fault gone the same database completes the real 13→14 copy.
+    const reopened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
+    if (!reopened.ok) throw new Error(`${reopened.code}: ${reopened.detail}`)
+    try {
+      const inspect = new Database(path)
+      const migrated = inspect.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as {
+        value: string
+      }
+      const migratedAudits = inspect.query("SELECT cascade_id FROM watch_parent_cascade_audit").all()
+      inspect.close()
+      expect(migrated.value).toBe("14")
+      expect(migratedAudits).toEqual(audits)
+      expect(reopened.ledger.show({ taskID: parentID, sessionID: PARENT })).toMatchObject({ ok: true })
+    } finally {
+      reopened.ledger.close()
+    }
   })
 
   test("child resume does not consume its challenge when the source grant is revoked", () => {

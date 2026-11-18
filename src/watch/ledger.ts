@@ -1732,9 +1732,9 @@ export function migrateSchema13To14(
     readonly protocolVersion: number
   },
 ): void {
-  db.run("PRAGMA foreign_keys = OFF")
-  const pragma = db.query("PRAGMA foreign_keys").get() as { foreign_keys?: number }
   try {
+    db.run("PRAGMA foreign_keys = OFF")
+    const pragma = db.query("PRAGMA foreign_keys").get() as { foreign_keys?: number }
     if (pragma.foreign_keys !== 0) {
       throw new LedgerFailure("unsupported_schema", "foreign key enforcement could not be disabled safely")
     }

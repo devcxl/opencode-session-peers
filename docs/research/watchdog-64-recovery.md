@@ -9,9 +9,10 @@ challenge/confirm/terms/audit rows for all three branches. S3b adds the sole
 ordinary baseline/confirm transaction for resume: same-activation resume is
 paused-only, while cross-owner active/paused resume keeps the existing full
 baseline rules. S4a1 adds schema 14 and the delegated child-rebind resume;
-parent-cascade resume remains unsupported. Production still has no verified
-host observation adapter wired, so production limited/resume remains
-unavailable. The model-facing `resume`/`transfer` operations
+parent-cascade resume remains unsupported. Production wires the recovery
+evidence port in `src/index.ts`, but `VERIFIED_OBSERVATION_TUPLES` is empty, so
+no verified observation port is available and production limited/resume
+remains unavailable. The model-facing `resume`/`transfer` operations
 remain explicitly unavailable, and a paused task is never silently resumed by
 a changed owner.
 
@@ -424,13 +425,13 @@ parent/source/siblings and budget/episode/timing rows are untouched. The typed
 prepare/confirm and checks the child audit ordinal, parent stability and no
 send. Parent-cascade resume is still refused by the service and ledger.
 
-Targeted S4a1 verification: `watch-delegated-recovery-ledger` 28 pass,
+Targeted S4a1 verification: `watch-delegated-recovery-ledger` 29 pass,
 `watch-recovery-branch-service` 5, `watch-recovery-entry` 3,
 `watch-recovery-rpc` 4, `watch-task-stop` 7, `watch-lifecycle` 17,
 `watch-correction-ledger` 35, `watch-recovery-ledger` 27 and
-`watch-recovery-service` 19: **145 pass / 866 expectations across 9 files**;
+`watch-recovery-service` 19: **146 pass / 874 expectations across 9 files**;
 the full recovery set (19 files including TUI/RPC/observer/flow) passed
-**240 / 0 / 1,224**. `tsc --noEmit` and `git diff --check` clean. The schema fixture checks a true
+**241 / 0 / 1,232**. `tsc --noEmit` and `git diff --check` clean. The schema fixture checks a true
 13→14 copy with legacy NULL, canonical FKs, a refused unmanaged index and a
 changed-identity rollback that restores foreign-key enforcement. This is
 plugin-side evidence, not production/real-host acceptance.
