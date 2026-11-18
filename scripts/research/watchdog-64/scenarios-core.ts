@@ -1,9 +1,10 @@
 /**
  * The zero-prompt `core` scenarios.
  *
- * Idle baseline, missing/cross-location fail-closed, immediate move and delete
- * barriers, close/abort/return behaviour and location eviction. The move wake
- * has no eligible input and therefore prepares no model request.
+ * Idle baseline, missing/cross-location fail-closed, the normal move-control
+ * path and delete barriers, close/abort/return behaviour and location eviction.
+ * The move path delivers an internal `move` control item before any model
+ * select/resolve; no user prompt is admitted and no model request is prepared.
  */
 
 import { randomUUID } from "node:crypto"
@@ -24,7 +25,6 @@ import {
   closeObservation,
   idleExecution,
   ObservationReader,
-  removeDirectory,
   requireAvailable,
   requireUnavailable,
   startObservation,
@@ -98,10 +98,11 @@ async function runMissing(ctx: ScenarioContext): Promise<void> {
 }
 
 async function runMoveAndDelete(ctx: ScenarioContext): Promise<string> {
-  // Move is immediate only when the source placement is unavailable. A
-  // disposable source project is removed after the Session is created, so the
-  // move publishes `session.moved` instead of admitting a move item and waking
-  // a normal turn. No model request is prepared.
+  // Normal move-control path: the source placement stays loaded. The host
+  // admits a `move` control item, the runner delivers it and publishes
+  // `session.moved` before any model select/resolve. There is no user prompt
+  // and no model request by construction; the journal's enqueue/deliver/moved
+  // rows are control metadata, not a user turn.
   const created = await ctx.api.createSession({
     directory: ctx.projectC,
     title: "watchdog-64 observation barrier source",
@@ -113,16 +114,14 @@ async function runMoveAndDelete(ctx: ScenarioContext): Promise<string> {
   ctx.checks.equal("move.before.location", snapshot.location.directory, ctx.projectC)
   const reader = new ObservationReader(ctx, ctx.projectC, observation.observationID)
 
-  removeDirectory(ctx.projectC)
   await ctx.api.move(created.id, ctx.projectB)
-  await reader.waitFor(
-    (event) => event.cursor.kind === "barrier" && event.cursor.event === "session.moved",
-    "move barrier",
+  const movedJournal = await reader.waitFor(
+    (event) => event.journal?.op === "moved",
+    "moved journal row",
+    10_000,
   )
-  // The immediate move path publishes `session.moved` and then calls the
-  // host's normal wake. With no eligible input the drain completes without
-  // resolving a model, but it still emits the real started/succeeded transition
-  // fence. Those two events also cover the transition cursor without a prompt.
+  // The move-control drain still emits the real started/succeeded transition
+  // fence. Those two events cover the transition cursor without a user prompt.
   const startedTransition = await reader.waitFor(
     (event) => event.cursor.kind === "transition" && event.type === "session.execution.started",
     "move execution started",
@@ -150,13 +149,30 @@ async function runMoveAndDelete(ctx: ScenarioContext): Promise<string> {
   )
   ctx.checks.equal("move.transition.journal", startedTransition.journal, null)
   ctx.checks.equal("move.transition.endJournal", succeededTransition.journal, null)
-  ctx.checks.add("move.wakeObserved", succeededTransition.cursor.kind === "transition")
+  ctx.checks.add("move.controlWakeObserved", succeededTransition.cursor.kind === "transition")
 
-  const settled = await reader.settle(500)
-  const barriers = settled.events.filter(
-    (event) => event.journal?.op === "moved" || event.journal?.op === "deleted",
+  const controlEnqueue = reader.events.find(
+    (event) => event.journal?.op === "enqueue" && event.journal.inboxType === "move",
   )
-  ctx.checks.add("move.barrierCount", barriers.length >= 1 && barriers.length <= 2, barriers.length)
+  const controlDeliver = reader.events.find(
+    (event) => event.journal?.op === "deliver" && event.journal.inboxType === "move",
+  )
+  ctx.checks.equal("move.controlEnqueue", controlEnqueue?.journal?.inboxType, "move")
+  ctx.checks.equal("move.controlEnqueue.delivery", controlEnqueue?.journal?.delivery, "steer")
+  ctx.checks.equal("move.controlDeliver", controlDeliver?.journal?.inboxType, "move")
+  ctx.checks.equal("move.controlDeliver.delivery", controlDeliver?.journal?.delivery, null)
+  ctx.checks.add(
+    "move.noUserInput",
+    !reader.events.some(
+      (event) =>
+        event.journal?.inboxType === "user" ||
+        event.journal?.inboxType === "synthetic" ||
+        event.journal?.inboxType === "compaction",
+    ),
+  )
+
+  const barriers = reader.events.filter((event) => event.journal?.op === "moved")
+  ctx.checks.equal("move.barrierCount", barriers.length, 1)
   for (const [index, barrier] of barriers.entries()) {
     ctx.checks.equal(`move.barrier[${index}].cursor`, barrier.cursor, { kind: "barrier", event: "session.moved" })
     ctx.checks.equal(`move.barrier[${index}].op`, barrier.journal?.op, "moved")
@@ -166,13 +182,8 @@ async function runMoveAndDelete(ctx: ScenarioContext): Promise<string> {
   }
   ctx.checks.equal("move.order", eventOrderIssue(reader.events), null)
   const movedRows = ctx.sentinel.rows(created.id)
-  const movedEvent = reader.events.find((event) => event.journal?.op === "moved")
   const movedRow = movedRows.find((row) => row.op === "moved")
-  ctx.checks.equal(
-    "move.rowMatches",
-    movedEvent === undefined || movedRow === undefined ? "missing moved event or row" : journalRowIssue(movedRow, movedEvent),
-    null,
-  )
+  ctx.checks.equal("move.rowMatches", movedRow === undefined ? "missing moved row" : journalRowIssue(movedRow, movedJournal), null)
   ctx.checks.add("move.rows", movedRows.length >= 1, movedRows.length)
   ctx.checks.equal("move.lastOp", movedRows[movedRows.length - 1]?.op, "moved")
   ctx.checks.equal("move.integrity", ctx.sentinel.integrity(created.id), null)
@@ -200,13 +211,13 @@ async function runMoveAndDelete(ctx: ScenarioContext): Promise<string> {
   requireAvailable(ctx, "delete.before", deleted.snapshot)
   const deleteReader = new ObservationReader(ctx, ctx.projectB, deleted.observationID)
   await ctx.api.remove(created.id)
-  await deleteReader.waitFor(
-    (event) => event.cursor.kind === "barrier" && event.cursor.event === "session.deleted",
-    "delete barrier",
+  const deletedJournal = await deleteReader.waitFor(
+    (event) => event.journal?.op === "deleted",
+    "deleted journal row",
+    10_000,
   )
-  const deletedSettled = await deleteReader.settle(500)
-  const deleteBarriers = deletedSettled.events.filter((event) => event.journal?.op === "deleted")
-  ctx.checks.add("delete.barrierCount", deleteBarriers.length >= 1 && deleteBarriers.length <= 2, deleteBarriers.length)
+  const deleteBarriers = deleteReader.events.filter((event) => event.journal?.op === "deleted")
+  ctx.checks.equal("delete.barrierCount", deleteBarriers.length, 1)
   for (const [index, barrier] of deleteBarriers.entries()) {
     ctx.checks.equal(`delete.barrier[${index}].cursor`, barrier.cursor, { kind: "barrier", event: "session.deleted" })
     ctx.checks.equal(`delete.barrier[${index}].op`, barrier.journal?.op, "deleted")
@@ -216,13 +227,8 @@ async function runMoveAndDelete(ctx: ScenarioContext): Promise<string> {
 
   ctx.checks.equal("delete.sessionRemoved", ctx.sentinel.sessionExists(created.id), false)
   const survivingRows = ctx.sentinel.rows(created.id)
-  const deletedEvent = deleteReader.events.find((event) => event.journal?.op === "deleted")
   const deletedRow = survivingRows.find((row) => row.op === "deleted")
-  ctx.checks.equal(
-    "delete.rowMatches",
-    deletedEvent === undefined || deletedRow === undefined ? "missing deleted event or row" : journalRowIssue(deletedRow, deletedEvent),
-    null,
-  )
+  ctx.checks.equal("delete.rowMatches", deletedRow === undefined ? "missing deleted row" : journalRowIssue(deletedRow, deletedJournal), null)
   ctx.checks.add("delete.rowsSurvive", survivingRows.length >= 2, survivingRows.length)
   ctx.checks.add("delete.rowsHaveMoved", survivingRows.some((row) => row.op === "moved"))
   ctx.checks.add("delete.rowsHaveDeleted", survivingRows.some((row) => row.op === "deleted"))

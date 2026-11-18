@@ -2,8 +2,9 @@
 
 Status: host-source candidate only. No production plugin whitelist, live service,
 or default persistence change is included. A read-only probe harness is
-prepared; the parent ran isolated core twice. Both runs failed in the harness,
-not in the host, and are recorded below. Full core still needs a clean rerun.
+prepared; the parent ran isolated core three times. All three runs failed in the
+harness, not in the host, and are recorded below. Full core still needs a clean
+rerun.
 
 ## Decision
 
@@ -128,9 +129,10 @@ implied.
 
 `scripts/research/watchdog-64/run-probe.ts` is a guarded plan asset that loads a
 controlled project plugin through the real `ctx.session.observe` of that artifact.
-It does not send a model prompt. The default `core` run prepares no model
-request; the optional `journal` run admits one real user input with
-`resume:false` and never wakes execution.
+It admits no user prompt and prepares no model request. The move check uses the
+host's internal `move` control item; the runner delivers it and publishes
+`session.moved` before any model select/resolve. The optional `journal` run
+admits one real user input with `resume:false` and does not wake execution.
 
 Run only after the parent reads this checkpoint and authorizes a serve:
 
@@ -171,7 +173,7 @@ sentinel is read-only (`query_only`) and is used only to verify journal columns,
 rows, head and post-delete survival; the in-host probe plugin never opens the
 database.
 
-### Covered by `core` (zero prompt)
+### Covered by `core` (no user prompt)
 
 - contract 1, boot and incarnation, read-only location, idle execution, empty
   forms, null retry, empty inbox;
@@ -181,7 +183,11 @@ database.
 - journal tables have exactly the metadata column allowlist (any payload column
   fails the probe);
 - real `session.execution.started` / `succeeded` transition events from the
-  immediate move wake (no eligible input, so no model request is prepared);
+  control-only move path: the runner delivers the `move` item and publishes
+  `session.moved` before model select/resolve; no user prompt is admitted;
+- the move journal rows `enqueue` (type `move`, delivery `steer`), `deliver`
+  (type `move`) and the `moved` barrier; these are control metadata, not user
+  work or a steer correction;
 - `session-missing` and `cross-location` fail closed, while the same Session is
   available at its owning location;
 - `session.moved` and `session.deleted` barriers plus their journal rows; deleting
@@ -230,17 +236,17 @@ A journal-only run or a mid-scenario abort therefore cannot present the core
 claims as verified.
 
 The report does not claim a model-call counter. `manifest.promptAdmission`
-records only what was admitted (`none` or `resume:false-only-observed`), and
-`modelRequestMeasured` / `externalModelEndpointMeasured` stay `false`. The
-absence of a model prompt is by construction, not a measured provider request
-count.
+records only user-prompt admission (`none` or `resume:false-only-observed`);
+the core move control item is not a user prompt. `modelRequestMeasured` /
+`externalModelEndpointMeasured` stay `false`. The absence of a model prompt is
+by construction, not a measured provider request count.
 
 ### Probe run history (harness bugs, not host conclusions)
 
-Two isolated core runs by the parent were stopped cleanly (SIGTERM, port
+Three isolated core runs by the parent were stopped cleanly (SIGTERM, port
 closed; live service digest unchanged at `fe79ebf3151c4a3fdb132d6b3193fca2`).
-Both failures were in this probe harness, so neither is evidence for or against
-the host journal contract:
+All three failures were in this probe harness, so none is evidence for or
+against the host journal contract:
 
 1. The read-only sentinel used SQL `PRAGMA busy_timeout = 2_000`, which SQLite
    rejects. The parent fixed it to `2000` in integration (`5973bf4`), with a
@@ -257,6 +263,18 @@ the host journal contract:
    `read` -> external `projectRead`, and fails with that exact error when the
    old reader is restored.
 
+3. The third run reached the baseline, missing and metadata checks plus
+   `move.started` revision 1 / `move.succeeded` revision 2 / control wake. The
+   harness then removed the disposable `projectC` directory after starting the
+   observation; the location watcher closed sourceC (probe log:
+   `observe-close`, `cleanup observations=1 closed=1 failed=0`,
+   `observe-error All fibers interrupted`), so the later read correctly
+   returned 400. This was a scenario lifecycle race, not a host read failure.
+   The fix keeps `projectC` loaded and uses the normal move-control inbox path.
+   The server was stopped by SIGTERM with its port closed and the live digest
+   stayed `fe79ebf3151c4a3fdb132d6b3193fca2`; none of that is host protocol
+   evidence.
+
 Those runs did prove only the real `ctx.session.observe` path and the untouched
 live registry, not the full core or journal protocol. The report's
 `coverage.verified` reflects exactly that; it is not a host support claim.
@@ -269,12 +287,12 @@ advisor review was not available (quota 429), so no independent-review pass is
 claimed. The known untested facts remain the core move/delete/eviction/restart
 checks, the opt-in journal rows, and every item in “Not covered”.
 
-Residual risks to check on the first authorized run: `debug.location.evict`
-must exist in this artifact and must actually dispose the location; removing the
-disposable source project for the immediate move path may race a location
-watcher; plugin cleanup must run on SIGTERM for the stop checks; and the
-move wake legitimately starts an input-free drain (no model request), which the
-report distinguishes from a prompt.
+Residual risks to check on the first authorized rerun: `debug.location.evict`
+must exist in this artifact and must actually dispose the location; plugin
+cleanup must run on SIGTERM for the stop checks; and the move check deliberately
+consumes a host `move` control item. That item is not a user prompt, model
+request or steer correction, but the journal will show its enqueue/deliver/moved
+metadata.
 
 Targeted checks:
 

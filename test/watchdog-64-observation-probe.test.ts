@@ -35,6 +35,7 @@ import {
   scenariosFromValue,
   versionEnvironment,
 } from "../scripts/research/watchdog-64/environment.ts"
+import { movePayload } from "../scripts/research/watchdog-64/host-api.ts"
 import probePlugin from "../scripts/research/watchdog-64/probe-plugin/index.ts"
 import { parseProbeLog, parseProbeLogEntry } from "../scripts/research/watchdog-64/probe-log.ts"
 import { probeRpcUrl } from "../scripts/research/watchdog-64/rpc.ts"
@@ -917,6 +918,25 @@ describe("probe plugin static boundary", () => {
     )
     expect(runner).toContain("WATCH64_PROBE_CONFIRM")
     expect(runner).toContain("confirmationIssue(process.env)")
+  })
+
+  test("the core move scenario keeps its source placement and never admits a user prompt", () => {
+    const core = readFileSync(
+      join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "scenarios-core.ts"),
+      "utf8",
+    )
+    const support = readFileSync(
+      join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "scenario-support.ts"),
+      "utf8",
+    )
+    expect(core).not.toContain("removeDirectory")
+    expect(core).not.toContain("rmSync")
+    expect(support).not.toContain("removeDirectory")
+    expect(core).not.toContain(".prompt(")
+    expect(core).toContain("ctx.api.move(created.id, ctx.projectB)")
+    expect(core).toContain("move.controlEnqueue")
+    expect(core).toContain("move.controlDeliver")
+    expect(movePayload("/tmp/project-b")).toEqual({ directory: "/tmp/project-b" })
   })
 
   test("the journal metadata allowlist has no payload-shaped column", () => {

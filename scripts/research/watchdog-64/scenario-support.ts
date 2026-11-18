@@ -6,8 +6,6 @@
  * the external sentinel owns those reads.
  */
 
-import { rmSync } from "node:fs"
-
 import { sleep } from "../../harness/instance.ts"
 import type { Checks } from "./checks.ts"
 import type { HostApi } from "./host-api.ts"
@@ -55,8 +53,6 @@ export interface CoreFacts {
 }
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
-
-export const removeDirectory = (path: string): void => rmSync(path, { recursive: true, force: true })
 
 export const idleExecution = {
   state: "idle",

@@ -37,6 +37,11 @@ export interface SessionRef {
   readonly directory: string
 }
 
+/** The normal move-control DTO: a destination only, never a prompt or delivery override. */
+export function movePayload(directory: string): { readonly directory: string } {
+  return { directory }
+}
+
 export interface HostApi {
   createSession(input: { directory: string; title: string }): Promise<SessionRef>
   getSession(id: string): Promise<SessionRef>
@@ -160,7 +165,7 @@ export function createHostApi(baseUrl: string, password: string, fetchImpl: type
     },
 
     async move(sessionID, directory) {
-      await request("POST", `/api/session/${encodeURIComponent(sessionID)}/move`, { body: { directory } })
+      await request("POST", `/api/session/${encodeURIComponent(sessionID)}/move`, { body: movePayload(directory) })
     },
 
     async remove(sessionID) {

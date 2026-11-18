@@ -113,7 +113,7 @@ interface Report {
     modelRequestMeasured: false
     externalModelEndpointMeasured: false
     productionPluginWhitelisted: false
-    inputFreeMoveWakeObserved: boolean
+    controlOnlyMoveObserved: boolean
   }
   scenarioError: string | null
 }
@@ -175,9 +175,9 @@ const layout = candidateLayout(scratchRoot, "observation", WATCH64_ARTIFACT.chan
 mkdirSync(join(layout.root, "home"), { recursive: true, mode: 0o700 })
 mkdirSync(join(layout.root, "tmp"), { recursive: true, mode: 0o700 })
 prepareScratch(layout, { plugins: [PROBE_PLUGIN_DIR] })
-// A disposable third placement. Its directory is removed after Session
-// creation so the host takes the immediate move path instead of admitting a
-// move item and waking a turn.
+// A stable third placement for the move-control scenario. The source stays
+// loaded so the host can admit and deliver the internal move control item; no
+// user prompt is involved.
 const projectC = join(layout.root, "project-c")
 mkdirSync(join(projectC, ".opencode"), { recursive: true, mode: 0o700 })
 writeFileSync(join(projectC, ".opencode", "opencode.json"), projectConfigText([PROBE_PLUGIN_DIR]))
@@ -390,16 +390,16 @@ const claims: readonly CoverageClaim[] = [
     requires: ["crossLocation.reason", "movedAtB.available"],
   },
   {
-    name: "started/succeeded transitions from the input-free move wake",
+    name: "started/succeeded transitions from the control-only move path",
     group: "core",
-    prefixes: ["move.started", "move.succeeded", "move.wakeObserved"],
-    requires: ["move.wakeObserved"],
+    prefixes: ["move.started", "move.succeeded", "move.controlWakeObserved"],
+    requires: ["move.controlWakeObserved"],
   },
   {
-    name: "move barrier and journal row",
+    name: "move control item, barrier and journal rows",
     group: "core",
     prefixes: ["move."],
-    requires: ["move.barrierCount", "move.rowMatches"],
+    requires: ["move.barrierCount", "move.rowMatches", "move.controlEnqueue", "move.controlDeliver"],
   },
   {
     name: "delete barrier, missing session, journal survival",
@@ -470,7 +470,12 @@ if (coreCompleted) completedGroups.add("core")
 if (journalCompleted) completedGroups.add("journal")
 if (restartCompleted) completedGroups.add("restart")
 const verified = verifiedCoverage(claims, completedGroups, checks.entries)
-const inputFreeMoveWakeObserved = checks.entries.some((entry) => entry.name === "move.wakeObserved" && entry.ok)
+const controlOnlyMoveObserved = [
+  "move.controlWakeObserved",
+  "move.controlEnqueue",
+  "move.controlDeliver",
+  "move.noUserInput",
+].every((name) => checks.entries.some((entry) => entry.name === name && entry.ok))
 const journalAdmissionObserved = checks.entries.some((entry) => entry.name === "journal.admitted.id" && entry.ok)
 
 const report: Report = {
@@ -514,7 +519,7 @@ const report: Report = {
     modelRequestMeasured: false,
     externalModelEndpointMeasured: false,
     productionPluginWhitelisted: false,
-    inputFreeMoveWakeObserved,
+    controlOnlyMoveObserved,
   },
   scenarioError,
 }
