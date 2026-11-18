@@ -1,10 +1,10 @@
 # #64 responsibility recovery: policy and ledger slice
 
-Status: the controlled ordinary-task service and private `watchRecovery`
-view/prepare/confirm are implemented. Delegated parent/child rebind, a
-production verified host observation adapter, UI and real-host acceptance are
-not implemented. The model-facing `resume`/`transfer` operations remain
-explicitly unavailable. `resume-monitoring` is accepted by the pure gate but
+Status: the controlled ordinary, delegated child-rebind and parent-cascade
+service/private `watchRecovery` branches are implemented for transfer-only.
+A production verified host observation adapter, the same-activation manual
+resume, UI and real-host acceptance are not implemented. The model-facing
+`resume`/`transfer` operations remain explicitly unavailable. `resume-monitoring` is accepted by the pure gate but
 the service and ledger refuse it until a verified new observation baseline
 exists, so a paused task is not silently resumed by a changed owner.
 
@@ -191,6 +191,27 @@ there is no second model entry point.
   `WATCH_CORRECTION_TERMS`, with its digest matching that review. A callback
   port's fresh fence is metadata, not human consent.
 
+## Delegated service/RPC branch wire
+
+The service now exposes `view/prepare/confirmDelegatedRecovery` and
+`view/prepare/confirmParentCascade`, mapped through the one `watchRecovery`
+sibling by the explicit `branch` (see the contract shape above). The service
+reads the current parent/child/source binding and fresh one-hop facts, checks
+`options.activationID`/current parent owner, location/scope and source
+coverage, then lets the ledger transaction recompute the complete child/source
+set and terms. A child-rebind view is authorized only with the fresh one-hop
+parent/scope/source match; otherwise it returns `ok: true` with missing facts
+and no child `goal`. A cascade view returns bounded child metadata with
+`goal: null`, plus the complete source-grant set, and refuses an oversized set
+instead of silently truncating. `confirm` never accepts a child/source list.
+
+`readWatchRecoveryPayload` rejects an explicit unknown branch, enforces
+branch-specific parent/child/expectedParentVersion fields, and requires derived
+grant id/version/state to be all null or all present. Only an omitted branch
+defaults to legacy ordinary. The entry-registered test drives parent cascade →
+explicit new parent source → original-child same-task rebind with real ledger,
+and asserts no prompt/generation/interrupt/steer and no raw nonce in view/audit.
+
 ## Delegated recovery ledger (first checkpoint)
 
 The delegated ledger branch is implemented; its service/RPC wire is not yet.
@@ -278,6 +299,14 @@ Bun 1.4.4, real SQLite:
   attempt/session unresolved; new owner/target/location/scope; limited
   deployment/host continuity/trust/gap/strict-fence/exact-coverage;
   intent/host-fence/terms digest; no force mode.
+- `test/watch-recovery-contract.test.ts`: 5 pass — branch shape, legacy
+  ordinary defaults, bounded child/source sets, explicit unknown branch and
+  inconsistent parent/child/expectedParentVersion rejection, paired derived
+  grant fields, challenge branch consistency and reader round-trips.
+- `test/watch-recovery-entry.test.ts`: 2 pass — real plugin entry parent
+  cascade, explicit new parent source, original-child same-task rebind keeps
+  identity/budget and paused state; ambiguous branch fields and stale confirm
+  are refused; no model calls or raw nonce leakage.
 - `test/watch-recovery-ledger.test.ts`: 12 pass — limited forward keeps task/
   goal/target/session/budget, old grant revoked, new explicit grant, new owner
   reserve allowed and old owner denied; alert revokes grant/no new grant;
@@ -328,15 +357,14 @@ Bun 1.4.4, real SQLite:
    runtime tuple plus snapshot/event cursor with `coverage.inbox='exact'`.
    Only then may a paused task become active, and only after observing a new
    baseline; receipts alone never lift the pause.
-2. Delegated branch: child recovery keeps the original child task/budget and
-   rebinds the source grant only after a fresh one-hop parent identity; parent
-   transfer first atomically revokes the source and derived grants, pauses the
-   unchanged children, then a new parent grant enables controlled child rebind.
-   No new child task/quota reset and no silent inheritance.
-3. UI/panel work only after the service contract is stable; the raw nonce is
-   never a view field.
+2. UI/panel work can consume the stable branch contract; the raw nonce is never
+   a view field and cascade goals stay null. Remaining backend follow-ups are
+   the same-activation manual resume and the verified host adapter.
+3. Real-host/full-suite/two-axis acceptance stays with the parent; production
+   limited/resume remains unavailable until the adapter and fresh permission/
+   ask coverage are integrated.
 
-Not implemented/verified: delegated service/RPC wire, a production verified
-host observation adapter/runtime tuple, UI, real host multiprocess/fault/
+Not implemented/verified: a production verified host observation adapter/runtime
+tuple, same-activation manual resume, UI, real host multiprocess/fault/
 real-host acceptance. No model force/clear-unknown path is
 exposed; `resume`/`transfer` remain unavailable.
