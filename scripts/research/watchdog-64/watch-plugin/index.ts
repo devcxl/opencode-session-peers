@@ -1874,7 +1874,7 @@ export async function setupWatchProbe(
               taskID: parentTaskID,
               audit: false,
             })
-            return { ok: true, view: null, audit: null, children: [], grants: [] }
+            return { ok: true, available: false, view: null, audit: null, children: [], grants: [] }
           }
           const audit = readCascadeAudit(ledgerPath, parentTaskID)
           log({
@@ -1886,6 +1886,7 @@ export async function setupWatchProbe(
           })
           return {
             ok: true,
+            available: audit.available,
             view: safeDelegationView(view),
             audit: audit.audit,
             children: audit.children,

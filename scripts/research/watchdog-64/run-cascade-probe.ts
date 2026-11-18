@@ -170,7 +170,7 @@ const claims: readonly CoverageClaim[] = [
 const notCovered = [
   "real held stop race: the B duty/grant fence is demonstrated sequentially, backend race TDD owns the held case",
   "limited-correction derived-grant revocation: alert children have no derived grant; the backend fixture covers limited",
-  "cross-owner transfer, sibling/grandchild recursion, running-session stop and permission/form pending",
+  "cross-owner transfer, grandchildren recursion or broader sibling matrices, running-session stop and permission/form pending",
   "production entry, whitelist/tuple support and full #64 recovery",
 ]
 
@@ -205,6 +205,7 @@ let rpc: WatchRpc | undefined
 let api: HostApi | undefined
 let projectA = ""
 let runtimeFacts: SafeRuntimeFacts | null = null
+let activationID = ""
 let scenarioError: string | null = null
 let cascadeCompleted = false
 const nonces = new Set<string>()
@@ -218,6 +219,7 @@ const observed: {
   childBBefore: SafeWaitTask | null
   childBAfter: Record<string, unknown> | null
   grantABefore: Record<string, unknown> | null
+  regrantA: Record<string, unknown> | null
   grantAAfterRebind: Record<string, unknown> | null
   grantBBefore: Record<string, unknown> | null
   audit: Record<string, unknown> | null
@@ -233,6 +235,7 @@ const observed: {
   childBBefore: null,
   childBAfter: null,
   grantABefore: null,
+  regrantA: null,
   grantAAfterRebind: null,
   grantBBefore: null,
   audit: null,
@@ -630,6 +633,7 @@ try {
   }
   if (hello === undefined) throw new Error("the W4 watch plugin did not answer hello")
   checks.add("hello.ok", true)
+  activationID = string(hello["activationID"], "hello.activationID")
   runtimeFacts = captureRuntimeFacts(hello["runtime"])
   if (runtimeFacts === null) throw new Error("hello.runtime is not a complete safe runtime tuple")
   checks.equal("hello.appName", runtimeFacts.appName, "cli")
@@ -640,8 +644,8 @@ try {
   const childA = await createChild(parent, "A")
   const childB = await createChild(parent, "B")
 
-  await delegationGrant(parent, childA, "a")
-  await delegationGrant(parent, childB, "b")
+  const grantA = await delegationGrant(parent, childA, "a")
+  const grantB = await delegationGrant(parent, childB, "b")
   const childATask = await delegate(parent, childA, "a")
   const childBTask = await delegate(parent, childB, "b")
   childA.taskID = childATask.taskID
@@ -731,6 +735,10 @@ try {
   checks.equal("cascade.childB", confirmedB?.["watchState"], "paused")
   checks.equal("cascade.childAVersion", confirmedA?.["version"], aPausedVersion + 1)
   checks.equal("cascade.childBVersion", confirmedB?.["version"], bPausedVersion + 1)
+  checks.equal("cascade.childAGeneration", confirmedA?.["generation"], pausedA.generation)
+  checks.equal("cascade.childBGeneration", confirmedB?.["generation"], pausedB.generation)
+  checks.equal("cascade.childAAttempts", confirmedA?.["attemptsUsed"], 0)
+  checks.equal("cascade.childBAttempts", confirmedB?.["attemptsUsed"], 0)
 
   const oldFinalizer = isRecord(cascadeConfirm.response["oldFinalizer"])
     ? cascadeConfirm.response["oldFinalizer"]
@@ -744,7 +752,12 @@ try {
     )
   }
 
+  checks.add("cascade.inspectAvailable", audit.response["available"] === true)
   checks.add("cascade.audit", audit.audit !== null)
+  checks.equal("cascade.audit.oldOwner", audit.audit?.["oldOwnerActivation"], activationID)
+  checks.equal("cascade.audit.newOwner", audit.audit?.["newOwnerActivation"], activationID)
+  checks.equal("cascade.audit.oldGen", audit.audit?.["oldGeneration"], parent.generation)
+  checks.equal("cascade.audit.oldParentVersion", audit.audit?.["oldParentVersion"], parentPausedVersion)
   checks.equal("cascade.audit.intent", audit.audit?.["intent"], "resume-monitoring")
   checks.equal("cascade.audit.parentGen", audit.audit?.["newGeneration"], parent.generation + 1)
   checks.equal("cascade.audit.parentVersion", audit.audit?.["newParentVersion"], parentPausedVersion + 1)
@@ -757,12 +770,37 @@ try {
   const auditB = auditChildren.find((entry) => entry["taskID"] === pausedB.taskID)
   checks.equal("cascade.audit.childAOldVersion", auditA?.["oldVersion"], aPausedVersion)
   checks.equal("cascade.audit.childANewVersion", auditA?.["newVersion"], aPausedVersion + 1)
-  checks.equal("cascade.audit.childAOwner", auditA?.["oldOwnerActivation"], auditA?.["newOwnerActivation"])
+  checks.equal("cascade.audit.childAOwner", auditA?.["oldOwnerActivation"], auditA?.["ownerActivation"])
   checks.equal("cascade.audit.childAGen", auditA?.["oldGeneration"], auditA?.["newGeneration"])
   checks.equal("cascade.audit.childBOldVersion", auditB?.["oldVersion"], bPausedVersion)
   checks.equal("cascade.audit.childBNewVersion", auditB?.["newVersion"], bPausedVersion + 1)
-  checks.equal("cascade.audit.childBOwner", auditB?.["oldOwnerActivation"], auditB?.["newOwnerActivation"])
+  checks.equal("cascade.audit.childBOwner", auditB?.["oldOwnerActivation"], auditB?.["ownerActivation"])
   checks.equal("cascade.audit.childBGen", auditB?.["oldGeneration"], auditB?.["newGeneration"])
+  const childSet =
+    auditChildren.length === 2 &&
+    auditChildren.some((entry) => entry["taskID"] === pausedA.taskID) &&
+    auditChildren.some((entry) => entry["taskID"] === pausedB.taskID) &&
+    auditChildren.every(
+      (entry) =>
+        entry["watchState"] === "paused" &&
+        entry["attemptsUsed"] === 0 &&
+        entry["oldOwnerActivation"] === entry["ownerActivation"] &&
+        entry["oldGeneration"] === entry["newGeneration"] &&
+        entry["newVersion"] === number(entry["oldVersion"], "child.oldVersion") + 1,
+    )
+  checks.add("cascade.children", childSet)
+  checks.add("cascade.sourceABefore", observed.grantABefore !== null)
+  checks.add("cascade.sourceBBefore", observed.grantBBefore !== null)
+  const oldGrantA = audit.grants.find((grant) => grant["grantID"] === grantA.grant["grantID"]) ?? null
+  const oldGrantB = audit.grants.find((grant) => grant["grantID"] === grantB.grant["grantID"]) ?? null
+  checks.add("cascade.sourceAExact", oldGrantA !== null)
+  checks.add("cascade.sourceBExact", oldGrantB !== null)
+  checks.equal("cascade.sourceAState", oldGrantA?.["state"], "revoked")
+  checks.equal("cascade.sourceBState", oldGrantB?.["state"], "revoked")
+  checks.equal("cascade.sourceAVersion", oldGrantA?.["version"], number(grantA.grant["version"], "grantA.version") + 1)
+  checks.equal("cascade.sourceBVersion", oldGrantB?.["version"], number(grantB.grant["version"], "grantB.version") + 1)
+  checks.equal("cascade.sourceATarget", oldGrantA?.["targetSessionID"], childA.sessionID)
+  checks.equal("cascade.sourceBTarget", oldGrantB?.["targetSessionID"], childB.sessionID)
   const revoked = audit.grants.filter((grant) => grant["state"] === "revoked")
   checks.equal("cascade.sourcesRevoked", revoked.length, 2)
   checks.equal("cascade.newGrantBeforeRegrant", audit.grants.filter((grant) => grant["state"] === "granted").length, 0)
@@ -773,9 +811,12 @@ try {
     childA,
     "a2",
   )
-  observed.grantAAfterRebind = regrantA.grant
+  observed.regrantA = regrantA.grant
   checks.equal("regrant.a.grant", regrantA.grant["state"], "granted")
   checks.equal("regrant.a.target", regrantA.grant["targetSessionID"], childA.sessionID)
+  checks.equal("regrant.a.mode", regrantA.grant["mode"], "alert")
+  checks.equal("regrant.a.generation", regrantA.grant["generation"], confirmedParent?.generation)
+  checks.equal("regrant.a.scope", regrantA.grant["scopeDirectory"], projectA)
 
   const childPrepare = await childCall(
     "prepare",
@@ -796,6 +837,10 @@ try {
   const childReview = record(childPreparePayload["review"], "childA.prepare.review")
   checks.equal("rebindA.branch", childReview["branch"], "child-rebind")
   checks.equal("rebindA.source", (Array.isArray(childReview["sourceGrants"]) ? childReview["sourceGrants"] : []).length, 1)
+  const rebindSource = (Array.isArray(childReview["sourceGrants"]) ? childReview["sourceGrants"] : [])
+    .map((entry) => record(entry, "rebind.source"))[0]
+  checks.equal("rebindA.sourceGrantID", rebindSource?.["grantID"], regrantA.grant["grantID"])
+  checks.equal("rebindA.sourceGrantVersion", rebindSource?.["version"], regrantA.grant["version"])
   const childConfirm = await childCall(
     "confirm",
     { ...parent, version: number(confirmedParent?.version, "parent.version") },
@@ -829,7 +874,9 @@ try {
     "delegation.viewNoChallenge",
     childrenBefore.response["challenge"] === null && afterRebindView.response["challenge"] === null,
   )
-  observed.grantAAfterRebind = grantForTarget(afterRebindView.view, childA.sessionID, "granted")
+  const afterGrantA = grantForTarget(afterRebindView.view, childA.sessionID, "granted")
+  observed.grantAAfterRebind = afterGrantA
+  checks.equal("sourceA.unchangedAfterRebind", JSON.stringify(afterGrantA), JSON.stringify(regrantA.grant))
   checks.equal("siblingB.unchanged", JSON.stringify(afterB), JSON.stringify(confirmedB))
   checks.equal("parent.unchanged", JSON.stringify(observed.parentAfter), JSON.stringify(confirmedParent))
   checks.equal("rebindA.parent", observed.parentAfter?.generation, parent.generation + 1)
@@ -838,6 +885,13 @@ try {
   // grant to B must be refused by the new child duty fence before a challenge.
   const retryB = await pause(parent.sessionID, { ...childB, version: bPausedVersion + 1 }, "childBRetry")
   observed.retryBStop = retryB.stop
+  checks.add(
+    "retryB.report",
+    retryB.stop["barrier"] === "stored" &&
+      retryB.stop["drained"] === true &&
+      retryB.stop["timedOut"] === false &&
+      retryB.stop["quiesced"] === true,
+  )
   const retryGrant = record(
     await rpc.call("delegation", {
       operation: "prepare",
@@ -1017,7 +1071,12 @@ const reportFor = (
     parentAfter: observed.parentAfter,
     childA: { before: observed.childABefore, after: observed.childAAfter },
     childB: { before: observed.childBBefore, after: observed.childBAfter },
-    grants: { aBefore: observed.grantABefore, aAfterRegrant: observed.grantAAfterRebind, bBefore: observed.grantBBefore },
+    grants: {
+      aBefore: observed.grantABefore,
+      aRegrant: observed.regrantA,
+      aAfterRegrant: observed.grantAAfterRebind,
+      bBefore: observed.grantBBefore,
+    },
     audit: observed.audit,
     auditChildren: observed.auditChildren,
     grantsAfter: observed.grantsAfter,
@@ -1030,11 +1089,16 @@ const reportFor = (
 const draft = reportFor(false, null, [], [], true)
 const reportLeaks = containsAnyNonce(JSON.stringify(draft), nonces)
 checks.add("log.reportNoNonce", !reportLeaks)
+const verified = verifiedCoverage(claims, completedGroups, checks.entries)
+checks.add(
+  "coverage.complete",
+  cascadeCompleted && verified.length === claims.length,
+  cascadeCompleted ? `${verified.length}/${claims.length}` : "run did not complete",
+)
 const failed = checks.failed
 const ok = failed.length === 0 && scenarioError === null
 const keepScratch = process.env["WATCH64_KEEP_SCRATCH"] === "1"
 const retained = keepScratch || !ok
-const verified = verifiedCoverage(claims, completedGroups, checks.entries)
 const failure =
   scenarioError ??
   (failed.length === 0 ? null : `failed checks: ${failed.map((entry) => entry.name).join(", ")}`)

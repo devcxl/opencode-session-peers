@@ -15,6 +15,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+import { verifiedCoverage, type CoverageClaim } from "../scripts/research/watchdog-64/coverage.ts"
 import { PROBE_LOG_ENV } from "../scripts/research/watchdog-64/environment.ts"
 import { sessionCreatePayload } from "../scripts/research/watchdog-64/host-api.ts"
 import { captureWaitTask } from "../scripts/research/watchdog-64/wait-facts.ts"
@@ -260,6 +261,17 @@ describe("public cascade payloads", () => {
       parentID: PARENT,
     })
   })
+
+  test("a missing or failed required check cannot complete a claim", () => {
+    const claims: readonly CoverageClaim[] = [
+      { name: "probe claim", group: "cascade", prefixes: ["probe."], requires: ["probe.required"] },
+    ]
+    expect(verifiedCoverage(claims, new Set(["cascade"]), [{ name: "probe.other", ok: true }])).toEqual([])
+    expect(verifiedCoverage(claims, new Set(["cascade"]), [{ name: "probe.required", ok: false }])).toEqual([])
+    expect(verifiedCoverage(claims, new Set(["cascade"]), [{ name: "probe.required", ok: true }])).toEqual([
+      "probe claim",
+    ])
+  })
 })
 
 describe("W4 actual-module parent cascade", () => {
@@ -268,8 +280,8 @@ describe("W4 actual-module parent cascade", () => {
   w4("cascades a two-child parent, re-grants A, rebinds it and fences a retried B duty", async () => {
     const h = await startHarness("positive")
     try {
-      await delegationGrant(h.surface, h.parentTask, h.parentTask.version, A)
-      await delegationGrant(h.surface, h.parentTask, h.parentTask.version, B)
+      const grantA = await delegationGrant(h.surface, h.parentTask, h.parentTask.version, A)
+      const grantB = await delegationGrant(h.surface, h.parentTask, h.parentTask.version, B)
       const taskA = await delegateChild(h.surface, h.parentTask, A, "a")
       const taskB = await delegateChild(h.surface, h.parentTask, B, "b")
 
@@ -369,6 +381,7 @@ describe("W4 actual-module parent cascade", () => {
       const confirmedB = cascadeChild(inspection["children"], taskB.taskID)
       expect(confirmedA).toMatchObject({ watchState: "paused", version: pausedA.version + 1 })
       expect(confirmedB).toMatchObject({ watchState: "paused", version: pausedB.version + 1 })
+      expect(inspection["available"]).toBe(true)
       const audit = subrecord(inspection["audit"])
       expect(audit["intent"]).toBe("resume-monitoring")
       expect(audit["newGeneration"]).toBe(h.parentTask.generation + 1)
@@ -376,6 +389,42 @@ describe("W4 actual-module parent cascade", () => {
       const grantsAfter = (inspection["grants"] as readonly unknown[]).map(subrecord)
       expect(grantsAfter.filter((grant) => grant["state"] === "revoked").length).toBe(2)
       expect(grantsAfter.filter((grant) => grant["state"] === "granted").length).toBe(0)
+      for (const [grant, target] of [
+        [grantA, A],
+        [grantB, B],
+      ] as const) {
+        const after = grantsAfter.find((entry) => entry["grantID"] === grant["grantID"])
+        expect(after).toMatchObject({
+          state: "revoked",
+          version: (grant["version"] as number) + 1,
+          targetSessionID: target,
+        })
+      }
+
+      // inspectCascade is gated by the actual delegation view before SQL.
+      const wrongCallerInspect = record(
+        await h.surface.call("inspectCascade", { sessionID: A, parentTaskID: h.parentTask.taskID }),
+      )
+      expect(wrongCallerInspect).toMatchObject({
+        available: false,
+        view: null,
+        audit: null,
+        children: [],
+        grants: [],
+      })
+      const foreignInspect = record(
+        await h.surface.call("inspectCascade", {
+          sessionID: PARENT,
+          parentTaskID: "tsk_w4_foreign",
+        }),
+      )
+      expect(foreignInspect).toMatchObject({
+        available: false,
+        view: null,
+        audit: null,
+        children: [],
+        grants: [],
+      })
 
       // Fresh scoped grant to A only; B keeps its paused binding.
       const grantA2 = await delegationGrant(
@@ -384,8 +433,13 @@ describe("W4 actual-module parent cascade", () => {
         confirmedParent!.version,
         A,
       )
-      expect(grantA2["state"]).toBe("granted")
-      expect(grantA2["targetSessionID"]).toBe(A)
+      expect(grantA2).toMatchObject({
+        state: "granted",
+        targetSessionID: A,
+        mode: "alert",
+        generation: confirmedParent!.generation,
+        scopeDirectory: LOCATION,
+      })
 
       const rebindPrepare = record(
         await h.surface.call("childRecovery", {
@@ -404,6 +458,9 @@ describe("W4 actual-module parent cascade", () => {
       const rebindChallenge = rebindPrepare["challenge"] as string
       const rebindTerms = rebindPrepare["termsDigest"] as string
       const rebindReview = subrecord(rebindPayload["review"])
+      const rebindSource = (rebindReview["sourceGrants"] as readonly unknown[]).map(subrecord)[0]
+      expect(rebindSource?.["grantID"]).toBe(grantA2["grantID"])
+      expect(rebindSource?.["version"]).toBe(grantA2["version"])
       const rebindConfirmed = record(
         await h.surface.call("childRecovery", {
           operation: "confirm",
@@ -480,6 +537,14 @@ describe("W4 actual-module parent cascade", () => {
           parentTaskID: h.parentTask.taskID,
         }),
       )
+      const finalGrantA = (finalInspection["grants"] as readonly unknown[])
+        .map(subrecord)
+        .find((grant) => grant["grantID"] === grantA2["grantID"])
+      expect(finalGrantA).toMatchObject({
+        state: "granted",
+        version: grantA2["version"],
+        targetSessionID: A,
+      })
       const finalB = cascadeChild(finalInspection["children"], taskB.taskID)
       expect(finalB).toMatchObject({ watchState: "paused", version: confirmedB["version"] })
       const finalGrants = (finalInspection["grants"] as readonly unknown[]).map(subrecord)

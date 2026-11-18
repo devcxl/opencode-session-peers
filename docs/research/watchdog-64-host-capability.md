@@ -912,7 +912,20 @@ binding/version and source/derived grant metadata; current source grant states;
 and the current child task binding (owner activation, state, version,
 generation, attempts). It never returns the nonce, terms, digest, goal or raw
 rows and is not an authorization entry; clients cannot supply a stop proof,
-consumed flag, force or consent.
+consumed flag, force or consent. A wrong caller or foreign parent is rejected
+before SQL with `available=false`, null view/audit and no children/grants or
+child binding. On a visible parent the response carries an explicit
+`available` flag, so an audit read failure is not confused with an absent audit
+or an empty grant set.
+
+The old reviewed source grants are matched by grant id: each before grant is
+non-null, the post-cascade grant has the same target and a revoked state with
+version exactly +1, and no source remains granted before the separate A
+re-grant. The fresh A grant records its generation, target, alert mode and
+scope; the child-rebind review names that same grant id/version, and a full safe
+grant projection comparison before/after the child rebind shows A's source was
+not changed by the rebind. The parent safe task projection is compared the same
+way; these are safe projections, not whole database rows.
 
 Every actual recovery call is pinned to the intended target session — the parent
 for cascade view/prepare/confirm and child A for its rebind prepare/confirm —
@@ -936,12 +949,16 @@ TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
 
 This is an offline checkpoint: the payload and actual-module composition tests
 use the fake host transport. No real W4 run is recorded yet; the parent performs
-it after the independent backend race fix is integrated. W4 does not claim the
-real held stop race (the B duty/grant fence is demonstrated sequentially), the
-limited-correction derived-grant revocation, cross-owner transfer, sibling or
-grandchild recursion, running-session stop, child permission/form pending,
-production entry/whitelist support or full #64 recovery. The production
-observation tuple list remains empty.
+it after the independent backend race fix is integrated. A completed run also
+requires every planned coverage claim to be verified; a missing required check
+fails the final `coverage.complete` gate instead of leaving `ok=true`. W4 does
+not claim the real held stop race (the B duty/grant fence is demonstrated
+sequentially), the limited-correction derived-grant revocation, cross-owner
+transfer, grandchild recursion or broader sibling matrices, running-session
+stop, child permission/form pending, production entry/whitelist support or full
+#64 recovery. The two-child A/B matrix is covered, including B staying paused
+while A is re-granted and rebound. The production observation tuple list remains
+empty.
 
 ## Known limits
 
