@@ -195,6 +195,28 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
     string,
     { readonly ownerActivation: string; readonly generation: number; readonly inFlightAtStop: number }
   >()
+  /**
+   * A fence binds one owner/generation. A successfully read different binding
+   * means the task was regenerated (for example by an ordinary resume), so the
+   * old fence is inert and may be dropped. A failed lookup is unknown and stays
+   * fenced: only a positive read of a different binding may clear the entry.
+   */
+  const taskFenced = (taskID: string): boolean => {
+    const fence = taskFences.get(taskID)
+    if (fence === undefined) return false
+    let task: { readonly ownerActivation: string; readonly generation: number } | undefined
+    try {
+      task = options.authority.liveTasks().find((candidate) => candidate.taskID === taskID)
+    } catch {
+      return true
+    }
+    if (task === undefined) return true
+    if (task.ownerActivation !== fence.ownerActivation || task.generation !== fence.generation) {
+      taskFences.delete(taskID)
+      return false
+    }
+    return true
+  }
   let closing = false
   let barrierError: string | null = null
   let lastStopReport: ExecutorStopReport | undefined
@@ -230,7 +252,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
   }
 
   const kick = (taskID: string): void => {
-    if (closing || taskFences.has(taskID)) return
+    if (closing || taskFenced(taskID)) return
     queued.add(taskID)
     if (runs.has(taskID)) return
     const run = runTask(taskID)
@@ -253,7 +275,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
   }
 
   const once = async (taskID: string): Promise<void> => {
-    if (closing || taskFences.has(taskID)) return
+    if (closing || taskFenced(taskID)) return
     const initialTask = options.authority.liveTasks().find((candidate) => candidate.taskID === taskID)
     if (
       initialTask === undefined ||
@@ -267,14 +289,14 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       ownerActivation: initialTask.ownerActivation,
     })
     const sameLocation = await options.sameLocation(initialTask.targetSessionID)
-    if (closing || taskFences.has(taskID)) return
+    if (closing || taskFenced(taskID)) return
     const refreshed = await freshObservation(taskID)
-    if (closing || taskFences.has(taskID)) return
+    if (closing || taskFenced(taskID)) return
     // The final authority check is the last await before the synchronous
     // reservation decision. Any observation used below is read synchronously
     // after it, so activity during this await cannot leave a trusted stale view.
     if (!(await delegatedOkay(taskID))) return
-    if (closing || taskFences.has(taskID)) return
+    if (closing || taskFenced(taskID)) return
     const checked = finalObservation(refreshed, options.observationFor(taskID))
     if (checked === null) return
     const task = options.authority.liveTasks().find((candidate) => candidate.taskID === taskID)
@@ -284,7 +306,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
     if (!first.eligible) return
     // A synchronous stop can happen inside the gate callback; no reservation
     // may follow it.
-    if (closing || taskFences.has(taskID)) return
+    if (closing || taskFenced(taskID)) return
 
     const reservationID = randomUUID()
     const reserved = options.authority.reserve({
@@ -304,17 +326,17 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
     // location change or closing abandons the permanent reservation without
     // sending. The executor's own reservation is not a blocking pending gate.
     await new Promise((resolve) => setTimeout(resolve, 0))
-    if (closing || taskFences.has(taskID)) {
+    if (closing || taskFenced(taskID)) {
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
     const sameAgain = await options.sameLocation(task.targetSessionID)
-    if (closing || taskFences.has(taskID)) {
+    if (closing || taskFenced(taskID)) {
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
     const refreshedAgain = await freshObservation(taskID)
-    if (closing || taskFences.has(taskID)) {
+    if (closing || taskFenced(taskID)) {
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
@@ -323,7 +345,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
-    if (closing || taskFences.has(taskID)) {
+    if (closing || taskFenced(taskID)) {
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
@@ -354,7 +376,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
-    if (closing || taskFences.has(taskID)) {
+    if (closing || taskFenced(taskID)) {
       abort(taskID, reservationID, reserved.value.task.version, task.generation)
       return
     }
@@ -374,7 +396,7 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
       return
     }
 
-    if (closing || taskFences.has(taskID)) {
+    if (closing || taskFenced(taskID)) {
       record(taskID, reservationID, { kind: "unknown", reason: "the executor was paused before queue" })
       return
     }

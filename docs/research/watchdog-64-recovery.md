@@ -1,16 +1,18 @@
 # #64 responsibility recovery: policy and ledger slice
 
 Status: the controlled ordinary, delegated child-rebind and parent-cascade
-service/private `watchRecovery` branches are implemented for transfer-only,
-and the S2 fresh evidence collector/gate and controlled recovery TUI exist.
-Schema 13 now persists the observed inbox ordinal into limited
-challenge/confirm/terms/audit rows for all three branches. Production still has
-no verified host observation adapter wired; same-activation manual resume and
-full real-host recovery acceptance remain unavailable. The model-facing
-`resume`/`transfer` operations remain explicitly unavailable. `resume-monitoring`
-is accepted by the pure gate but the service and ledger refuse it until a
-verified new observation baseline exists, so a paused task is not silently
-resumed by a changed owner.
+service/private `watchRecovery` branches are implemented for transfer-only and
+the ordinary resume transaction, and the S2 fresh evidence collector/gate and
+controlled recovery TUI exist.
+Schema 13 persists the observed inbox ordinal into limited
+challenge/confirm/terms/audit rows for all three branches. S3b adds the sole
+ordinary baseline/confirm transaction for resume: same-activation resume is
+paused-only, while cross-owner active/paused resume keeps the existing full
+baseline rules. Production still has no verified host observation adapter
+wired, so production limited/resume remains unavailable; delegated/cascade
+resume is still unsupported. The model-facing `resume`/`transfer` operations
+remain explicitly unavailable, and a paused task is never silently resumed by
+a changed owner.
 
 ## Schema 12 → 13
 
@@ -85,14 +87,16 @@ migration and all concurrency interleavings remain unverified.
 - `recoveryGate` with explicit gates/reasons for closing, task ended/completed,
   old owner/generation/version, stop missing/stopping/misbound/unclosed,
   open attempt/receipt, session-unresolved, new-owner invalid/same, target,
-  mode/intent, deployment, limited host contract (contractVersion 1 +
+  mode/intent, deployment, limited/resumed host contract (contractVersion 1 +
   non-empty boot/incarnation + non-negative revision/inbox frontier/ordinal +
   exact inbox coverage + trusted + no gap), resume baseline readiness,
   location/scope unknown or mismatch and terms mismatch;
-- `resultingWatchState`: `transfer-only` keeps a paused task paused; only
-  `resume-monitoring` returns a paused task to active, and only after the host
-  fence is present and trusted. Resume-monitoring requires the baseline even
-  when the task is still active;
+- `resultingWatchState`: `transfer-only` keeps a paused task paused; a
+  `resume-monitoring` confirm activates the task. A same-owner resume is
+  allowed only from `paused`; a same-owner transfer and an active same-owner
+  resume are refused. Cross-owner active/paused resume keeps the existing
+  baseline rules. Resume always requires the verified host fence even when the
+  task is already active;
 - `readRecoveryHostFence` (strict non-empty/non-negative/exact-coverage and
   non-negative safe-ordinal validation), `readRecoveryAuditHostFence` (same
   validation but a nullable ordinal for legacy audit display only) and
@@ -111,8 +115,10 @@ unavailable; the current production wiring has no observation adapter.
 
 - caller is the task initiator; old owner/generation/task version exactly
   match; task is active or paused (never ended/completed);
-- the reviewed intent is `transfer-only`; `resume-monitoring` fails closed with
-  `recovery_evidence_missing` until the verified baseline exists;
+- intent `transfer-only` requires a different new owner; intent
+  `resume-monitoring` requires the verified host fence. A same-owner resume
+  additionally requires the task to be `paused`; a cross-owner resume follows
+  the existing active/paused baseline rules;
 - the task is not a delegated child and has no active delegation source or
   child link; those need the delegated same-task rebind/cascade branch, which
   is not implemented, so ordinary recovery cannot silently revoke the wrong
@@ -168,10 +174,10 @@ directory/peerScope values are comparable. A successful confirm calls the existi
 event payload is only `{ at }`.
 
 The production wiring supplies only the fresh scope port. It deliberately does
-not supply an observation adapter, so limited correction remains
-`E_WATCH_UNSUPPORTED`; `resume-monitoring` is refused even when a test adapter
-is present. A `host_inbox_coverage='live'` adapter is refused; only `exact` is
-usable, and `inboxFrontier` is the next aggregate durable sequence. Host
+not supply an observation adapter, so production limited correction remains
+`E_WATCH_UNSUPPORTED`; ordinary resume is reachable only through the internal
+S3b evidence seam. A `host_inbox_coverage='live'` adapter is refused; only
+`exact` is usable, and `inboxFrontier` is the next aggregate durable sequence. Host
 enqueue/observer attachment is not part of this transaction: after confirm the
 new owner must attach real monitoring, and an old observer snapshot is not a
 new baseline. The observer is bound to task owner+generation: a transfer
@@ -298,32 +304,57 @@ only the old owner/generation and cannot be reused for the new generation.
 Ordinary recovery still refuses delegated children and parents with live
 delegation links; it never guesses child fields or cascades automatically.
 
-## Same-activation manual pause/resume (plan only)
+## Ordinary resume transaction (S3b, internal)
 
-Manual pause is a different intent from responsibility transfer: the owner
-stays the same activation, so `newOwner != oldOwner` must not be the only route
-back. The planned controlled flow is:
+Resume uses the same ordinary prepare/confirm challenge. It is not a caller
+flag: both steps read the S2 collector (`fresh A + two wait rounds + B`) and
+compare the persisted fence, including the ordinal.
 
-1. For one task only, enter a per-task stopping barrier (`stopping` for that
-   task/generation), drain that task's executor chain, and write `quiesced` only
-   if it really drained with no unresolved attempt. Other tasks keep running;
-   this must not call the global `beginClosing`/shutdown coordinator.
-2. A missing/timeout/unknown drain leaves the task paused with no proof and no
-   force path. A later attempt needs a fresh controlled review.
-3. Once `quiesced` exists for the old generation, the same activation may
-   prepare a `resume-monitoring` challenge bound to the task, old owner/
-   generation/version, stop closure, target, mode and an exact host baseline.
-4. Confirmation increments the same task's generation, keeps the attempt budget/
-   episode window, clears that target's observer facts/snapshots/idle baseline,
-   and starts a new monitoring baseline from unknown. It never reuses the old
-   generation's ready facts or treats a correction receipt as readiness.
-5. This stays fail-closed until the host lane provides a verified runtime tuple
-   and `coverage.inbox='exact'`; without it, resume-monitoring remains
-   unavailable. The ordinary transfer path is unchanged and still requires a
-   different activation.
+- **Same activation**: only from `paused`, with a closed `quiesced` stop for
+  that owner/generation. `same-owner transfer-only` and `same-owner active
+  resume` are refused. **Cross-owner** active/paused resume keeps the existing
+  full-baseline rules; cross-owner transfer is unchanged.
+- **Alert resume** requires the stable fresh host fence and waits, but no
+  deployment and no grant terms. Confirmation revokes any old correction grant
+  and signs no new one. **Limited resume** requires the deployment declaration
+  and a new canonical explicit correction review; it revokes the old grant and
+  signs a new grant for the new generation, never inheriting the old
+  confirmation.
+- A resume may change the task mode through the same controlled two-step
+  review. Entering limited always re-runs the limited review/deployment/evidence
+  path; dropping to alert only revokes. Attempts, episode/timing and task
+  identity are untouched.
+- Confirmation is one immediate transaction. The sole paused→active SQL uses
+  the actually reviewed watch state in its CAS:
 
-The per-task executor stop isolation and the host baseline adapter are the
-missing seams; the global shutdown path is not reused for this intent.
+  ```sql
+  UPDATE watch_tasks
+     SET watch_state='active', owner_activation=?, generation=?, version=?, mode=?, updated_at=?
+   WHERE task_id=? AND watch_state=? AND owner_activation=? AND generation=? AND version=?
+  ```
+
+  The same-owner path passes `paused`; a cross-owner active resume passes
+  `active`. New generation/version are `+1`, audit/challenge consume/grant
+  actions are atomic, and zero affected rows rolls back. The existing schema-13
+  audit row (`intent='resume-monitoring'`, unique new generation, host fence,
+  terms, old stop closure) is the persistent baseline binding; no schema-14
+  column is added and audit metadata is not authorization input.
+- The service fence admits only ordinary resume through a still-current pause
+  fence, and only when the task is a single related task, no service operation
+  is in flight, the fence matches, and the stop is closed/quiesced. The check
+  runs before tracking the resume itself, so it cannot self-block. Read
+  failures, unknown relations, held samples, unresolved drains and closing all
+  fail closed; other mutations stay fenced.
+- The executor fence is generation-aware: a successfully read different
+  owner/generation makes the old fence inert, while a failed/missing authority
+  read stays fenced. The observer already compares bindings and starts the new
+  generation from unknown. The finalizer still matches the exact old binding.
+  Confirm never calls `kick`, `refresh` or `onTaskPaused`, so it creates no
+  extra queue; normal sampling/reporting starts the new generation from unknown.
+
+Production still has no verified evidence adapter/tuple, so this transaction is
+reachable only through the internal service test seam today. Delegated/cascade
+resume and all cascade child resumes remain unsupported.
 
 ## Fresh recovery evidence (S2)
 
@@ -344,8 +375,9 @@ as an empty ask. The host `location.directory` is preserved, not filled from the
 plugin scope. A stable result includes the real directory and ordinal. Schema
 13 persists that ordinal into limited challenge/confirm terms and audits for
 all three branches; alert transfer-only still has no host fence and reads no
-evidence. Persisting the ordinal does not enable resume: it remains host
-metadata, not a baseline transaction or an authority flag.
+evidence. The persisted ordinal is part of the resume fence but is still host
+metadata, not an authority flag; without the production adapter it does not
+enable production resume.
 
 The service port exposes this via internal `evidence`, not the old
 `observe`/self-reported flags. Limited or resume-monitoring requires stable
@@ -353,8 +385,9 @@ fresh evidence; alert transfer-only never opens the host handle or waits. The
 service still compares fresh scope location to the evidence directory, retains
 the scope version two-read check, rechecks owner/generation/task/source/child
 sets and closing after awaits, and keeps the nonce private to prepare. Without a
-production evidence port, limited/resume stay `E_WATCH_UNSUPPORTED`; this slice
-does not open resume.
+production evidence port, production limited/resume stay unavailable; S3b
+opens ordinary resume only through the internal test seam, while
+delegated/cascade resume remains unsupported.
 
 ### Parent-integrated S2 checkpoint
 
@@ -365,9 +398,9 @@ expectations across 90 files**; `tsc --noEmit` and `git diff --check` passed.
 Existing OpenTUI listener warnings and deliberate fail-closed fixture warnings
 remain. These are plugin-side tests, not full real-host recovery evidence.
 
-Production evidence wiring and the resume transaction are still absent. S3a
-adds the persisted ordinal fence only; it does not start resume. No runtime
-tuple was added and no production recovery was enabled. The attempted
+At that checkpoint, production evidence wiring and the resume transaction were
+still absent. S3a added the persisted ordinal fence only; it did not start
+resume. No runtime tuple was added and no production recovery was enabled. The attempted
 independent S3 advisory check failed with quota 429; it is not an independent
 review pass.
 
@@ -395,21 +428,22 @@ reported as a product migration failure or a passing fifth round.
 
 This is a bounded multi-process ledger check, not a real-host recovery,
 power-loss, kill-during-migration or exhaustive concurrency proof. Production
-evidence wiring and resume remain unavailable; runtime whitelists are unchanged.
+evidence wiring remains unavailable; runtime whitelists are unchanged. The
+following S3b slice adds the ordinary resume transaction internally.
 
 ## Tests
 
 Bun 1.4.4, real SQLite:
 
-- `test/watch-recovery-policy.test.ts`: 15 pass — ordinary allowed; paused
-  transfer-only stays paused; resume-monitoring needs the host baseline and
-  becomes active even from active; ended/completed refused; old
-  owner/gen/version; missing/stopping/misbound/unclosed stop; open
-  attempt/session unresolved; new owner/target/location/scope; limited
-  deployment/host continuity/trust/gap/strict-fence/exact-coverage;
-  intent/host-fence/terms digest; strict non-negative safe ordinal and the
-  audit-only nullable legacy ordinal; delegated/cascade terms bind the ordinal;
-  no force mode.
+- `test/watch-recovery-policy.test.ts`: 16 pass — ordinary allowed; paused
+  transfer-only stays paused; same-owner paused resume activates, same-owner
+  active resume and transfer refuse, cross-owner active/paused resume keeps the
+  baseline; ended/completed refused; old owner/gen/version; missing/stopping/
+  misbound/unclosed stop; open attempt/session unresolved; new
+  owner/target/location/scope; limited deployment/host continuity/trust/gap/
+  strict-fence/exact-coverage; intent/host-fence/terms digest; strict
+  non-negative safe ordinal and the audit-only nullable legacy ordinal;
+  delegated/cascade terms bind the ordinal; no force mode.
 - `test/watch-recovery-evidence.test.ts`: 11 pass — two snapshots/two permission
   and ask reads, stable fence with cursor+ordinal+real location, permission/ask
   pending/unknown/state changes, malformed ask/reply identity, foreign asks,
@@ -431,13 +465,17 @@ Bun 1.4.4, real SQLite:
   child-rebind and parent-cascade prepare/confirm without consuming or changing
   owner/grant; missing fresh permission/ask evidence refuses both limited
   branches; a nested self-enrolled parent is allowed.
-- `test/watch-recovery-ledger.test.ts`: 19 pass — limited forward keeps task/
+- `test/watch-recovery-ledger.test.ts`: 24 pass — limited forward keeps task/
   goal/target/session/budget, old grant revoked, new explicit grant, new owner
   reserve allowed and old owner denied; alert revokes grant/no new grant;
-  paused transfer-only stays paused; resume-monitoring refused; missing/
-  stopping proof and wrong binding/version refuse; changed terms and concurrent
-  second confirmation cannot win twice; delegated child/source parent and
-  links added after prepare refuse without changing the task; host fence is
+  paused transfer-only stays paused; same-owner paused resume activates the new
+  generation, refuses a changed ordinal without consuming, and keeps the old
+  stop; cross-owner active/paused resume and an explicit alert→limited resume
+  work; limited resume signs a new-generation grant while alert resume only
+  revokes; missing/stopping proof and wrong binding/version refuse; changed
+  terms and concurrent second confirmation cannot win twice; delegated
+  child/source parent and links added after prepare refuse without changing the
+  task; host fence is
   strict/digest-bound and live coverage is refused; audit/grant keep only
   `challenge_ref`; limited full review required; the ordinal persists across
   reopen, an ordinal-only confirm change refuses without consuming or changing
@@ -446,23 +484,36 @@ Bun 1.4.4, real SQLite:
   limited challenge is refused and re-reviewable; a schema-12 alert digest still
   confirms; 12→13 refuses a changed identity/future schema, rolls back a failed
   ALTER and never downgrades.
-- `test/watch-recovery-service.test.ts`: 12 pass — alert transfer-only never
+- `test/watch-recovery-service.test.ts`: 18 pass — alert transfer-only never
   opens fresh evidence; limited reports permission-pending and rejects a
-  location mismatch; view is read-only and shows
+  location mismatch; same-activation paused resume has a ready view plus two
+  fresh prepare/confirm evidence reads and writes the resume audit; cross-owner active resume works while
+  same-owner active resume/transfer refuse; changed boot/scope/pending waits
+  and closing refuse without consuming; without a production evidence port
+  ordinary resume stays unsupported; view is read-only and shows
   missing evidence; prepare/confirm keep identity/budget, hide the nonce from
   view/audit and keep it only in the private challenge row; paused
-  transfer-only stays paused; resume-monitoring is refused; limited is
+  transfer-only stays paused; a resume without a matching stop proof is
+  refused; limited is
   unavailable without an observation adapter, refuses live coverage, and with
   an exact test adapter signs an explicit new grant and sends its distinct
   cursor/ordinal; an ordinal-only evidence change refuses confirm without
   consuming the challenge or changing the task; scope-version/scope-value
   changes and task owner/version changes during an await are stale; closing
   during an await is refused with real settled tracking; the same activation
-  cannot name itself.
+  cannot name itself for transfer-only (but may resume a paused task).
 - `test/watch-recovery-rpc.test.ts`: 4 pass — the narrow external fields; all
   forbidden authority fields refused before a challenge; disabled/unknown
   session/resume refusal; a fresh scope recheck refuses a moved caller;
   view/confirm never carry the nonce; payload reader round-trips.
+- `test/watch-task-stop.test.ts`: 5 pass — the pause barrier still proves one
+  task only; a held sample leaves `stopping` and refuses resume; the full
+  ordinary resume crosses the service fence, activates one new generation,
+  keeps other tasks sampling, starts the new binding unknown, sends nothing and
+  cannot finalize an old fence proof.
+- `test/watch-executor.test.ts`: 20 pass — the existing executor matrix plus a
+  generation-aware fence: the old binding blocks, a new generation runs, and a
+  throwing authority lookup stays fenced.
 - `test/watch-recovery-observer.test.ts`: 2 pass — a real observer has trusted
   old idle facts before transfer; after transfer they are gone, the late old
   sample cannot seed the new owner, and the new binding starts unknown; a
@@ -492,22 +543,25 @@ Bun 1.4.4, real SQLite:
   SQLite; `tsc --noEmit` and `git diff --check` clean. The full recovery set
   (18 files, including RPC/observer/flow/TUI) also passed **209 / 0 / 1,065**.
   These are plugin-side tests, not real-host evidence.
+- S3b focused run (policy, ordinary ledger, recovery service/entry, task-stop,
+  executor, observer, branch, RPC): **95 pass / 0 fail / 566 expectations across
+  9 files** on Bun 1.4.4 with real SQLite; the full recovery set (18 files)
+  passed **221 / 0 / 1,129**. `tsc --noEmit` and `git diff --check` clean.
+  The production evidence adapter is still absent, so these are internal-seam
+  tests, not production resume acceptance.
 
 ## Next slice plan
 
-1. Task-local pause fencing/drain, the fresh evidence collector and persisted
-   ordinal fences exist. The next backend seam is the sole baseline/confirm
-   transaction for ordinary resume, including same-activation manual resume.
-   No paused task may become active without verified fresh evidence; receipts
-   alone never lift the pause, and a new generation cannot inherit old facts.
+1. S3b now owns the sole ordinary baseline/confirm transaction. Production still
+   has no verified evidence adapter/runtime tuple, so production resume remains
+   unavailable until that lane is wired; delegated/cascade resume remains
+   unsupported.
 2. The recovery TUI consumes the stable branch contract; the raw nonce is never
    a view field and cascade goals stay null. Production evidence wiring and
    verified runtime capability remain separate from the backend transaction.
-3. Real-host/full-suite/two-axis acceptance stays with the parent; production
-   limited/resume remains unavailable until the adapter and fresh permission/
-   ask coverage are integrated.
+3. Real-host/full-suite/two-axis acceptance stays with the parent.
 
 Not implemented/verified: a production verified host observation adapter/runtime
-tuple, same-activation manual resume, real-host multiprocess/fault/
-full recovery acceptance. No model force/clear-unknown path is
-exposed; `resume`/`transfer` remain unavailable.
+tuple, production resume enablement, delegated/cascade resume, real-host
+multiprocess/fault/full recovery acceptance. No model
+force/clear-unknown path is exposed; `resume`/`transfer` remain unavailable.

@@ -536,7 +536,7 @@ describeRecovery("recovery ledger", () => {
     }
   })
 
-  test("resume-monitoring is refused until the verified baseline exists", () => {
+  test("ordinary resume requires a host fence and a valid paused same-owner path", () => {
     const clock = { value: 1_000 }
     const ledger = open(clock)
     try {
@@ -544,7 +544,34 @@ describeRecovery("recovery ledger", () => {
       quiesce(ledger, task, clock)
       expect(
         prepare(ledger, task, "alert", clock, { intent: "resume-monitoring" }),
-      ).toMatchObject({ ok: false, code: "recovery_evidence_missing" })
+      ).toMatchObject({ ok: false, code: "invalid_input" })
+      // A cross-owner resume of an active task keeps the existing baseline
+      // rules; it is not restricted by the same-owner paused rule.
+      expect(
+        prepare(ledger, task, "alert", clock, {
+          intent: "resume-monitoring",
+          hostContractVersion: 1,
+          hostBootID: "boot-1",
+          hostIncarnation: "inc-1",
+          hostRevision: 1,
+          hostInboxFrontier: 1,
+          hostInboxOrdinal: 8,
+          hostInboxCoverage: "exact",
+        }),
+      ).toMatchObject({ ok: true })
+      expect(
+        prepare(ledger, task, "alert", clock, {
+          intent: "resume-monitoring",
+          newOwnerActivation: OWNER,
+          hostContractVersion: 1,
+          hostBootID: "boot-1",
+          hostIncarnation: "inc-1",
+          hostRevision: 1,
+          hostInboxFrontier: 1,
+          hostInboxOrdinal: 8,
+          hostInboxCoverage: "exact",
+        }),
+      ).toMatchObject({ ok: false, code: "invalid_transition" })
       expect(prepare(ledger, task, "alert", clock, { intent: "force" })).toMatchObject({
         ok: false,
         code: "invalid_input",
@@ -668,7 +695,7 @@ describeRecovery("recovery ledger", () => {
       const changedIntent = confirm(ledger, task, "limited-correction", prepared.value, clock, {
         intent: "resume-monitoring",
       })
-      expect(changedIntent).toMatchObject({ ok: false, code: "recovery_evidence_missing" })
+      expect(changedIntent).toMatchObject({ ok: false, code: "grant_expired" })
     } finally {
       ledger.close()
     }
@@ -1094,6 +1121,363 @@ describeRecovery("recovery ledger", () => {
     inspect.close()
     expect(version.value).toBe("14")
     expect(columns).not.toContain("host_inbox_ordinal")
+  })
+
+  test("same-activation paused resume activates the new generation and refuses a changed fence", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      const paused = ledger.control({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(ledger, paused.value.task, clock)
+      const host = {
+        intent: "resume-monitoring",
+        newOwnerActivation: OWNER,
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxOrdinal: 8,
+        hostInboxCoverage: "exact",
+      }
+      const prepared = prepare(ledger, paused.value.task, "alert", clock, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      expect(prepared.value).toMatchObject({
+        intent: "resume-monitoring",
+        mode: "alert",
+        hostFence: { inboxOrdinal: 8 },
+      })
+      const rawBefore = new Database(ledger.path)
+        .query("SELECT attempts_used, created_at FROM watch_tasks WHERE task_id = ?")
+        .get(task.taskID) as { attempts_used: number; created_at: number }
+      const before = ledger.show({ taskID: task.taskID, sessionID: "ses_a" })
+      clock.value += 1
+      const changed = confirm(ledger, paused.value.task, "alert", prepared.value, clock, {
+        ...host,
+        hostInboxOrdinal: 9,
+      })
+      expect(changed).toMatchObject({ ok: false, code: "not_granted" })
+      const raw = new Database(ledger.path)
+      const row = raw
+        .query("SELECT consumed_at FROM watch_recovery_challenges WHERE challenge = ?")
+        .get(prepared.value.challenge) as { consumed_at: number | null }
+      raw.close()
+      expect(row.consumed_at).toBeNull()
+      expect(ledger.show({ taskID: task.taskID, sessionID: "ses_a" })).toEqual(before)
+
+      clock.value += 1
+      const confirmed = confirm(ledger, paused.value.task, "alert", prepared.value, clock, host)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task).toMatchObject({
+        taskID: task.taskID,
+        watchState: "active",
+        ownerActivation: OWNER,
+        generation: paused.value.task.generation + 1,
+        attemptsUsed: 0,
+        mode: "alert",
+      })
+      expect(confirmed.value.audit).toMatchObject({
+        intent: "resume-monitoring",
+        oldOwnerActivation: OWNER,
+        newOwnerActivation: OWNER,
+        oldGeneration: paused.value.task.generation,
+        newGeneration: paused.value.task.generation + 1,
+        hostFence: { inboxOrdinal: 8 },
+      })
+      expect(
+        ledger.executorStopState({
+          taskID: task.taskID,
+          generation: paused.value.task.generation,
+          ownerActivation: OWNER,
+        }),
+      ).toMatchObject({ ok: true, value: { state: "quiesced" } })
+      const rawAfter = new Database(ledger.path)
+        .query("SELECT attempts_used, created_at FROM watch_tasks WHERE task_id = ?")
+        .get(task.taskID) as { attempts_used: number; created_at: number }
+      expect(rawAfter).toEqual(rawBefore)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("cross-owner active resume keeps the active state and changes owner/generation only", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      quiesce(ledger, task, clock)
+      const host = {
+        intent: "resume-monitoring",
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxOrdinal: 8,
+        hostInboxCoverage: "exact",
+      }
+      const prepared = prepare(ledger, task, "alert", clock, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const confirmed = confirm(ledger, task, "alert", prepared.value, clock, host)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task).toMatchObject({
+        watchState: "active",
+        ownerActivation: NEW_OWNER,
+        generation: task.generation + 1,
+        attemptsUsed: 0,
+      })
+      expect(confirmed.value.audit.intent).toBe("resume-monitoring")
+      expect(confirmed.value.audit.newGeneration).toBe(task.generation + 1)
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("limited resume signs a new-generation grant; alert resume only revokes", () => {
+    const clock = { value: 1_000 }
+    const limited = open(clock)
+    try {
+      const task = seed(limited, clock, "limited-correction")
+      const old = limited.correction(task.taskID)
+      if (!old.ok || old.value.grant === null) throw new Error("old grant missing")
+      const paused = limited.control({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(limited, paused.value.task, clock)
+      const host = {
+        intent: "resume-monitoring",
+        deployment: "single-host-same-location",
+        newOwnerActivation: OWNER,
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxOrdinal: 8,
+        hostInboxCoverage: "exact",
+      }
+      const prepared = prepare(limited, paused.value.task, "limited-correction", clock, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const confirmed = confirm(limited, paused.value.task, "limited-correction", prepared.value, clock, host)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task).toMatchObject({
+        watchState: "active",
+        ownerActivation: OWNER,
+        generation: paused.value.task.generation + 1,
+        attemptsUsed: 0,
+        mode: "limited-correction",
+      })
+      const grant = limited.correction(task.taskID)
+      if (!grant.ok || grant.value.grant === null) throw new Error("new grant missing")
+      expect(grant.value.grant).toMatchObject({
+        state: "granted",
+        generation: paused.value.task.generation + 1,
+        confirmationID: confirmed.value.audit.challengeRef,
+      })
+      expect(grant.value.grant.grantID).not.toBe(old.value.grant.grantID)
+      expect(confirmed.value.audit.oldGrantID).toBe(old.value.grant.grantID)
+      expect(confirmed.value.audit.newGrantID).toBe(grant.value.grant.grantID)
+    } finally {
+      limited.close()
+    }
+
+    const alert = open({ value: 1_000 })
+    try {
+      const task = seed(alert, { value: 1_000 }, "limited-correction")
+      const old = alert.correction(task.taskID)
+      if (!old.ok || old.value.grant === null) throw new Error("old grant missing")
+      const paused = alert.control({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(alert, paused.value.task, { value: 1_000 })
+      const host = {
+        intent: "resume-monitoring",
+        newOwnerActivation: OWNER,
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxOrdinal: 8,
+        hostInboxCoverage: "exact",
+      }
+      const prepared = prepare(alert, paused.value.task, "alert", { value: 1_000 }, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      const confirmed = confirm(alert, paused.value.task, "alert", prepared.value, { value: 1_000 }, host)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.audit.newGrantID).toBeNull()
+      expect(alert.correction(task.taskID)).toMatchObject({
+        ok: true,
+        value: { grant: { state: "revoked" } },
+      })
+    } finally {
+      alert.close()
+    }
+  })
+
+  test("resume refuses a missing/stopping stop and a second confirmation", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      const paused = ledger.control({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      const host = {
+        intent: "resume-monitoring",
+        newOwnerActivation: OWNER,
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxOrdinal: 8,
+        hostInboxCoverage: "exact",
+      }
+      expect(prepare(ledger, paused.value.task, "alert", clock, host)).toMatchObject({
+        ok: false,
+        code: "not_claimable",
+      })
+      ledger.beginExecutorStop({
+        tasks: [
+          {
+            taskID: task.taskID,
+            generation: paused.value.task.generation,
+            ownerActivation: OWNER,
+          },
+        ],
+        at: clock.value,
+        inFlightAtStop: 0,
+      })
+      expect(prepare(ledger, paused.value.task, "alert", clock, host)).toMatchObject({
+        ok: false,
+        code: "not_claimable",
+      })
+      quiesce(ledger, paused.value.task, clock)
+      const prepared = prepare(ledger, paused.value.task, "alert", clock, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      expect(confirm(ledger, paused.value.task, "alert", prepared.value, clock, host).ok).toBe(true)
+      clock.value += 1
+      expect(confirm(ledger, paused.value.task, "alert", prepared.value, clock, host)).toMatchObject({
+        ok: false,
+        code: "grant_expired",
+      })
+    } finally {
+      ledger.close()
+    }
+  })
+
+  test("cross-owner paused resume and an explicit alert→limited resume both activate once", () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      const paused = ledger.control({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(ledger, paused.value.task, clock)
+      const host = {
+        intent: "resume-monitoring",
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxOrdinal: 8,
+        hostInboxCoverage: "exact",
+      }
+      const prepared = prepare(ledger, paused.value.task, "alert", clock, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      clock.value += 1
+      const confirmed = confirm(ledger, paused.value.task, "alert", prepared.value, clock, host)
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task).toMatchObject({
+        watchState: "active",
+        ownerActivation: NEW_OWNER,
+        generation: paused.value.task.generation + 1,
+      })
+    } finally {
+      ledger.close()
+    }
+
+    const limitedClock = { value: 1_000 }
+    const limited = open(limitedClock)
+    try {
+      const task = seed(limited, limitedClock)
+      const paused = limited.control({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok) throw new Error(`${paused.code}: ${paused.detail}`)
+      quiesce(limited, paused.value.task, limitedClock)
+      const host = {
+        intent: "resume-monitoring",
+        deployment: "single-host-same-location",
+        newOwnerActivation: OWNER,
+        hostContractVersion: 1,
+        hostBootID: "boot-1",
+        hostIncarnation: "inc-1",
+        hostRevision: 1,
+        hostInboxFrontier: 1,
+        hostInboxOrdinal: 8,
+        hostInboxCoverage: "exact",
+      }
+      const prepared = prepare(limited, paused.value.task, "limited-correction", limitedClock, host)
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      limitedClock.value += 1
+      const confirmed = confirm(
+        limited,
+        paused.value.task,
+        "limited-correction",
+        prepared.value,
+        limitedClock,
+        host,
+      )
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+      expect(confirmed.value.task).toMatchObject({
+        watchState: "active",
+        ownerActivation: OWNER,
+        generation: paused.value.task.generation + 1,
+        mode: "limited-correction",
+      })
+      const grant = limited.correction(task.taskID)
+      if (!grant.ok || grant.value.grant === null) throw new Error("new grant missing")
+      expect(grant.value.grant).toMatchObject({
+        state: "granted",
+        generation: paused.value.task.generation + 1,
+        confirmationID: confirmed.value.audit.challengeRef,
+      })
+    } finally {
+      limited.close()
+    }
   })
 
 })

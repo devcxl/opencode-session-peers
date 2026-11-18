@@ -16,6 +16,11 @@ import { createWatchObserver } from "../src/watch/observe.ts"
 import { createTaskStopCoordinator, type TaskStopCoordinator } from "../src/watch/task-stop.ts"
 import { createDelegationAuthority } from "../src/watch/delegation-authority.ts"
 import { createWatchApplication } from "../src/watch/service.ts"
+import { collectRecoveryEvidence } from "../src/watch/recovery-evidence.ts"
+import type { SessionObservationEvidence, SessionObservationPort } from "../src/host/observation.ts"
+import type { PermissionLookup } from "../src/host/permission.ts"
+import type { RecordStore } from "../src/host/storage.ts"
+import type { AskRecord, ReplyRecord } from "../src/domain/types.ts"
 import { correctionGateWithVerifiedTuples } from "../src/watch/correction.ts"
 import { sessionAtLocation } from "../src/watch/access.ts"
 import { openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
@@ -233,6 +238,15 @@ describeStop("one-task pause/drain", () => {
         }),
       ).toMatchObject({ ok: true, value: { state: "stopping" } })
       expect(sent).toEqual([])
+      const heldResume = await app.prepareRecovery({
+        callerSessionID: TASK_C,
+        taskID: recordC.value.taskID,
+        expectedVersion: recordC.value.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(heldResume).toMatchObject({ ok: false, challenge: null })
+      expect(heldResume.failure?.reason).toContain("task stop is fencing")
       release()
       await advancing
       expect(
@@ -378,6 +392,15 @@ describeStop("one-task pause/drain", () => {
           ownerActivation: recordE.value.ownerActivation,
         }),
       ).toMatchObject({ ok: true, value: { state: "stopping" } })
+      const unknownRelationResume = await app.prepareRecovery({
+        callerSessionID: TASK_E,
+        taskID: recordE.value.taskID,
+        expectedVersion: recordE.value.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(unknownRelationResume).toMatchObject({ ok: false, challenge: null })
+      expect(unknownRelationResume.failure?.reason).toContain("task stop is fencing")
     } finally {
       await app.whenSettled()
       observer?.dispose()
@@ -733,4 +756,263 @@ describeStop("one-task pause/drain", () => {
     expect(report).toMatchObject({ barrier: "unavailable", quiesced: false })
     expect(finalizeCalls).toBe(0)
   })
+  test("ordinary paused resume crosses the service fence, activates one new generation and leaves other tasks sampling", async () => {
+    const state = mkdtempSync(join(tmpdir(), "session-peers-task-stop-resume-"))
+    scratch.push(state)
+    const host = fakeHost({ sessions: [TASK_A, TASK_B], caller: TASK_A })
+    const ports = createHost(host.context)
+    const directory = ports.location.directory
+    const path = join(state, "watch-ledger.sqlite3")
+    let observer: ReturnType<typeof createWatchObserver> | undefined
+    let coordinator: TaskStopCoordinator | undefined
+    let sameLocationA = 0
+    const observation = (sessionID: string): SessionObservationEvidence => ({
+      kind: "available",
+      contractVersion: 1,
+      boot: "boot-1",
+      incarnation: "inc-1",
+      observedAt: ports.scheduler.now(),
+      location: { directory },
+      sessionID,
+      execution: {
+        state: "idle",
+        claimed: false,
+        lastBusyAt: ports.scheduler.now(),
+        lastIdleAt: ports.scheduler.now(),
+        outcome: "succeeded",
+      },
+      forms: [],
+      retry: null,
+      inbox: { cursor: 1, ordinal: 1, items: [] },
+      cursor: { revision: 1, inbox: 1 },
+      coverage: { execution: "exact", forms: "exact", retry: "exact", inbox: "exact" },
+    })
+    const source = {
+      observation: {
+        async read(sessionID: string) {
+          return observation(sessionID)
+        },
+        diagnostics: () => ({
+          pending: 0,
+          active: 0,
+          opens: 0,
+          closes: 0,
+          quarantined: null,
+        }),
+      } as SessionObservationPort,
+      permissions: { async list() { return [] } } as PermissionLookup,
+      asks: {
+        async list() { return [] },
+        async read() { return undefined },
+        async write() {},
+        async remove() {},
+      } as RecordStore<AskRecord>,
+      replies: {
+        async list() { return [] },
+        async read() { return undefined },
+        async write() {},
+        async remove() {},
+      } as RecordStore<ReplyRecord>,
+    }
+    const app = createWatchApplication({
+      ledgerPath: path,
+      activationID: "activation-a",
+      runtime: { appName: "opencode", appVersion: "2.3.0", platform: "linux", arch: "x64" },
+      now: () => ports.scheduler.now(),
+      sessionAtLocation: (sessionID) => sessionAtLocation(ports.sessions, sessionID, directory),
+      observationFor: (taskID) => observer?.observationFor(taskID) ?? null,
+      onTaskPaused: (task) => coordinator?.begin(task),
+      recoveryPort: () => ({
+        async scope(sessionID) {
+          return sessionID === TASK_A
+            ? { directory, peerScope: "default", version: "scope-v1" }
+            : null
+        },
+        async sessionFacts(sessionID) {
+          return sessionID === TASK_A ? { parentID: null, directory } : null
+        },
+        async evidence({ sessionID }) {
+          return collectRecoveryEvidence(source, sessionID, { now: () => ports.scheduler.now() })
+        },
+      }),
+    })
+    const authority = app.correctionAuthority()
+    if (authority === undefined) throw new Error(`no authority: ${app.status().reason ?? "unknown"}`)
+    const sent: unknown[] = []
+    const executor = createCorrectionExecutor({
+      authority,
+      observationFor: (taskID) => observer?.observationFor(taskID) ?? null,
+      refreshObservation: async (taskID) => (await observer?.refresh(taskID)) ?? null,
+      sameLocation: async (sessionID) => {
+        if (sessionID === TASK_A) sameLocationA += 1
+        return sessionAtLocation(ports.sessions, sessionID, directory)
+      },
+      runtime: () => ({
+        appVersion: "2.3.0",
+        platform: "linux",
+        arch: "x64",
+        sqliteVersion: "3.53.4",
+        journalMode: "wal",
+        synchronous: 2,
+        busyTimeoutMs: 500,
+        filesystem: "tmpfs",
+      }),
+      gate: correctionGateWithVerifiedTuples(["2.3.0/linux/x64"]),
+      delivery: {
+        async send(request) {
+          sent.push(request)
+          return { kind: "accepted", admissionID: "resume-must-not-send" }
+        },
+      },
+      activationID: "activation-a",
+      now: () => ports.scheduler.now(),
+      warn: () => {},
+    })
+    const sampled = new Map<string, number>()
+    observer = createWatchObserver({
+      config: WATCH_OPTIONS,
+      directory,
+      sessions: ports.sessions,
+      permissions: ports.permissions,
+      events: ports.events,
+      scheduler: ports.scheduler,
+      store: app,
+      asks: ports.storage.asks,
+      replies: ports.storage.replies,
+      onSample: (taskID) => {
+        sampled.set(taskID, (sampled.get(taskID) ?? 0) + 1)
+        executor.kick(taskID)
+      },
+      warn: () => {},
+    })
+    coordinator = createTaskStopCoordinator({ executor, observer, service: app, timeoutMs: 500 })
+    observer.start()
+    const ledgerResult = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => host.now() })
+    if (!ledgerResult.ok) throw new Error(`${ledgerResult.code}: ${ledgerResult.detail}`)
+    const ledger: WatchLedger = ledgerResult.ledger
+    try {
+      const enroll = (sessionID: string, requestID: string) => {
+        const enrolled = app.enroll({ callerSessionID: sessionID, requestID, goal: `goal ${sessionID}` })
+        if (!enrolled.ok || enrolled.task === null) throw new Error(JSON.stringify(enrolled.failure))
+        const began = app.report({
+          callerSessionID: sessionID,
+          taskID: enrolled.task.taskID,
+          expectedVersion: enrolled.task.version,
+          reportID: `${requestID}-begin`,
+          kind: "begin",
+          evidence: {},
+        })
+        if (!began.ok || began.task === null) throw new Error(JSON.stringify(began.failure))
+        return began.task
+      }
+      const taskA = enroll(TASK_A, "resume-task-a")
+      const taskB = enroll(TASK_B, "resume-task-b")
+      const recordB = ledger.show({ taskID: taskB.taskID, sessionID: TASK_B })
+      if (!recordB.ok || recordB.value === null) throw new Error("task B record missing")
+      await host.advance(1_000)
+      await host.advance(1_000)
+      const beforeB = sampled.get(taskB.taskID) ?? 0
+
+      const paused = app.control({
+        callerSessionID: TASK_A,
+        taskID: taskA.taskID,
+        expectedVersion: taskA.version,
+        operation: "pause",
+      })
+      if (!paused.ok || paused.task === null) throw new Error(JSON.stringify(paused.failure))
+      await app.settled(2_000)
+      const recordA = ledger.show({ taskID: taskA.taskID, sessionID: TASK_A })
+      if (!recordA.ok || recordA.value === null) throw new Error("task A record missing")
+      expect(
+        ledger.executorStopState({
+          taskID: recordA.value.taskID,
+          generation: recordA.value.generation,
+          ownerActivation: recordA.value.ownerActivation,
+        }),
+      ).toMatchObject({ ok: true, value: { state: "quiesced" } })
+      expect(observer.observationFor(taskA.taskID)).toBeNull()
+      expect(observer.observationFor(taskB.taskID)).not.toBeNull()
+
+      const beforeConfirmSamples = sampled.get(taskA.taskID) ?? 0
+      const beforeConfirmSameLocation = sameLocationA
+      const prepared = await app.prepareRecovery({
+        callerSessionID: TASK_A,
+        taskID: recordA.value.taskID,
+        expectedVersion: recordA.value.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      expect(prepared.challenge.hostFence).toMatchObject({ inboxOrdinal: 1 })
+      const confirmed = await app.confirmRecovery({
+        callerSessionID: TASK_A,
+        taskID: recordA.value.taskID,
+        expectedVersion: recordA.value.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
+      expect(confirmed.task).toMatchObject({ watchState: "active", ownership: "this-instance" })
+      expect(ledger.show({ taskID: recordA.value.taskID, sessionID: TASK_A })).toMatchObject({
+        ok: true,
+        value: {
+          ownerActivation: "activation-a",
+          generation: recordA.value.generation + 1,
+          watchState: "active",
+          attemptsUsed: 0,
+        },
+      })
+      expect(ledger.recoveryAudit(recordA.value.taskID)).toMatchObject({
+        ok: true,
+        value: {
+          intent: "resume-monitoring",
+          newGeneration: recordA.value.generation + 1,
+          hostFence: { inboxOrdinal: 1 },
+        },
+      })
+      expect(
+        ledger.executorStopState({
+          taskID: recordA.value.taskID,
+          generation: recordA.value.generation,
+          ownerActivation: "activation-a",
+        }),
+      ).toMatchObject({ ok: true, value: { state: "quiesced" } })
+      expect(observer.observationFor(taskA.taskID)).toBeNull()
+      expect(sampled.get(taskA.taskID) ?? 0).toBe(beforeConfirmSamples)
+      expect(sameLocationA).toBe(beforeConfirmSameLocation)
+      const beforeSampling = sameLocationA
+      await host.advance(1_000)
+      expect(sampled.get(taskA.taskID) ?? 0).toBeGreaterThan(0)
+      expect(sampled.get(taskB.taskID) ?? 0).toBeGreaterThan(beforeB)
+      expect(sameLocationA).toBeGreaterThan(beforeSampling)
+      expect(sent).toEqual([])
+      expect(app.isClosing()).toBe(false)
+      expect(
+        ledger.executorStopState({
+          taskID: recordB.value.taskID,
+          generation: recordB.value.generation,
+          ownerActivation: recordB.value.ownerActivation,
+        }),
+      ).toMatchObject({ ok: true, value: null })
+      const lateProof = await executor.finalizeTaskQuiescence({
+        taskID: recordA.value.taskID,
+        ownerActivation: "activation-a",
+        generation: recordA.value.generation,
+        drained: true,
+        timedOut: false,
+      })
+      expect(lateProof.quiesced).toBe(false)
+      expect(host.prompts).toEqual([])
+      expect(host.generations).toEqual([])
+      expect(host.interrupts).toEqual([])
+    } finally {
+      await app.whenSettled()
+      observer?.dispose()
+      app.dispose()
+      ledger.close()
+    }
+  })
+
 })

@@ -245,6 +245,7 @@ export type RecoveryStopReason =
   | "session-unresolved"
   | "new-owner-invalid"
   | "new-owner-same"
+  | "resume-active"
   | "target-mismatch"
   | "location-unknown"
   | "location-mismatch"
@@ -396,15 +397,29 @@ export function recoveryGate(input: RecoveryGateInput): RecoveryGateResult {
   push("session", !input.sessionUnresolved, input.sessionUnresolved ? "unresolved" : "clear", "no unresolved older task for the target session")
   if (input.sessionUnresolved) return stop(gates, "session-unresolved")
 
+  const intent = readRecoveryIntent(input.intent)
   const newOwner = readIdentifier(input.newOwnerActivation, "newOwnerActivation")
+  const sameOwner = newOwner.ok && newOwner.value === input.oldOwnerActivation
+  // A same-activation caller may only resume an already paused task. A
+  // cross-owner resume and every cross-owner transfer keep the existing
+  // recovery rules; same-owner transfer and active same-owner resume do not.
+  const sameOwnerAllowed = sameOwner && intent.ok && intent.value === "resume-monitoring" &&
+    input.task.watchState === "paused"
   push(
     "new-owner",
-    newOwner.ok && newOwner.value !== input.oldOwnerActivation,
+    newOwner.ok && (!sameOwner || sameOwnerAllowed),
     newOwner.ok ? newOwner.value : newOwner.reason,
-    "a non-empty owner different from the old owner",
+    sameOwner
+      ? "the current activation for a paused manual resume"
+      : "a non-empty owner different from the old owner",
   )
   if (!newOwner.ok) return stop(gates, "new-owner-invalid")
-  if (newOwner.value === input.oldOwnerActivation) return stop(gates, "new-owner-same")
+  if (sameOwner && !sameOwnerAllowed) {
+    return stop(
+      gates,
+      intent.ok && intent.value === "resume-monitoring" ? "resume-active" : "new-owner-same",
+    )
+  }
 
   const targetOk = input.task.targetSessionID === input.targetSessionID
   push("target", targetOk, input.task.targetSessionID, "the same target session")
@@ -414,7 +429,6 @@ export function recoveryGate(input: RecoveryGateInput): RecoveryGateResult {
   push("mode", mode.ok, mode.ok ? mode.value : mode.reason, "alert or limited-correction")
   if (!mode.ok) return stop(gates, "mode-invalid")
 
-  const intent = readRecoveryIntent(input.intent)
   push("intent", intent.ok, intent.ok ? intent.value : intent.reason, "transfer-only or resume-monitoring")
   if (!intent.ok) return stop(gates, "intent-invalid")
 

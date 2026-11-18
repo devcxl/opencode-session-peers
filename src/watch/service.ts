@@ -562,6 +562,39 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     }
     return false
   }
+  /**
+   * Ordinary resume is the only mutation allowed through a still-current pause
+   * fence, and only after that pause wrote a closed quiescence proof. The
+   * wrapper calls this before tracking itself, so the resume's own promise does
+   * not self-block. Other mutations keep using `isTaskServiceFenced`.
+   */
+  const isTaskServiceFenceResumeReady = (taskID: string): boolean => {
+    if (closing || closed) return false
+    const related = relatedTaskIDs(taskID)
+    if (!related.ok || related.ids.length !== 1) return false
+    const current = ensure()
+    if (current.ledger === undefined) return false
+    if ((taskOperationRuns.get(taskID)?.size ?? 0) > 0) return false
+    const fence = taskServiceFences.get(taskID)
+    if (fence === undefined) {
+      // A cross-owner caller has no local pause fence. The ledger still requires
+      // the persisted stop proof, fresh host fence and every ordinary check.
+      return true
+    }
+    const facts = current.ledger.recoveryFacts(taskID)
+    if (!facts.ok) return false
+    const task = facts.value.task
+    if (task.ownerActivation !== fence.ownerActivation || task.generation !== fence.generation) {
+      taskServiceFences.delete(taskID)
+      return true
+    }
+    return (
+      facts.value.stop.state === "quiesced" &&
+      facts.value.stop.closedAt !== null &&
+      facts.value.stop.ownerActivation === fence.ownerActivation &&
+      facts.value.stop.generation === fence.generation
+    )
+  }
   const isAnyTaskServiceFenced = (taskIDs: readonly string[]): boolean =>
     taskIDs.some((taskID) => isTaskServiceFenced(relatedTaskIDs(taskID)))
 
@@ -2549,13 +2582,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       // A delegated child's content is not returned by the ordinary recovery
       // view; its authority belongs to the delegated branch.
       const taskResult = delegated !== null || "failure" in built ? null : built.view
-      const missingEvidence =
-        delegated ??
-        (input.intent === "resume-monitoring"
-          ? "a verified new observation baseline"
-          : gate.allowed
-            ? null
-            : gate.missingEvidence)
+      const missingEvidence = delegated ?? (gate.allowed ? null : gate.missingEvidence)
       // A read that found the task is a successful view even when recovery is
       // not ready: the caller needs the review and the missing fact, not an
       // empty error state.
@@ -2577,13 +2604,6 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       if (!caller.ok) return recoveryFailure(invalid(caller.reason))
       const taskID = readIdentifier(input.taskID, "taskID")
       if (!taskID.ok) return recoveryFailure(invalid(taskID.reason))
-      if (input.intent === "resume-monitoring") {
-        return recoveryFailure(
-          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
-          null,
-          "a verified new observation baseline",
-        )
-      }
       if (input.deployment !== undefined && input.mode !== "limited-correction") {
         return recoveryFailure(invalid("alert recovery has no deployment declaration"))
       }
@@ -2600,6 +2620,11 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       })
       if (!read.ok) return recoveryFailure(read.failure)
       const { task, facts, gate, evidence, scope } = read.value
+      const hostEvidence =
+        evidence?.kind === "stable" &&
+        (input.mode === "limited-correction" || input.intent === "resume-monitoring")
+          ? evidence
+          : null
       const review = recoveryReviewFor(
         task,
         input.mode,
@@ -2649,16 +2674,16 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         mode: input.mode,
         intent: input.intent,
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
-        ...(evidence?.kind !== "stable" || input.mode !== "limited-correction"
+        ...(hostEvidence === null
           ? {}
           : {
-              hostContractVersion: evidence.contractVersion ?? undefined,
-              hostBootID: evidence.boot ?? undefined,
-              hostIncarnation: evidence.incarnation ?? undefined,
-              hostRevision: evidence.revision ?? undefined,
-              hostInboxFrontier: evidence.inboxCursor ?? undefined,
-              hostInboxOrdinal: evidence.inboxOrdinal ?? undefined,
-              hostInboxCoverage: evidence.coverage.inbox,
+              hostContractVersion: hostEvidence.contractVersion ?? undefined,
+              hostBootID: hostEvidence.boot ?? undefined,
+              hostIncarnation: hostEvidence.incarnation ?? undefined,
+              hostRevision: hostEvidence.revision ?? undefined,
+              hostInboxFrontier: hostEvidence.inboxCursor ?? undefined,
+              hostInboxOrdinal: hostEvidence.inboxOrdinal ?? undefined,
+              hostInboxCoverage: hostEvidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
       })
@@ -2686,13 +2711,6 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       if (!challenge.ok) return recoveryFailure(invalid(challenge.reason))
       const termsDigest = readIdentifier(input.termsDigest, "termsDigest")
       if (!termsDigest.ok) return recoveryFailure(invalid(termsDigest.reason))
-      if (input.intent === "resume-monitoring") {
-        return recoveryFailure(
-          unsupported("Resume-monitoring needs a verified new observation baseline; this build does not have one."),
-          null,
-          "a verified new observation baseline",
-        )
-      }
       if (input.deployment !== undefined && input.mode !== "limited-correction") {
         return recoveryFailure(invalid("alert recovery has no deployment declaration"))
       }
@@ -2709,6 +2727,11 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       })
       if (!read.ok) return recoveryFailure(read.failure)
       const { task, facts, gate, evidence, scope } = read.value
+      const hostEvidence =
+        evidence?.kind === "stable" &&
+        (input.mode === "limited-correction" || input.intent === "resume-monitoring")
+          ? evidence
+          : null
       const review = recoveryReviewFor(
         task,
         input.mode,
@@ -2758,29 +2781,13 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         intent: input.intent,
         deployment: input.deployment ?? null,
         stopClosedAt: facts.stop.closedAt,
-        hostContractVersion:
-          input.mode === "limited-correction" && evidence?.kind === "stable"
-            ? evidence.contractVersion
-            : null,
-        hostBootID: input.mode === "limited-correction" && evidence?.kind === "stable" ? evidence.boot : null,
-        hostIncarnation:
-          input.mode === "limited-correction" && evidence?.kind === "stable"
-            ? evidence.incarnation
-            : null,
-        hostRevision:
-          input.mode === "limited-correction" && evidence?.kind === "stable" ? evidence.revision : null,
-        hostInboxFrontier:
-          input.mode === "limited-correction" && evidence?.kind === "stable"
-            ? evidence.inboxCursor
-            : null,
-        hostInboxOrdinal:
-          input.mode === "limited-correction" && evidence?.kind === "stable"
-            ? evidence.inboxOrdinal
-            : null,
-        hostInboxCoverage:
-          input.mode === "limited-correction" && evidence?.kind === "stable"
-            ? evidence.coverage.inbox
-            : null,
+        hostContractVersion: hostEvidence?.contractVersion ?? null,
+        hostBootID: hostEvidence?.boot ?? null,
+        hostIncarnation: hostEvidence?.incarnation ?? null,
+        hostRevision: hostEvidence?.revision ?? null,
+        hostInboxFrontier: hostEvidence?.inboxCursor ?? null,
+        hostInboxOrdinal: hostEvidence?.inboxOrdinal ?? null,
+        hostInboxCoverage: hostEvidence?.coverage.inbox ?? null,
       })
       if (termsDigest.value !== currentTerms) {
         return recoveryFailure(
@@ -2808,16 +2815,16 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         intent: input.intent,
         ...(input.deployment === undefined ? {} : { deployment: input.deployment }),
         termsDigest: termsDigest.value,
-        ...(evidence?.kind !== "stable" || input.mode !== "limited-correction"
+        ...(hostEvidence === null
           ? {}
           : {
-              hostContractVersion: evidence.contractVersion ?? undefined,
-              hostBootID: evidence.boot ?? undefined,
-              hostIncarnation: evidence.incarnation ?? undefined,
-              hostRevision: evidence.revision ?? undefined,
-              hostInboxFrontier: evidence.inboxCursor ?? undefined,
-              hostInboxOrdinal: evidence.inboxOrdinal ?? undefined,
-              hostInboxCoverage: evidence.coverage.inbox,
+              hostContractVersion: hostEvidence.contractVersion ?? undefined,
+              hostBootID: hostEvidence.boot ?? undefined,
+              hostIncarnation: hostEvidence.incarnation ?? undefined,
+              hostRevision: hostEvidence.revision ?? undefined,
+              hostInboxFrontier: hostEvidence.inboxCursor ?? undefined,
+              hostInboxOrdinal: hostEvidence.inboxOrdinal ?? undefined,
+              hostInboxCoverage: hostEvidence.coverage.inbox,
             }),
         at: options.now?.() ?? Date.now(),
       })
@@ -3433,13 +3440,23 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     delegationView: (input) => track(application.delegationView(input)),
     viewRecovery: (input) => track(application.viewRecovery(input)),
     prepareRecovery: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
+      if (closing) return Promise.resolve(recoveryFailure(closingFailure()))
+      const fenced =
+        input.intent === "resume-monitoring"
+          ? !isTaskServiceFenceResumeReady(input.taskID)
+          : isTaskServiceFenced(relatedTaskIDs(input.taskID))
+      if (fenced) {
         return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this task; no recovery was prepared.")))
       }
       return track(trackTaskOperation([input.taskID], application.prepareRecovery(input)))
     },
     confirmRecovery: (input) => {
-      if (isTaskServiceFenced(relatedTaskIDs(input.taskID))) {
+      if (closing) return Promise.resolve(recoveryFailure(closingFailure()))
+      const fenced =
+        input.intent === "resume-monitoring"
+          ? !isTaskServiceFenceResumeReady(input.taskID)
+          : isTaskServiceFenced(relatedTaskIDs(input.taskID))
+      if (fenced) {
         return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this task; no recovery was confirmed.")))
       }
       return track(trackTaskOperation([input.taskID], application.confirmRecovery(input)))
@@ -3843,6 +3860,11 @@ function recoveryGateFailure(reason: RecoveryStopReason | null): WatchFailure {
       return {
         code: "E_WATCH_INVALID",
         reason: "The new owner must be this plugin instance and must differ from the old owner.",
+      }
+    case "resume-active":
+      return {
+        code: "E_WATCH_INVALID_TRANSITION",
+        reason: "A same-activation resume requires an already paused task.",
       }
     case "target-mismatch":
     case "location-mismatch":

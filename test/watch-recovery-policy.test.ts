@@ -210,6 +210,35 @@ describe("recovery gate", () => {
     })
   })
 
+  test("same-owner resume is paused-only, while cross-owner resume keeps the baseline rules", () => {
+    const paused = task({ watchState: "paused" })
+    expect(
+      recoveryGate(
+        input({ task: paused, intent: "resume-monitoring", newOwnerActivation: "act-old" }),
+      ),
+    ).toMatchObject({ allowed: true, resultingWatchState: "active" })
+    expect(
+      recoveryGate(
+        input({
+          task: task({ watchState: "active" }),
+          intent: "resume-monitoring",
+          newOwnerActivation: "act-old",
+        }),
+      ),
+    ).toMatchObject({ allowed: false, stopReason: "resume-active" })
+    expect(
+      recoveryGate(
+        input({ task: paused, intent: "transfer-only", newOwnerActivation: "act-old" }),
+      ),
+    ).toMatchObject({ allowed: false, stopReason: "new-owner-same" })
+    expect(
+      recoveryGate(input({ task: paused, intent: "resume-monitoring" })),
+    ).toMatchObject({ allowed: true, resultingWatchState: "active" })
+    expect(
+      recoveryGate(input({ task: task({ watchState: "active" }), intent: "resume-monitoring" })),
+    ).toMatchObject({ allowed: true, resultingWatchState: "active" })
+  })
+
   test("the new owner must be explicit, different and the same target/scope", () => {
     expect(recoveryGate(input({ newOwnerActivation: "" }))).toMatchObject({
       allowed: false,

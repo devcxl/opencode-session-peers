@@ -1174,4 +1174,71 @@ describeExecutor("cross-round cooldown boundary", () => {
       ledger.close()
     }
   })
+  test("a task fence binds its old generation; a new generation runs and an unreadable authority stays fenced", async () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      let sameLocationCalls = 0
+      const makeExecutor = (authorityPort: CorrectionExecutorAuthority) =>
+        createCorrectionExecutor({
+          authority: authorityPort,
+          observationFor: () => null,
+          sameLocation: async () => {
+            sameLocationCalls += 1
+            return true
+          },
+          runtime: () => runtime,
+          gate: correctionGateWithVerifiedTuples(["2.3.0/linux/x64"]),
+          delivery: { async send() { return { kind: "accepted", admissionID: "must-not-send" } } },
+          activationID: "activation-a",
+          now: () => clock.value,
+          warn: () => {},
+        })
+      const executor = makeExecutor(authority(ledger))
+      const fence = executor.fenceTask({
+        taskID: task.taskID,
+        ownerActivation: task.ownerActivation,
+        generation: task.generation,
+      })
+      expect(fence.barrier).toBe("stored")
+      executor.kick(task.taskID)
+      await executor.settle()
+      expect(sameLocationCalls).toBe(0)
+
+      // Simulate the committed generation bump of an ordinary resume. The old
+      // fence must no longer block the new generation, but the new attempt has
+      // no ready observation/grant and still sends nothing.
+      const raw = new Database(ledger.path)
+      raw.run(
+        "UPDATE watch_tasks SET generation = generation + 1, version = version + 1, updated_at = ? WHERE task_id = ?",
+        [clock.value, task.taskID],
+      )
+      raw.close()
+      executor.kick(task.taskID)
+      await executor.settle()
+      expect(sameLocationCalls).toBeGreaterThan(0)
+
+      const unreadable = makeExecutor({
+        ...authority(ledger),
+        liveTasks() {
+          throw new Error("authority unavailable")
+        },
+      })
+      expect(
+        unreadable.fenceTask({
+          taskID: task.taskID,
+          ownerActivation: task.ownerActivation,
+          generation: task.generation + 1,
+        }),
+      ).toMatchObject({ barrier: "stored" })
+      const before = sameLocationCalls
+      unreadable.kick(task.taskID)
+      await unreadable.settle()
+      expect(sameLocationCalls).toBe(before)
+    } finally {
+      ledger.close()
+    }
+  })
+
 })

@@ -547,14 +547,9 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
   if (!mode.ok) throw new LedgerRecoveryFailure("invalid_input", mode.reason)
   const intent = readRecoveryIntent(input.intent)
   if (!intent.ok) throw new LedgerRecoveryFailure("invalid_input", intent.reason)
-  if (intent.value === "resume-monitoring") {
-    // This slice has no verified new observation baseline. Claiming resume
-    // readiness from a caller-supplied flag would be a fake recovery.
-    throw new LedgerRecoveryFailure(
-      "recovery_evidence_missing",
-      "resume-monitoring needs the verified new observation baseline and is not available",
-    )
-  }
+  // Resume is a controlled transition, not a caller flag. The verified host
+  // fence and the paused/stop checks below are still mandatory.
+  const resume = intent.value === "resume-monitoring"
   if (!Number.isSafeInteger(input.oldGeneration) || input.oldGeneration < 1) {
     throw new LedgerRecoveryFailure("invalid_input", "oldGeneration must be a positive integer")
   }
@@ -571,7 +566,7 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
     throw new LedgerRecoveryFailure("invalid_input", "limited recovery needs the deployment declaration")
   }
   let hostFence: RecoveryHostFence | null = null
-  if (mode.value === "limited-correction") {
+  if (mode.value === "limited-correction" || resume) {
     const fence = readRecoveryHostFence({
       contractVersion: input.hostContractVersion,
       bootID: input.hostBootID,
@@ -617,9 +612,15 @@ export function prepareRecovery(host: RecoveryLedgerHost, input: RecoveryPrepare
     throw new LedgerRecoveryFailure("invalid_transition", "a completed or ended task cannot be transferred")
   }
   if (task.watch_state !== "active" && task.watch_state !== "paused") {
-    throw new LedgerRecoveryFailure("invalid_transition", "only an active or paused task can be transferred")
+    throw new LedgerRecoveryFailure("invalid_transition", "only an active or paused task can be recovered")
   }
-  if (newOwner === oldOwner) {
+  if (resume) {
+    // A same-activation resume is the only same-owner path, and it requires a
+    // real pause. A cross-owner resume keeps the ordinary baseline rules.
+    if (newOwner === oldOwner && task.watch_state !== "paused") {
+      throw new LedgerRecoveryFailure("invalid_transition", "same-activation resume requires a paused task")
+    }
+  } else if (newOwner === oldOwner) {
     throw new LedgerRecoveryFailure("invalid_input", "the new owner must differ from the old owner")
   }
   if (target !== task.target_session_id) {
@@ -757,12 +758,7 @@ export function confirmRecovery(
   if (!mode.ok) throw new LedgerRecoveryFailure("invalid_input", mode.reason)
   const intent = readRecoveryIntent(input.intent)
   if (!intent.ok) throw new LedgerRecoveryFailure("invalid_input", intent.reason)
-  if (intent.value === "resume-monitoring") {
-    throw new LedgerRecoveryFailure(
-      "recovery_evidence_missing",
-      "resume-monitoring needs the verified new observation baseline and is not available",
-    )
-  }
+  const resume = intent.value === "resume-monitoring"
   if (!Number.isSafeInteger(input.at) || input.at < 0) {
     throw new LedgerRecoveryFailure("invalid_input", "at must be a non-negative integer")
   }
@@ -773,7 +769,7 @@ export function confirmRecovery(
     throw new LedgerRecoveryFailure("invalid_input", "limited recovery needs the deployment declaration")
   }
   let hostFence: RecoveryHostFence | null = null
-  if (mode.value === "limited-correction") {
+  if (mode.value === "limited-correction" || resume) {
     const fence = readRecoveryHostFence({
       contractVersion: input.hostContractVersion,
       bootID: input.hostBootID,
@@ -843,9 +839,15 @@ export function confirmRecovery(
     throw new LedgerRecoveryFailure("invalid_transition", "a completed or ended task cannot be transferred")
   }
   if (task.watch_state !== "active" && task.watch_state !== "paused") {
-    throw new LedgerRecoveryFailure("invalid_transition", "only an active or paused task can be transferred")
+    throw new LedgerRecoveryFailure("invalid_transition", "only an active or paused task can be recovered")
   }
-  if (newOwner === oldOwner) throw new LedgerRecoveryFailure("invalid_input", "the new owner must differ")
+  if (resume) {
+    if (newOwner === oldOwner && task.watch_state !== "paused") {
+      throw new LedgerRecoveryFailure("invalid_transition", "same-activation resume requires a paused task")
+    }
+  } else if (newOwner === oldOwner) {
+    throw new LedgerRecoveryFailure("invalid_input", "the new owner must differ from the old owner")
+  }
 
   assertOrdinaryRecoveryAllowed(host.db, taskID)
 
@@ -905,12 +907,31 @@ export function confirmRecovery(
   const newGeneration = task.generation + 1
   const newVersion = task.version + 1
   const at = input.at
-  const taskUpdate = host.db
-    .query(
-      `UPDATE watch_tasks SET owner_activation = ?, generation = ?, version = ?, mode = ?, updated_at = ?
-       WHERE task_id = ? AND owner_activation = ? AND generation = ? AND version = ?`,
-    )
-    .run(newOwner, newGeneration, newVersion, mode.value, at, taskID, oldOwner, task.generation, task.version)
+  const taskUpdate = resume
+    ? host.db
+        .query(
+          `UPDATE watch_tasks
+              SET watch_state = 'active', owner_activation = ?, generation = ?, version = ?, mode = ?, updated_at = ?
+            WHERE task_id = ? AND watch_state = ? AND owner_activation = ? AND generation = ? AND version = ?`,
+        )
+        .run(
+          newOwner,
+          newGeneration,
+          newVersion,
+          mode.value,
+          at,
+          taskID,
+          task.watch_state,
+          oldOwner,
+          task.generation,
+          task.version,
+        )
+    : host.db
+        .query(
+          `UPDATE watch_tasks SET owner_activation = ?, generation = ?, version = ?, mode = ?, updated_at = ?
+           WHERE task_id = ? AND owner_activation = ? AND generation = ? AND version = ?`,
+        )
+        .run(newOwner, newGeneration, newVersion, mode.value, at, taskID, oldOwner, task.generation, task.version)
   if (taskUpdate.changes !== 1) {
     throw new LedgerRecoveryFailure("stale_version", "the task changed during recovery confirmation")
   }

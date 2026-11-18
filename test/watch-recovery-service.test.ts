@@ -76,7 +76,7 @@ interface Harness {
 }
 
 interface HarnessOptions {
-  readonly evidence?: RecoveryEvidence
+  readonly evidence?: RecoveryEvidence | (() => RecoveryEvidence)
   readonly scopeVersion?: string
   readonly scopeAfterObserve?: { readonly directory: string; readonly peerScope: string; readonly version?: string } | null
   readonly onScope?: (call: number) => Promise<void>
@@ -113,7 +113,7 @@ function harness(options: HarnessOptions = {}): Harness {
           async evidence() {
             evidenceCalls.value += 1
             await options.onObserve?.()
-            return options.evidence!
+            return typeof options.evidence === "function" ? options.evidence() : options.evidence!
           },
         }),
   }
@@ -351,9 +351,9 @@ describeService("recovery service", () => {
       expect(view).toMatchObject({
         ok: true,
         challenge: null,
-        missingEvidence: "a verified new observation baseline",
         failure: null,
       })
+      expect(view.missingEvidence).toContain("quiesced stop record")
       const refused = await h.app.prepareRecovery({
         callerSessionID: TARGET,
         taskID: task.taskID,
@@ -364,7 +364,7 @@ describeService("recovery service", () => {
       expect(refused).toMatchObject({
         ok: false,
         challenge: null,
-        failure: { code: "E_WATCH_UNSUPPORTED" },
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
       })
     } finally {
       h.close()
@@ -789,6 +789,371 @@ describeService("recovery service", () => {
         deployment: "single-host-same-location",
       })
       expect(confirmed.ok).toBe(true)
+    } finally {
+      h.close()
+    }
+  })
+
+  test("same-activation paused resume activates the new generation with two fresh evidence reads", async () => {
+    const h = harness({ evidence: evidence({ inboxCursor: 4, inboxOrdinal: 3 }), activationID: OLD_OWNER })
+    try {
+      let task = seed(h.ledger)
+      const paused = h.ledger.control({
+        taskId: task.taskID,
+        callerSessionId: TARGET,
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok || paused.value.task === null) throw new Error(JSON.stringify(paused))
+      task = paused.value.task
+      quiesce(h.ledger, task, h.clock)
+      const view = await h.app.viewRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(view).toMatchObject({
+        ok: true,
+        challenge: null,
+        missingEvidence: null,
+        failure: null,
+      })
+      const prepared = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      expect(prepared.challenge).toMatchObject({
+        intent: "resume-monitoring",
+        mode: "alert",
+        hostFence: { inboxFrontier: 4, inboxOrdinal: 3 },
+      })
+      expect(prepared.challenge.deployment).toBeUndefined()
+      const confirmed = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
+      expect(confirmed.task).toMatchObject({
+        watchState: "active",
+        mode: "alert",
+        ownership: "this-instance",
+      })
+      expect(h.ledger.show({ taskID: task.taskID, sessionID: TARGET })).toMatchObject({
+        ok: true,
+        value: {
+          ownerActivation: OLD_OWNER,
+          generation: task.generation + 1,
+          watchState: "active",
+          attemptsUsed: 0,
+        },
+      })
+      expect(h.ledger.recoveryAudit(task.taskID)).toMatchObject({
+        ok: true,
+        value: {
+          intent: "resume-monitoring",
+          newGeneration: task.generation + 1,
+          hostFence: { inboxOrdinal: 3 },
+        },
+      })
+      expect(h.evidenceCalls.value).toBe(3)
+    } finally {
+      h.close()
+    }
+  })
+
+  test("cross-owner active resume is allowed; same-owner active resume and transfer are refused", async () => {
+    const cross = harness({ evidence: evidence({ inboxCursor: 4, inboxOrdinal: 3 }), activationID: NEW_OWNER })
+    try {
+      const task = seed(cross.ledger)
+      quiesce(cross.ledger, task, cross.clock)
+      const prepared = await cross.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      const confirmed = await cross.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(confirmed.ok).toBe(true)
+      expect(cross.ledger.show({ taskID: task.taskID, sessionID: TARGET })).toMatchObject({
+        ok: true,
+        value: { ownerActivation: NEW_OWNER, generation: task.generation + 1, watchState: "active" },
+      })
+    } finally {
+      cross.close()
+    }
+
+    const same = harness({ evidence: evidence(), activationID: OLD_OWNER })
+    try {
+      const task = seed(same.ledger)
+      quiesce(same.ledger, task, same.clock)
+      expect(
+        await same.app.prepareRecovery({
+          callerSessionID: TARGET,
+          taskID: task.taskID,
+          expectedVersion: task.version,
+          mode: "alert",
+          intent: "resume-monitoring",
+        }),
+      ).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_INVALID_TRANSITION" } })
+      expect(
+        await same.app.prepareRecovery({
+          callerSessionID: TARGET,
+          taskID: task.taskID,
+          expectedVersion: task.version,
+          mode: "alert",
+          intent: "transfer-only",
+        }),
+      ).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_INVALID" } })
+    } finally {
+      same.close()
+    }
+  })
+
+  test("a changed resume ordinal refuses confirm without consuming or changing the task", async () => {
+    const mutable = evidence({ inboxCursor: 4, inboxOrdinal: 3 }) as RecoveryEvidenceStable & {
+      inboxOrdinal: number
+    }
+    const h = harness({ evidence: mutable, activationID: OLD_OWNER })
+    try {
+      let task = seed(h.ledger)
+      const paused = h.ledger.control({
+        taskId: task.taskID,
+        callerSessionId: TARGET,
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok || paused.value.task === null) throw new Error(JSON.stringify(paused))
+      task = paused.value.task
+      quiesce(h.ledger, task, h.clock)
+      const prepared = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      const before = h.ledger.show({ taskID: task.taskID, sessionID: TARGET })
+      mutable.inboxOrdinal = 4
+      const refused = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(refused).toMatchObject({ ok: false, failure: { code: "E_WATCH_STALE" } })
+      const raw = new Database(h.ledger.path)
+      const row = raw
+        .query("SELECT consumed_at FROM watch_recovery_challenges WHERE challenge = ?")
+        .get(prepared.challenge.challenge) as { consumed_at: number | null }
+      raw.close()
+      expect(row.consumed_at).toBeNull()
+      expect(h.ledger.show({ taskID: task.taskID, sessionID: TARGET })).toEqual(before)
+      mutable.inboxOrdinal = 3
+      const confirmed = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(confirmed.ok).toBe(true)
+    } finally {
+      h.close()
+    }
+  })
+
+  test("resume confirm refuses changed boot/scope and a pending wait without consuming", async () => {
+    let current: RecoveryEvidence = evidence({ inboxCursor: 4, inboxOrdinal: 3 })
+    const h = harness({ evidence: () => current, activationID: OLD_OWNER })
+    try {
+      let task = seed(h.ledger)
+      const paused = h.ledger.control({
+        taskId: task.taskID,
+        callerSessionId: TARGET,
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok || paused.value.task === null) throw new Error(JSON.stringify(paused))
+      task = paused.value.task
+      quiesce(h.ledger, task, h.clock)
+      const prepared = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      const before = h.ledger.show({ taskID: task.taskID, sessionID: TARGET })
+      const assertUnconsumed = () => {
+        const raw = new Database(h.ledger.path)
+        const row = raw
+          .query("SELECT consumed_at FROM watch_recovery_challenges WHERE challenge = ?")
+          .get(prepared.challenge!.challenge) as { consumed_at: number | null }
+        raw.close()
+        expect(row.consumed_at).toBeNull()
+        expect(h.ledger.show({ taskID: task.taskID, sessionID: TARGET })).toEqual(before)
+      }
+
+      current = evidence({ inboxCursor: 4, inboxOrdinal: 3, boot: "boot-2" })
+      expect(
+        await h.app.confirmRecovery({
+          callerSessionID: TARGET,
+          taskID: task.taskID,
+          expectedVersion: task.version,
+          challenge: prepared.challenge.challenge,
+          termsDigest: prepared.challenge.termsDigest,
+          mode: "alert",
+          intent: "resume-monitoring",
+        }),
+      ).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_STALE" } })
+      assertUnconsumed()
+
+      current = evidence({ inboxCursor: 4, inboxOrdinal: 3, directory: "/tmp/opencode/other" })
+      expect(
+        await h.app.confirmRecovery({
+          callerSessionID: TARGET,
+          taskID: task.taskID,
+          expectedVersion: task.version,
+          challenge: prepared.challenge.challenge,
+          termsDigest: prepared.challenge.termsDigest,
+          mode: "alert",
+          intent: "resume-monitoring",
+        }),
+      ).toMatchObject({ ok: false, challenge: null })
+      assertUnconsumed()
+
+      current = { kind: "missing", reason: "permission-pending", detail: null }
+      expect(
+        await h.app.confirmRecovery({
+          callerSessionID: TARGET,
+          taskID: task.taskID,
+          expectedVersion: task.version,
+          challenge: prepared.challenge.challenge,
+          termsDigest: prepared.challenge.termsDigest,
+          mode: "alert",
+          intent: "resume-monitoring",
+        }),
+      ).toMatchObject({ ok: false, challenge: null, failure: { code: "E_WATCH_UNSUPPORTED" } })
+      assertUnconsumed()
+
+      current = evidence({ inboxCursor: 4, inboxOrdinal: 3 })
+      const confirmed = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(confirmed.ok).toBe(true)
+    } finally {
+      h.close()
+    }
+  })
+
+  test("a resume prepared before closing is refused after closing without consuming", async () => {
+    const h = harness({ evidence: evidence(), activationID: OLD_OWNER })
+    try {
+      let task = seed(h.ledger)
+      const paused = h.ledger.control({
+        taskId: task.taskID,
+        callerSessionId: TARGET,
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok || paused.value.task === null) throw new Error(JSON.stringify(paused))
+      task = paused.value.task
+      quiesce(h.ledger, task, h.clock)
+      const prepared = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
+      const before = h.ledger.show({ taskID: task.taskID, sessionID: TARGET })
+      h.app.beginClosing()
+      const refused = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.challenge.challenge,
+        termsDigest: prepared.challenge.termsDigest,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(refused).toMatchObject({ ok: false, failure: { code: "E_WATCH_UNAVAILABLE" } })
+      const raw = new Database(h.ledger.path)
+      const row = raw
+        .query("SELECT consumed_at FROM watch_recovery_challenges WHERE challenge = ?")
+        .get(prepared.challenge.challenge) as { consumed_at: number | null }
+      raw.close()
+      expect(row.consumed_at).toBeNull()
+      expect(h.ledger.show({ taskID: task.taskID, sessionID: TARGET })).toEqual(before)
+    } finally {
+      h.close()
+    }
+  })
+
+  test("without a production evidence port ordinary resume stays unsupported", async () => {
+    const h = harness({ activationID: OLD_OWNER })
+    try {
+      let task = seed(h.ledger)
+      const paused = h.ledger.control({
+        taskId: task.taskID,
+        callerSessionId: TARGET,
+        expectedVersion: task.version,
+        operation: "pause",
+      })
+      if (!paused.ok || paused.value.task === null) throw new Error(JSON.stringify(paused))
+      task = paused.value.task
+      quiesce(h.ledger, task, h.clock)
+      const refused = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "resume-monitoring",
+      })
+      expect(refused).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_UNSUPPORTED" },
+      })
+      expect(refused.missingEvidence).toContain("host observation")
+      expect(h.ledger.show({ taskID: task.taskID, sessionID: TARGET })).toMatchObject({
+        ok: true,
+        value: { watchState: "paused", ownerActivation: OLD_OWNER },
+      })
     } finally {
       h.close()
     }
