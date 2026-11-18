@@ -298,6 +298,13 @@ describe("watch command recovery integration", () => {
 
   test("installWatch with real render keys runs complete child-rebind view -> review -> prepare -> confirm flow", async () => {
     const recoveryCalls: WatchRecoveryCallRequest[] = []
+    const rebindSourceGrant = {
+      grantID: "grant_src_rebind",
+      version: 2,
+      targetSessionID: SELF,
+      mode: "alert" as const,
+    }
+
     const recoverySource: WatchRecoverySource = {
       call: async (req) => {
         recoveryCalls.push(req)
@@ -309,6 +316,7 @@ describe("watch command recovery integration", () => {
               childTaskID: "task_child_88",
               expectedTaskVersion: 2,
               expectedParentVersion: 5,
+              sourceGrants: [rebindSourceGrant],
             }),
           })
         }
@@ -331,10 +339,10 @@ describe("watch command recovery integration", () => {
               deployment: null,
               parentTaskID: "task_parent_99",
               childTaskID: "task_child_88",
-              sourceGrantID: null,
-              sourceGrantVersion: null,
+              sourceGrantID: "grant_src_rebind",
+              sourceGrantVersion: 2,
               children: [],
-              sourceGrants: [],
+              sourceGrants: [rebindSourceGrant],
               termsDigest: "terms-digest-rebind-9988",
               reviewSummary: "Delegated child recovery keeps the original child task, goal, target session and cumulative attempt budget. The new owner must be the current valid parent owner. A fresh one-hop parent identity, same location, known plugin scope and active source delegation grant must cover this exact child and mode. The old child executor must have a persisted quiescence proof for its owner and generation with no unresolved attempt; a pending, missing or timeout proof is safe pause only. The old source and derived grants are revoked, and a new derived grant is signed only from this review. No new child task, budget reset, model consent or force path exists.",
               expiresAt: Date.now() + 60_000,
@@ -345,6 +353,7 @@ describe("watch command recovery integration", () => {
               childTaskID: "task_child_88",
               expectedTaskVersion: 2,
               expectedParentVersion: 5,
+              sourceGrants: [rebindSourceGrant],
             }),
           })
         }

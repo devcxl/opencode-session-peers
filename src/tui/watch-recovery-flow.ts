@@ -100,7 +100,7 @@ export interface RecoveryFlow {
 }
 
 function canonicalChildKey(c: RecoveryCascadeChildView): string {
-  return [
+  return JSON.stringify([
     c.taskID,
     c.targetSessionID,
     c.ownerActivation,
@@ -112,15 +112,15 @@ function canonicalChildKey(c: RecoveryCascadeChildView): string {
     c.sourceGrantID,
     c.sourceGrantVersion,
     c.sourceGrantState,
-    c.derivedGrantID ?? "",
-    c.derivedGrantVersion ?? "",
-    c.derivedGrantState ?? "",
-    c.goal ?? "",
-  ].join("|")
+    c.derivedGrantID,
+    c.derivedGrantVersion,
+    c.derivedGrantState,
+    c.goal,
+  ])
 }
 
 function canonicalSourceGrantKey(g: RecoverySourceGrantView): string {
-  return [g.grantID, g.version, g.targetSessionID, g.mode].join("|")
+  return JSON.stringify([g.grantID, g.version, g.targetSessionID, g.mode])
 }
 
 export function matchCascadeChildren(
@@ -215,6 +215,12 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
     }
 
     const branch = panel.branch
+    const sessionID = panel.sessionID
+    const expectedVersion = panel.expectedVersion
+    const expectedParentVersion = panel.expectedParentVersion
+    const mode = panel.mode
+    const intent = panel.intent
+
     if (branch === "ordinary" && !panel.taskID) {
       port.toast("Ordinary recovery requires a task ID.", "warning")
       return undefined
@@ -231,12 +237,45 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
       return undefined
     }
 
+    // Feed and review precondition checks before calling RPC
+    const initialFeedState = deps.feed.state()
+    if (
+      initialFeedState.kind !== "payload" ||
+      !initialFeedState.payload.ok ||
+      initialFeedState.payload.failure !== null ||
+      initialFeedState.payload.missingEvidence !== null
+    ) {
+      port.toast(
+        "Could not prepare responsibility recovery: the recovery view is not currently available or missing evidence.",
+        "warning",
+      )
+      return undefined
+    }
+
+    const activeReview = panel.review ?? initialFeedState.payload.review
+    if (activeReview === null || activeReview === undefined) {
+      port.toast(
+        "Could not prepare responsibility recovery: no active recovery review exists for this task.",
+        "warning",
+      )
+      return undefined
+    }
+
+    // Verify selection matches active review
+    if (
+      activeReview.branch !== branch ||
+      activeReview.mode !== mode ||
+      activeReview.intent !== intent ||
+      activeReview.deployment !== (mode === "limited-correction" ? "single-host-same-location" : null)
+    ) {
+      port.toast(
+        "Could not prepare responsibility recovery: selection does not match reviewed task parameters.",
+        "warning",
+      )
+      return undefined
+    }
+
     const startedEpoch = deps.epoch()
-    const sessionID = panel.sessionID
-    const expectedVersion = panel.expectedVersion
-    const expectedParentVersion = panel.expectedParentVersion
-    const mode = panel.mode
-    const intent = panel.intent
     const callToken = ++flowToken
 
     inFlight = true
@@ -313,68 +352,81 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
     const challenge = payload.challenge
 
     // Compare challenge parameters against reviewed facts
-    const activeReview = panel.review
-    if (activeReview) {
-      const matchBranch = challenge.branch === activeReview.branch
-      const matchMode = challenge.mode === activeReview.mode
-      const matchIntent = challenge.intent === activeReview.intent
-      const matchDeployment = challenge.deployment === activeReview.deployment
-      const matchOldOwner =
-        challenge.oldOwnerActivation === activeReview.oldOwnerActivation &&
-        challenge.oldGeneration === activeReview.oldGeneration
-      const matchNewOwner = challenge.newOwnerActivation === activeReview.newOwnerActivation
-      const matchTargetSession = challenge.targetSessionID === activeReview.targetSessionID
-      const expectedTask =
-        branch === "child-rebind"
-          ? (activeReview.childTaskID ?? panel.childTaskID)
-          : branch === "parent-cascade"
-            ? (activeReview.parentTaskID ?? panel.parentTaskID)
-            : panel.taskID
-      const matchTaskID = expectedTask !== undefined ? challenge.taskID === expectedTask : true
-      const matchExpectedVersion = challenge.expectedTaskVersion === activeReview.expectedTaskVersion
-      const matchExpectedParentVersion =
-        challenge.expectedParentVersion === activeReview.expectedParentVersion
-      const matchParentTask = challenge.parentTaskID === activeReview.parentTaskID
-      const matchChildTask = challenge.childTaskID === activeReview.childTaskID
-      const matchChildren = matchCascadeChildren(challenge.children, activeReview.children)
-      const matchSources = matchSourceGrants(challenge.sourceGrants, activeReview.sourceGrants)
+    const currentFeedState = deps.feed.state()
+    const currentReview =
+      panel.review ?? (currentFeedState.kind === "payload" ? currentFeedState.payload.review : null)
+    if (!currentReview) {
+      port.toast(
+        "Could not prepare responsibility recovery: the reviewed task is no longer available.",
+        "error",
+      )
+      pending = undefined
+      preparedEpoch = undefined
+      feed.refresh()
+      return undefined
+    }
 
-      if (
-        !matchBranch ||
-        !matchMode ||
-        !matchIntent ||
-        !matchDeployment ||
-        !matchOldOwner ||
-        !matchNewOwner ||
-        !matchTargetSession ||
-        !matchTaskID ||
-        !matchExpectedVersion ||
-        !matchExpectedParentVersion ||
-        !matchParentTask ||
-        !matchChildTask ||
-        !matchChildren ||
-        !matchSources
-      ) {
+    const matchBranch = challenge.branch === currentReview.branch
+    const matchMode = challenge.mode === currentReview.mode
+    const matchIntent = challenge.intent === currentReview.intent
+    const matchDeployment = challenge.deployment === currentReview.deployment
+    const matchOldOwner =
+      challenge.oldOwnerActivation === currentReview.oldOwnerActivation &&
+      challenge.oldGeneration === currentReview.oldGeneration
+    const matchNewOwner = challenge.newOwnerActivation === currentReview.newOwnerActivation
+    const matchTargetSession = challenge.targetSessionID === currentReview.targetSessionID
+    const expectedTask =
+      branch === "child-rebind"
+        ? (currentReview.childTaskID ?? panel.childTaskID)
+        : branch === "parent-cascade"
+          ? (currentReview.parentTaskID ?? panel.parentTaskID)
+          : panel.taskID
+    const matchTaskID = expectedTask !== undefined ? challenge.taskID === expectedTask : true
+    const matchExpectedVersion = challenge.expectedTaskVersion === currentReview.expectedTaskVersion
+    const matchExpectedParentVersion =
+      challenge.expectedParentVersion === currentReview.expectedParentVersion
+    const matchParentTask = challenge.parentTaskID === currentReview.parentTaskID
+    const matchChildTask = challenge.childTaskID === currentReview.childTaskID
+    const matchChildren = matchCascadeChildren(challenge.children, currentReview.children)
+    const matchSources = matchSourceGrants(challenge.sourceGrants, currentReview.sourceGrants)
+
+    if (
+      !matchBranch ||
+      !matchMode ||
+      !matchIntent ||
+      !matchDeployment ||
+      !matchOldOwner ||
+      !matchNewOwner ||
+      !matchTargetSession ||
+      !matchTaskID ||
+      !matchExpectedVersion ||
+      !matchExpectedParentVersion ||
+      !matchParentTask ||
+      !matchChildTask ||
+      !matchChildren ||
+      !matchSources
+    ) {
+      port.toast(
+        "Could not prepare responsibility recovery: the challenge does not match the reviewed task facts or collection.",
+        "error",
+      )
+      pending = undefined
+      preparedEpoch = undefined
+      feed.refresh()
+      return undefined
+    }
+
+    if (branch === "child-rebind") {
+      const targetChildSession = challenge.targetSessionID
+      const matchingGrant = currentReview.sourceGrants.find(
+        (g) =>
+          g.grantID === challenge.sourceGrantID &&
+          g.version === challenge.sourceGrantVersion &&
+          g.targetSessionID === targetChildSession,
+      )
+      if (!matchingGrant) {
         port.toast(
-          "Could not prepare responsibility recovery: the challenge does not match the reviewed task facts or collection.",
-          "error",
-        )
-        pending = undefined
-        preparedEpoch = undefined
-        feed.refresh()
-        return undefined
-      }
-    } else {
-      if (
-        challenge.branch !== branch ||
-        challenge.expectedTaskVersion !== expectedVersion ||
-        (expectedParentVersion !== undefined && challenge.expectedParentVersion !== expectedParentVersion) ||
-        challenge.mode !== mode ||
-        challenge.intent !== intent ||
-        (mode === "limited-correction" && challenge.deployment !== "single-host-same-location")
-      ) {
-        port.toast(
-          "Could not prepare responsibility recovery: the challenge parameters do not match the reviewed task.",
+          "Could not prepare responsibility recovery: the child challenge source grant does not match reviewed grants.",
           "error",
         )
         pending = undefined
@@ -453,7 +505,12 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
 
     // Feed status check: must be active payload without failure or missing facts
     const feedState = deps.feed.state()
-    if (feedState.kind !== "payload" || !feedState.payload.ok || feedState.payload.missingEvidence !== null) {
+    if (
+      feedState.kind !== "payload" ||
+      !feedState.payload.ok ||
+      feedState.payload.failure !== null ||
+      feedState.payload.missingEvidence !== null
+    ) {
       pending = undefined
       preparedEpoch = undefined
       port.toast(
@@ -466,51 +523,80 @@ export function createRecoveryFlow(deps: RecoveryFlowDeps): RecoveryFlow {
 
     // Verify challenge against current active review before confirming
     const currentReview = panel.review ?? feedState.payload.review
-    if (currentReview) {
-      const matchBranch = challenge.branch === currentReview.branch
-      const matchMode = challenge.mode === currentReview.mode
-      const matchIntent = challenge.intent === currentReview.intent
-      const matchDeployment = challenge.deployment === currentReview.deployment
-      const matchOldOwner =
-        challenge.oldOwnerActivation === currentReview.oldOwnerActivation &&
-        challenge.oldGeneration === currentReview.oldGeneration
-      const matchNewOwner = challenge.newOwnerActivation === currentReview.newOwnerActivation
-      const matchTargetSession = challenge.targetSessionID === currentReview.targetSessionID
-      const expectedTask =
-        challenge.branch === "child-rebind"
-          ? (currentReview.childTaskID ?? panel.childTaskID)
-          : challenge.branch === "parent-cascade"
-            ? (currentReview.parentTaskID ?? panel.parentTaskID)
-            : panel.taskID
-      const matchTaskID = expectedTask !== undefined ? challenge.taskID === expectedTask : true
-      const matchExpectedVersion = challenge.expectedTaskVersion === currentReview.expectedTaskVersion
-      const matchExpectedParentVersion =
-        challenge.expectedParentVersion === currentReview.expectedParentVersion
-      const matchParentTask = challenge.parentTaskID === currentReview.parentTaskID
-      const matchChildTask = challenge.childTaskID === currentReview.childTaskID
-      const matchChildren = matchCascadeChildren(challenge.children, currentReview.children)
-      const matchSources = matchSourceGrants(challenge.sourceGrants, currentReview.sourceGrants)
+    if (!currentReview) {
+      pending = undefined
+      preparedEpoch = undefined
+      port.toast(
+        "Could not confirm responsibility recovery: no active recovery review exists.",
+        "error",
+      )
+      feed.refresh()
+      return
+    }
 
-      if (
-        !matchBranch ||
-        !matchMode ||
-        !matchIntent ||
-        !matchDeployment ||
-        !matchOldOwner ||
-        !matchNewOwner ||
-        !matchTargetSession ||
-        !matchTaskID ||
-        !matchExpectedVersion ||
-        !matchExpectedParentVersion ||
-        !matchParentTask ||
-        !matchChildTask ||
-        !matchChildren ||
-        !matchSources
-      ) {
+    const matchBranch = challenge.branch === currentReview.branch
+    const matchMode = challenge.mode === currentReview.mode
+    const matchIntent = challenge.intent === currentReview.intent
+    const matchDeployment = challenge.deployment === currentReview.deployment
+    const matchOldOwner =
+      challenge.oldOwnerActivation === currentReview.oldOwnerActivation &&
+      challenge.oldGeneration === currentReview.oldGeneration
+    const matchNewOwner = challenge.newOwnerActivation === currentReview.newOwnerActivation
+    const matchTargetSession = challenge.targetSessionID === currentReview.targetSessionID
+    const expectedTask =
+      challenge.branch === "child-rebind"
+        ? (currentReview.childTaskID ?? panel.childTaskID)
+        : challenge.branch === "parent-cascade"
+          ? (currentReview.parentTaskID ?? panel.parentTaskID)
+          : panel.taskID
+    const matchTaskID = expectedTask !== undefined ? challenge.taskID === expectedTask : true
+    const matchExpectedVersion = challenge.expectedTaskVersion === currentReview.expectedTaskVersion
+    const matchExpectedParentVersion =
+      challenge.expectedParentVersion === currentReview.expectedParentVersion
+    const matchParentTask = challenge.parentTaskID === currentReview.parentTaskID
+    const matchChildTask = challenge.childTaskID === currentReview.childTaskID
+    const matchChildren = matchCascadeChildren(challenge.children, currentReview.children)
+    const matchSources = matchSourceGrants(challenge.sourceGrants, currentReview.sourceGrants)
+
+    if (
+      !matchBranch ||
+      !matchMode ||
+      !matchIntent ||
+      !matchDeployment ||
+      !matchOldOwner ||
+      !matchNewOwner ||
+      !matchTargetSession ||
+      !matchTaskID ||
+      !matchExpectedVersion ||
+      !matchExpectedParentVersion ||
+      !matchParentTask ||
+      !matchChildTask ||
+      !matchChildren ||
+      !matchSources
+    ) {
+      pending = undefined
+      preparedEpoch = undefined
+      port.toast(
+        "Could not confirm responsibility recovery: the task facts, grants or collection changed; review and prepare again.",
+        "error",
+      )
+      feed.refresh()
+      return
+    }
+
+    if (challenge.branch === "child-rebind") {
+      const targetChildSession = challenge.targetSessionID
+      const matchingGrant = currentReview.sourceGrants.find(
+        (g) =>
+          g.grantID === challenge.sourceGrantID &&
+          g.version === challenge.sourceGrantVersion &&
+          g.targetSessionID === targetChildSession,
+      )
+      if (!matchingGrant) {
         pending = undefined
         preparedEpoch = undefined
         port.toast(
-          "Could not confirm responsibility recovery: the task facts, grants or collection changed; review and prepare again.",
+          "Could not confirm responsibility recovery: the child challenge source grant does not match reviewed grants.",
           "error",
         )
         feed.refresh()

@@ -22,6 +22,8 @@ import {
 } from "../src/watch/delegation-recovery.ts"
 import {
   createRecoveryFlow,
+  matchCascadeChildren,
+  matchSourceGrants,
   type RecoveryFlow,
   type WatchRecoveryCallRequest,
   type WatchRecoverySource,
@@ -156,8 +158,35 @@ function setupHarness(options: {
   let parentTaskID = options.parentTaskID
   let childTaskID = options.childTaskID
   let expectedVersion: number | undefined = options.expectedVersion ?? 3
-  let expectedParentVersion: number | undefined = options.expectedParentVersion
-  let review: RecoveryReviewView | null = options.review !== undefined ? options.review : null
+  let expectedParentVersion: number | undefined =
+    options.expectedParentVersion !== undefined
+      ? options.expectedParentVersion
+      : branch === "child-rebind"
+        ? 5
+        : undefined
+  const defaultSourceGrants =
+    branch === "child-rebind"
+      ? [
+          {
+            grantID: "grant_src_default",
+            version: 1,
+            targetSessionID: "ses_target_01",
+            mode: "alert" as const,
+          },
+        ]
+      : []
+
+  let review: RecoveryReviewView | null =
+    options.review !== undefined
+      ? options.review
+      : mockReview({
+          branch,
+          expectedTaskVersion: expectedVersion,
+          expectedParentVersion: expectedParentVersion ?? null,
+          parentTaskID: parentTaskID ?? (branch !== "ordinary" ? "task_parent_01" : null),
+          childTaskID: childTaskID ?? (branch === "child-rebind" ? "task_child_01" : null),
+          sourceGrants: defaultSourceGrants,
+        })
   let epoch = 1
   let disposed = false
   let clockTime = 1_000
@@ -170,11 +199,19 @@ function setupHarness(options: {
         return mockPayload({
           challenge: mockChallenge({
             branch: req.branch ?? "ordinary",
-            taskID: req.taskID ?? "task_01",
+            taskID:
+              req.branch === "child-rebind"
+                ? (req.childTaskID ?? "task_child_01")
+                : req.branch === "parent-cascade"
+                  ? (req.parentTaskID ?? "task_parent_01")
+                  : (req.taskID ?? "task_01"),
             expectedTaskVersion: req.expectedVersion ?? 3,
             expectedParentVersion: req.expectedParentVersion ?? null,
             parentTaskID: req.parentTaskID ?? null,
             childTaskID: req.childTaskID ?? null,
+            sourceGrantID: req.branch === "child-rebind" ? "grant_src_default" : null,
+            sourceGrantVersion: req.branch === "child-rebind" ? 1 : null,
+            sourceGrants: req.branch === "child-rebind" ? defaultSourceGrants : [],
             mode: req.mode,
             intent: req.intent,
             reviewSummary:
@@ -820,6 +857,7 @@ describe("WatchRecoveryFlow prepare and confirm", () => {
     })
 
     h.feed.open({ sessionID: SELF, taskID: "task_01", mode: "alert", intent: "transfer-only" })
+    await new Promise((r) => setTimeout(r, 10))
     await h.flow.prepare()
     expect(h.calls.filter((c) => c.operation === "prepare")).toHaveLength(1)
 
@@ -834,5 +872,191 @@ describe("WatchRecoveryFlow prepare and confirm", () => {
     expect(h.toasts.some((t) => t.message.includes("not available or missing required facts"))).toBe(true)
 
     h.dispose()
+  })
+
+  test("matchCascadeChildren strictly distinguishes null goal from empty string", () => {
+    const childWithNullGoal = mockChild({ taskID: "c1", goal: null })
+    const childWithEmptyGoal = mockChild({ taskID: "c1", goal: "" })
+
+    expect(matchCascadeChildren([childWithNullGoal], [childWithEmptyGoal])).toBe(false)
+  })
+
+  test("matchCascadeChildren prevents delimiter collision with fixed tuple serialization", () => {
+    // Delimiter collision test: [a|b, c] vs [a, b|c]
+    const childA = mockChild({ taskID: "a|b", targetSessionID: "c" })
+    const childB = mockChild({ taskID: "a", targetSessionID: "b|c" })
+
+    expect(matchCascadeChildren([childA], [childB])).toBe(false)
+  })
+
+  test("matchSourceGrants verifies sorting order-independence and detects version mismatch", () => {
+    const grantA = { grantID: "g1", version: 1, targetSessionID: "s1", mode: "alert" as const }
+    const grantB = { grantID: "g2", version: 1, targetSessionID: "s2", mode: "alert" as const }
+
+    expect(matchSourceGrants([grantA, grantB], [grantB, grantA])).toBe(true)
+
+    const grantBAlt = { ...grantB, version: 2 }
+    expect(matchSourceGrants([grantA, grantB], [grantA, grantBAlt])).toBe(false)
+  })
+
+  test("prepare before source.call strictly requires feed.payload ok without failure or missing facts and non-null review", async () => {
+    // 1. Missing review: review is null -> prepare must return undefined without calling source.call
+    const hNoReview = setupHarness({
+      branch: "ordinary",
+      taskID: "task_01",
+      review: null,
+    })
+    // Feed state has review = null
+    hNoReview.feed.apply(mockPayload({ review: null }))
+
+    const prep1 = await hNoReview.flow.prepare()
+    expect(prep1).toBeUndefined()
+    expect(hNoReview.calls.filter((c) => c.operation === "prepare")).toHaveLength(0)
+    hNoReview.dispose()
+
+    // 2. Feed payload has failure !== null (even if ok: true) -> 0 prepare calls
+    const hFailure = setupHarness({
+      branch: "ordinary",
+      taskID: "task_01",
+    })
+    hFailure.feed.apply(
+      mockPayload({
+        ok: true,
+        failure: { code: "E_WATCH_UNAVAILABLE", reason: "Host runtime unverified", detail: null },
+      }),
+    )
+
+    const prep2 = await hFailure.flow.prepare()
+    expect(prep2).toBeUndefined()
+    expect(hFailure.calls.filter((c) => c.operation === "prepare")).toHaveLength(0)
+    hFailure.dispose()
+
+    // 3. Feed payload has missingEvidence !== null -> 0 prepare calls
+    const hMissing = setupHarness({
+      branch: "ordinary",
+      taskID: "task_01",
+    })
+    hMissing.feed.apply(
+      mockPayload({
+        missingEvidence: "executor quiescence proof missing",
+      }),
+    )
+
+    const prep3 = await hMissing.flow.prepare()
+    expect(prep3).toBeUndefined()
+    expect(hMissing.calls.filter((c) => c.operation === "prepare")).toHaveLength(0)
+    hMissing.dispose()
+  })
+
+  test("confirm strictly requires payload.failure === null and non-null review (ok: true with failure or missing review results in 0 confirm calls)", async () => {
+    // Prepare succeeds initially
+    const h = setupHarness({
+      branch: "ordinary",
+      taskID: "task_01",
+      onCall: async (req) => {
+        if (req.operation === "prepare") {
+          return mockPayload({
+            challenge: mockChallenge({
+              taskID: "task_01",
+              reviewSummary: WATCH_RECOVERY_TERMS,
+            }),
+          })
+        }
+        return mockPayload()
+      },
+    })
+
+    await h.flow.prepare()
+    expect(h.calls.filter((c) => c.operation === "prepare")).toHaveLength(1)
+
+    // Feed updates with ok: true BUT failure !== null
+    h.feed.apply(
+      mockPayload({
+        ok: true,
+        failure: { code: "E_WATCH_STALE", reason: "Task was modified", detail: null },
+      }),
+    )
+
+    // Confirm must fail closed and NOT send confirm RPC
+    await h.flow.confirm()
+    expect(h.calls.filter((c) => c.operation === "confirm")).toHaveLength(0)
+    expect(h.toasts.some((t) => t.message.includes("not available or missing required facts"))).toBe(true)
+
+    h.dispose()
+  })
+
+  test("child-rebind challenge sourceGrantID and version must match single reviewed source grant entry, otherwise discarded", async () => {
+    const singleReviewedGrant = {
+      grantID: "grant_src_expected",
+      version: 3,
+      targetSessionID: "ses_child_01",
+      mode: "alert" as const,
+    }
+
+    const reviewed = mockReview({
+      branch: "child-rebind",
+      parentTaskID: "task_parent_01",
+      childTaskID: "task_child_01",
+      targetSessionID: "ses_child_01",
+      sourceGrants: [singleReviewedGrant],
+    })
+
+    // 1. When challenge has mismatched sourceGrantID
+    const hMismatchedID = setupHarness({
+      branch: "child-rebind",
+      parentTaskID: "task_parent_01",
+      childTaskID: "task_child_01",
+      expectedParentVersion: 5,
+      review: reviewed,
+      onCall: async () => {
+        return mockPayload({
+          challenge: mockChallenge({
+            branch: "child-rebind",
+            taskID: "task_child_01",
+            parentTaskID: "task_parent_01",
+            childTaskID: "task_child_01",
+            targetSessionID: "ses_child_01",
+            sourceGrantID: "grant_DIFFERENT_MOCK", // MISMATCHED ID
+            sourceGrantVersion: 3,
+            sourceGrants: [singleReviewedGrant], // List is identical, but ID differs!
+            reviewSummary: WATCH_DELEGATED_RECOVERY_TERMS,
+          }),
+        })
+      },
+    })
+
+    const prepMismatchID = await hMismatchedID.flow.prepare()
+    expect(prepMismatchID).toBeUndefined()
+    expect(hMismatchedID.toasts.some((t) => t.message.includes("source grant does not match"))).toBe(true)
+    hMismatchedID.dispose()
+
+    // 2. When challenge has mismatched sourceGrantVersion
+    const hMismatchedVer = setupHarness({
+      branch: "child-rebind",
+      parentTaskID: "task_parent_01",
+      childTaskID: "task_child_01",
+      expectedParentVersion: 5,
+      review: reviewed,
+      onCall: async () => {
+        return mockPayload({
+          challenge: mockChallenge({
+            branch: "child-rebind",
+            taskID: "task_child_01",
+            parentTaskID: "task_parent_01",
+            childTaskID: "task_child_01",
+            targetSessionID: "ses_child_01",
+            sourceGrantID: "grant_src_expected",
+            sourceGrantVersion: 99, // MISMATCHED VERSION
+            sourceGrants: [singleReviewedGrant], // List is identical, but version differs!
+            reviewSummary: WATCH_DELEGATED_RECOVERY_TERMS,
+          }),
+        })
+      },
+    })
+
+    const prepMismatchVer = await hMismatchedVer.flow.prepare()
+    expect(prepMismatchVer).toBeUndefined()
+    expect(hMismatchedVer.toasts.some((t) => t.message.includes("source grant does not match"))).toBe(true)
+    hMismatchedVer.dispose()
   })
 })
