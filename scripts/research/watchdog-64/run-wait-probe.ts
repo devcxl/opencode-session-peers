@@ -47,6 +47,14 @@ import {
   type SafeSnapshotSummary,
 } from "./safe-facts.ts"
 import { createWatchRpc, type WatchRpc } from "./watch-rpc.ts"
+import {
+  captureInspection,
+  captureWaitTask,
+  containsAnyNonce,
+  recoveryAttemptDecision,
+  redactNonces,
+  type SafeWaitTask,
+} from "./wait-facts.ts"
 import { W1_CANDIDATE_TUPLE } from "./watch-plugin/protocol.ts"
 
 const WATCH_PLUGIN_DIR = join(import.meta.dir, "watch-plugin")
@@ -104,10 +112,13 @@ const claims: readonly CoverageClaim[] = [
   {
     name: "permission pending refuses review/prepare and clears",
     group: "wait",
-    prefixes: ["permission."],
+    prefixes: ["permission.prepare."],
     requires: [
       "permission.prepare.pendingView",
       "permission.prepare.pendingPrepare",
+      "permission.prepare.pendingFalse",
+      "permission.prepare.inspectBefore",
+      "permission.prepare.inspectNoChallenge",
       "permission.prepare.clear",
       "permission.prepare.confirm",
     ],
@@ -115,27 +126,45 @@ const claims: readonly CoverageClaim[] = [
   {
     name: "form pending refuses review/prepare and clears by reply and cancel",
     group: "wait",
-    prefixes: ["form."],
+    prefixes: ["form.reply.", "form.cancel."],
     requires: [
       "form.reply.pendingView",
       "form.reply.pendingPrepare",
+      "form.reply.pendingFalse",
+      "form.reply.inspectBefore",
+      "form.reply.inspectNoChallenge",
       "form.reply.clear",
       "form.reply.confirm",
       "form.cancel.pendingPrepare",
+      "form.cancel.pendingFalse",
+      "form.cancel.inspectBefore",
+      "form.cancel.inspectNoChallenge",
       "form.cancel.clear",
       "form.cancel.confirm",
     ],
   },
   {
-    name: "confirm refusal keeps the prepared challenge unconsumed",
+    name: "permission confirm refusal keeps the prepared challenge unconsumed",
     group: "wait",
-    prefixes: ["challenge."],
+    prefixes: ["permission.confirm."],
     requires: [
-      "challenge.pendingReview",
-      "challenge.notConsumed",
-      "challenge.reprepared",
-      "challenge.confirmed",
-      "challenge.consumedAfterConfirm",
+      "permission.confirm.pendingReview",
+      "permission.confirm.notConsumed",
+      "permission.confirm.reprepared",
+      "permission.confirm.confirmed",
+      "permission.confirm.consumedAfterConfirm",
+    ],
+  },
+  {
+    name: "form confirm refusal keeps the prepared challenge unconsumed",
+    group: "wait",
+    prefixes: ["form.confirm."],
+    requires: [
+      "form.confirm.pendingReview",
+      "form.confirm.notConsumed",
+      "form.confirm.reprepared",
+      "form.confirm.confirmed",
+      "form.confirm.consumedAfterConfirm",
     ],
   },
   {
@@ -164,15 +193,6 @@ const liveServicePath = serviceJsonPath()
 const liveBefore = readLiveService(liveServicePath)
 const ledger = new InstanceLedger<InstanceHandle>((handle) => handle.stop())
 
-interface SafeTaskView {
-  readonly taskID: string
-  readonly version: number
-  readonly generation: number
-  readonly watchState: string
-  readonly taskState: string
-  readonly attemptsUsed: number
-}
-
 interface PausedTask {
   readonly label: string
   readonly sessionID: string
@@ -186,7 +206,7 @@ interface InspectionFacts {
   readonly available: boolean
   readonly pendingReview: boolean | null
   readonly ownerMatches: boolean | null
-  readonly task: SafeTaskView | null
+  readonly task: SafeWaitTask | null
 }
 
 interface CallReport {
@@ -197,7 +217,7 @@ interface CallReport {
 
 interface RecoveryCallResult {
   readonly report: CallReport
-  readonly task: SafeTaskView | null
+  readonly task: SafeWaitTask | null
   /** Kept only in harness memory; never copied into the report or log. */
   readonly challenge: string | null
   readonly termsDigest: string | null
@@ -210,8 +230,10 @@ interface ScenarioReport {
   pendingID: string | null
   readonly calls: CallReport[]
   readonly inspections: InspectionFacts[]
-  taskBefore: SafeTaskView | null
-  taskAfter: SafeTaskView | null
+  /** Real stale retries only; an attempt-0 success keeps this at zero. */
+  staleRetries: number
+  taskBefore: SafeWaitTask | null
+  taskAfter: SafeWaitTask | null
 }
 
 let instance: InstanceHandle | undefined
@@ -225,6 +247,8 @@ let waitCompleted = false
 let enrollGreen = false
 const scenarios: ScenarioReport[] = []
 const sessions: Record<string, string> = {}
+/** Prepare nonces stay in memory only; the report and logs are checked for them. */
+const nonces = new Set<string>()
 
 const record = (value: unknown, label: string): Record<string, unknown> => {
   if (typeof value !== "object" || value === null || Array.isArray(value))
@@ -236,29 +260,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const string = (value: unknown, label: string): string => {
   if (typeof value !== "string" || value.length === 0) throw new Error(`${label} is not a non-empty string`)
   return value
-}
-
-function safeTask(value: unknown): SafeTaskView | null {
-  if (!isRecord(value)) return null
-  const attempts = isRecord(value["attempts"]) ? value["attempts"] : null
-  const attemptsUsed = attempts === null ? null : attempts["used"]
-  if (
-    typeof value["taskID"] !== "string" ||
-    typeof value["version"] !== "number" ||
-    typeof value["generation"] !== "number" ||
-    typeof value["watchState"] !== "string" ||
-    typeof value["taskState"] !== "string" ||
-    typeof attemptsUsed !== "number"
-  )
-    return null
-  return {
-    taskID: value["taskID"],
-    version: value["version"],
-    generation: value["generation"],
-    watchState: value["watchState"],
-    taskState: value["taskState"],
-    attemptsUsed,
-  }
 }
 
 function captureCall(call: Record<string, unknown>, phase: string): CallReport {
@@ -297,7 +298,7 @@ async function openPausedTask(label: string): Promise<PausedTask> {
     enrollGreen = true
     checks.add("enroll.ok", true, label)
   }
-  const enrolledTask = safeTask(enrollOutcome["task"])
+  const enrolledTask = captureWaitTask(enrollOutcome["task"])
   if (enrolledTask === null) throw new Error(`${label}: enroll returned no task`)
   checks.equal(`enroll.state.${label}`, enrolledTask.watchState, "active")
   const paused = record(
@@ -313,7 +314,7 @@ async function openPausedTask(label: string): Promise<PausedTask> {
   const stop = isRecord(paused["stop"]) ? paused["stop"] : null
   checks.equal(`task.${label}.quiesced`, stop === null ? null : stop["quiesced"], true)
   checks.equal(`task.${label}.drained`, stop === null ? null : stop["drained"], true)
-  const pausedTask = safeTask(pauseOutcome["task"])
+  const pausedTask = captureWaitTask(pauseOutcome["task"])
   if (pausedTask === null) throw new Error(`${label}: pause returned no task`)
   checks.equal(`task.${label}.paused`, pausedTask.watchState, "paused")
   checks.equal(`task.${label}.notStarted`, pausedTask.taskState, "not-started")
@@ -328,10 +329,10 @@ async function openPausedTask(label: string): Promise<PausedTask> {
   }
 }
 
-async function showTask(task: PausedTask): Promise<SafeTaskView | null> {
+async function showTask(task: PausedTask): Promise<SafeWaitTask | null> {
   if (rpc === undefined) return null
   const response = record(await rpc.call("show", { sessionID: task.sessionID, taskID: task.taskID }), "show")
-  return safeTask(record(response["outcome"], "show.outcome")["task"])
+  return captureWaitTask(record(response["outcome"], "show.outcome")["task"])
 }
 
 async function refreshTask(task: PausedTask): Promise<PausedTask> {
@@ -347,15 +348,17 @@ async function refreshTask(task: PausedTask): Promise<PausedTask> {
 
 async function inspect(task: PausedTask): Promise<InspectionFacts> {
   if (rpc === undefined) return { available: false, pendingReview: null, ownerMatches: null, task: null }
-  const response = record(await rpc.call("inspect", { sessionID: task.sessionID, taskID: task.taskID }), "inspect")
-  const outcome = record(response["outcome"], "inspect.outcome")
-  const inspection = isRecord(response["inspection"]) ? response["inspection"] : null
-  const available = inspection !== null && inspection["available"] === true
+  const parsed = captureInspection(
+    await rpc.call("inspect", { sessionID: task.sessionID, taskID: task.taskID }),
+  )
   return {
-    available,
-    pendingReview: available ? inspection["pendingReview"] === true : null,
-    ownerMatches: available ? inspection["ownerActivation"] === activationID : null,
-    task: safeTask(outcome["task"]),
+    available: parsed.available,
+    pendingReview: parsed.pendingReview,
+    ownerMatches:
+      parsed.available && parsed.ownerActivation !== null
+        ? parsed.ownerActivation === activationID
+        : null,
+    task: parsed.task,
   }
 }
 
@@ -381,13 +384,15 @@ async function recoveryCall(
     operation,
   )
   const payload = isRecord(response["payload"]) ? response["payload"] : null
+  const challenge =
+    typeof response["challenge"] === "string" && response["challenge"].length > 0
+      ? response["challenge"]
+      : null
+  if (challenge !== null) nonces.add(challenge)
   return {
     report: captureCall(response, operation),
-    task: payload === null ? null : safeTask(payload["task"]),
-    challenge:
-      typeof response["challenge"] === "string" && response["challenge"].length > 0
-        ? response["challenge"]
-        : null,
+    task: payload === null ? null : captureWaitTask(payload["task"]),
+    challenge,
     termsDigest:
       typeof response["termsDigest"] === "string" && response["termsDigest"].length > 0
         ? response["termsDigest"]
@@ -395,7 +400,7 @@ async function recoveryCall(
   }
 }
 
-function bindingOf(task: SafeTaskView | null): string {
+function bindingOf(task: SafeWaitTask | null): string {
   if (task === null) return "none"
   return `${task.version}/${task.generation}/${task.attemptsUsed}`
 }
@@ -409,12 +414,19 @@ async function prepareAndConfirm(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const prepare = await recoveryCall("prepare", current)
     scenario.calls.push({ ...prepare.report, phase: `${prefix}.prepare${attempt === 0 ? "" : "-retry"}` })
-    if (!prepare.report.facts.ok) {
-      if (prepare.report.facts.failure?.code === "E_WATCH_STALE" && attempt === 0) {
-        checks.add(`${prefix}.stalePrepare`, true)
-        current = await refreshTask(task)
-        continue
-      }
+    const prepareDecision = recoveryAttemptDecision({
+      ok: prepare.report.facts.ok,
+      stale: prepare.report.facts.failure?.code === "E_WATCH_STALE",
+      attempt,
+      maxAttempts: 2,
+    })
+    if (prepareDecision === "retry") {
+      scenario.staleRetries += 1
+      checks.add(`${prefix}.stalePrepare`, true)
+      current = await refreshTask(task)
+      continue
+    }
+    if (prepareDecision === "failed") {
       checks.equal(`${prefix}.prepare`, false, true)
       return false
     }
@@ -429,12 +441,18 @@ async function prepareAndConfirm(
       termsDigest: prepare.termsDigest,
     })
     scenario.calls.push({ ...confirm.report, phase: `${prefix}.confirm${attempt === 0 ? "" : "-retry"}` })
-    if (confirm.report.facts.ok) {
+    const confirmDecision = recoveryAttemptDecision({
+      ok: confirm.report.facts.ok,
+      stale: confirm.report.facts.failure?.code === "E_WATCH_STALE",
+      attempt,
+      maxAttempts: 2,
+    })
+    if (confirmDecision === "succeeded") {
       checks.equal(`${prefix}.confirm`, true, true)
-      checks.add(`${prefix}.staleRetry`, attempt > 0)
       return true
     }
-    if (confirm.report.facts.failure?.code === "E_WATCH_STALE" && attempt === 0) {
+    if (confirmDecision === "retry") {
+      scenario.staleRetries += 1
       checks.add(`${prefix}.staleConfirm`, true)
       current = await refreshTask(task)
       continue
@@ -500,12 +518,17 @@ async function permissionPrepareScenario(): Promise<void> {
     pendingID: null,
     calls: [],
     inspections: [],
+    staleRetries: 0,
     taskBefore: await showTask(task),
     taskAfter: null,
   }
   scenarios.push(scenario)
   const before = scenario.taskBefore
   scenario.pendingID = await createPendingPermission(task.sessionID, "prepare")
+  const beforePending = await inspect(task)
+  scenario.inspections.push(beforePending)
+  checks.equal("permission.prepare.inspectAvailable", beforePending.available, true)
+  checks.equal("permission.prepare.inspectBefore", beforePending.pendingReview, false)
 
   const view = await recoveryCall("view", task)
   scenario.calls.push(view.report)
@@ -514,9 +537,14 @@ async function permissionPrepareScenario(): Promise<void> {
   const prepare = await recoveryCall("prepare", task)
   scenario.calls.push(prepare.report)
   checks.equal("permission.prepare.pendingPrepare", prepare.report.facts.evidenceMissing, "permission-pending")
+  checks.equal("permission.prepare.pendingFalse", prepare.report.facts.ok, false)
   checks.add("permission.prepare.pendingNoChallenge", prepare.challenge === null)
   checks.equal("permission.prepare.pendingPort", prepare.report.facts.portAvailable, true)
   checks.equal("permission.prepare.pendingSnapshots", prepare.report.facts.reads.snapshots, 2)
+  const afterPending = await inspect(task)
+  scenario.inspections.push(afterPending)
+  checks.equal("permission.prepare.inspectAfterAvailable", afterPending.available, true)
+  checks.equal("permission.prepare.inspectNoChallenge", afterPending.pendingReview, false)
   const stillPaused = await showTask(task)
   checks.equal("permission.prepare.stillPaused", stillPaused?.watchState, "paused")
   checks.equal("permission.prepare.binding", bindingOf(stillPaused), bindingOf(before))
@@ -542,12 +570,17 @@ async function formScenario(clear: "reply" | "cancel"): Promise<void> {
     pendingID: null,
     calls: [],
     inspections: [],
+    staleRetries: 0,
     taskBefore: await showTask(task),
     taskAfter: null,
   }
   scenarios.push(scenario)
   const before = scenario.taskBefore
   scenario.pendingID = await createPendingForm(task.sessionID, clear)
+  const beforePending = await inspect(task)
+  scenario.inspections.push(beforePending)
+  checks.equal(`${prefix}.inspectAvailable`, beforePending.available, true)
+  checks.equal(`${prefix}.inspectBefore`, beforePending.pendingReview, false)
 
   const view = await recoveryCall("view", task)
   scenario.calls.push(view.report)
@@ -555,8 +588,13 @@ async function formScenario(clear: "reply" | "cancel"): Promise<void> {
   const prepare = await recoveryCall("prepare", task)
   scenario.calls.push(prepare.report)
   checks.equal(`${prefix}.pendingPrepare`, prepare.report.facts.evidenceMissing, "forms-pending")
+  checks.equal(`${prefix}.pendingFalse`, prepare.report.facts.ok, false)
   checks.add(`${prefix}.pendingNoChallenge`, prepare.challenge === null)
   checks.equal(`${prefix}.pendingSnapshots`, prepare.report.facts.reads.snapshots, 2)
+  const afterPending = await inspect(task)
+  scenario.inspections.push(afterPending)
+  checks.equal(`${prefix}.inspectAfterAvailable`, afterPending.available, true)
+  checks.equal(`${prefix}.inspectNoChallenge`, afterPending.pendingReview, false)
   const stillPaused = await showTask(task)
   checks.equal(`${prefix}.stillPaused`, stillPaused?.watchState, "paused")
   checks.equal(`${prefix}.binding`, bindingOf(stillPaused), bindingOf(before))
@@ -587,6 +625,7 @@ async function permissionConfirmScenario(): Promise<void> {
     pendingID: null,
     calls: [],
     inspections: [],
+    staleRetries: 0,
     taskBefore: await showTask(task),
     taskAfter: null,
   }
@@ -595,17 +634,18 @@ async function permissionConfirmScenario(): Promise<void> {
 
   const first = await recoveryCall("prepare", task)
   scenario.calls.push({ ...first.report, phase: "prepared" })
-  checks.equal("challenge.prepared", first.report.facts.ok, true)
+  checks.equal("permission.confirm.prepared", first.report.facts.ok, true)
   if (first.task === null || first.challenge === null || first.termsDigest === null) {
-    checks.fail("challenge.preparedFields", "no challenge or task in prepare")
+    checks.fail("permission.confirm.preparedFields", "no challenge or task in prepare")
     return
   }
   const firstChallenge = first.challenge
   const beforePending = await inspect(task)
   scenario.inspections.push(beforePending)
-  checks.equal("challenge.pendingReview", beforePending.pendingReview, true)
-  checks.equal("challenge.ownerBefore", beforePending.ownerMatches, true)
-  checks.equal("challenge.bindingBefore", bindingOf(beforePending.task), bindingOf(before))
+  checks.equal("permission.confirm.inspectBeforeAvailable", beforePending.available, true)
+  checks.equal("permission.confirm.pendingReview", beforePending.pendingReview, true)
+  checks.equal("permission.confirm.ownerBefore", beforePending.ownerMatches, true)
+  checks.equal("permission.confirm.bindingBefore", bindingOf(beforePending.task), bindingOf(before))
 
   scenario.pendingID = await createPendingPermission(task.sessionID, "confirm")
   const refused = await recoveryCall("confirm", task, {
@@ -614,34 +654,37 @@ async function permissionConfirmScenario(): Promise<void> {
     termsDigest: first.termsDigest,
   })
   scenario.calls.push({ ...refused.report, phase: "refused" })
-  checks.equal("challenge.refused", refused.report.facts.ok, false)
-  checks.equal("challenge.refusedReason", refused.report.facts.evidenceMissing, "permission-pending")
-  checks.add("challenge.refusedNoNewChallenge", refused.challenge === null)
+  checks.equal("permission.confirm.refused", refused.report.facts.ok, false)
+  checks.equal("permission.confirm.refusedReason", refused.report.facts.evidenceMissing, "permission-pending")
+  checks.add("permission.confirm.refusedNoNewChallenge", refused.challenge === null)
 
   const afterRefusal = await inspect(task)
   scenario.inspections.push(afterRefusal)
-  checks.equal("challenge.notConsumed", afterRefusal.pendingReview, true)
-  checks.equal("challenge.bindingAfterRefusal", bindingOf(afterRefusal.task), bindingOf(before))
-  checks.equal("challenge.stateAfterRefusal", afterRefusal.task?.watchState, "paused")
+  checks.equal("permission.confirm.inspectRefusedAvailable", afterRefusal.available, true)
+  checks.equal("permission.confirm.notConsumed", afterRefusal.pendingReview, true)
+  checks.equal("permission.confirm.bindingAfterRefusal", bindingOf(afterRefusal.task), bindingOf(before))
+  checks.equal("permission.confirm.stateAfterRefusal", afterRefusal.task?.watchState, "paused")
 
   await clearPendingPermission(task.sessionID, scenario.pendingID, "once", "confirm")
   const afterClear = await inspect(task)
   scenario.inspections.push(afterClear)
-  checks.equal("challenge.stillOpenAfterClear", afterClear.pendingReview, true)
+  checks.equal("permission.confirm.inspectClearAvailable", afterClear.available, true)
+  checks.equal("permission.confirm.stillOpenAfterClear", afterClear.pendingReview, true)
 
   const refreshed = await refreshTask(task)
   const second = await recoveryCall("prepare", refreshed)
   scenario.calls.push({ ...second.report, phase: "reprepared" })
-  checks.equal("challenge.reprepared", second.report.facts.ok, true)
+  checks.equal("permission.confirm.reprepared", second.report.facts.ok, true)
   if (second.task === null || second.challenge === null || second.termsDigest === null) {
-    checks.fail("challenge.repreparedFields", "no challenge or task in second prepare")
+    checks.fail("permission.confirm.repreparedFields", "no challenge or task in second prepare")
     return
   }
-  checks.add("challenge.newNonce", second.challenge !== firstChallenge)
+  checks.add("permission.confirm.newNonce", second.challenge !== firstChallenge)
   const beforeConfirm = await inspect(task)
   scenario.inspections.push(beforeConfirm)
-  checks.equal("challenge.repreparedPendingReview", beforeConfirm.pendingReview, true)
-  checks.equal("challenge.repreparedOwner", beforeConfirm.ownerMatches, true)
+  checks.equal("permission.confirm.inspectRepreparedAvailable", beforeConfirm.available, true)
+  checks.equal("permission.confirm.repreparedPendingReview", beforeConfirm.pendingReview, true)
+  checks.equal("permission.confirm.repreparedOwner", beforeConfirm.ownerMatches, true)
 
   const confirmed = await recoveryCall("confirm", refreshed, {
     expectedVersion: second.task.version,
@@ -649,14 +692,108 @@ async function permissionConfirmScenario(): Promise<void> {
     termsDigest: second.termsDigest,
   })
   scenario.calls.push({ ...confirmed.report, phase: "confirmed" })
-  checks.equal("challenge.confirmed", confirmed.report.facts.ok, true)
+  checks.equal("permission.confirm.confirmed", confirmed.report.facts.ok, true)
   const afterConfirm = await inspect(task)
   scenario.inspections.push(afterConfirm)
-  checks.equal("challenge.consumedAfterConfirm", afterConfirm.pendingReview, false)
+  checks.equal("permission.confirm.inspectAfterAvailable", afterConfirm.available, true)
+  checks.equal("permission.confirm.consumedAfterConfirm", afterConfirm.pendingReview, false)
   const after = await showTask(task)
   scenario.taskAfter = after
-  checks.equal("challenge.newGeneration", after?.generation, task.generation + 1)
-  checks.equal("challenge.active", after?.watchState, "active")
+  checks.equal("permission.confirm.newGeneration", after?.generation, task.generation + 1)
+  checks.equal("permission.confirm.active", after?.watchState, "active")
+}
+
+async function formConfirmScenario(): Promise<void> {
+  const task = await openPausedTask("form-confirm")
+  const scenario: ScenarioReport = {
+    label: "form-confirm",
+    sessionID: task.sessionID,
+    taskID: task.taskID,
+    pendingID: null,
+    calls: [],
+    inspections: [],
+    staleRetries: 0,
+    taskBefore: await showTask(task),
+    taskAfter: null,
+  }
+  scenarios.push(scenario)
+  const before = scenario.taskBefore
+
+  const first = await recoveryCall("prepare", task)
+  scenario.calls.push({ ...first.report, phase: "prepared" })
+  checks.equal("form.confirm.prepared", first.report.facts.ok, true)
+  if (first.task === null || first.challenge === null || first.termsDigest === null) {
+    checks.fail("form.confirm.preparedFields", "no challenge or task in prepare")
+    return
+  }
+  const firstChallenge = first.challenge
+  const beforePending = await inspect(task)
+  scenario.inspections.push(beforePending)
+  checks.equal("form.confirm.inspectBeforeAvailable", beforePending.available, true)
+  checks.equal("form.confirm.pendingReview", beforePending.pendingReview, true)
+  checks.equal("form.confirm.ownerBefore", beforePending.ownerMatches, true)
+  checks.equal("form.confirm.bindingBefore", bindingOf(beforePending.task), bindingOf(before))
+
+  scenario.pendingID = await createPendingForm(task.sessionID, "confirm")
+  const refused = await recoveryCall("confirm", task, {
+    expectedVersion: first.task.version,
+    challenge: first.challenge,
+    termsDigest: first.termsDigest,
+  })
+  scenario.calls.push({ ...refused.report, phase: "refused" })
+  checks.equal("form.confirm.refused", refused.report.facts.ok, false)
+  checks.equal("form.confirm.refusedReason", refused.report.facts.evidenceMissing, "forms-pending")
+  checks.add("form.confirm.refusedNoNewChallenge", refused.challenge === null)
+
+  const afterRefusal = await inspect(task)
+  scenario.inspections.push(afterRefusal)
+  checks.equal("form.confirm.inspectRefusedAvailable", afterRefusal.available, true)
+  checks.equal("form.confirm.notConsumed", afterRefusal.pendingReview, true)
+  checks.equal("form.confirm.bindingAfterRefusal", bindingOf(afterRefusal.task), bindingOf(before))
+  checks.equal("form.confirm.stateAfterRefusal", afterRefusal.task?.watchState, "paused")
+
+  if (api === undefined) throw new Error("the W2 harness is not started")
+  if (scenario.pendingID === null) throw new Error("form.confirm: no pending form id")
+  await api.replyForm(task.sessionID, scenario.pendingID, { note: "clear" }, projectA)
+  const listed = await api.listForms(task.sessionID, projectA)
+  checks.equal("form.confirm.clearList", listed.length, 0)
+  const detail = await api.getForm(task.sessionID, scenario.pendingID, projectA)
+  checks.equal("form.confirm.clearState", detail.status, "answered")
+  const afterClear = await inspect(task)
+  scenario.inspections.push(afterClear)
+  checks.equal("form.confirm.inspectClearAvailable", afterClear.available, true)
+  checks.equal("form.confirm.stillOpenAfterClear", afterClear.pendingReview, true)
+
+  const refreshed = await refreshTask(task)
+  const second = await recoveryCall("prepare", refreshed)
+  scenario.calls.push({ ...second.report, phase: "reprepared" })
+  checks.equal("form.confirm.reprepared", second.report.facts.ok, true)
+  if (second.task === null || second.challenge === null || second.termsDigest === null) {
+    checks.fail("form.confirm.repreparedFields", "no challenge or task in second prepare")
+    return
+  }
+  checks.add("form.confirm.newNonce", second.challenge !== firstChallenge)
+  const beforeConfirm = await inspect(task)
+  scenario.inspections.push(beforeConfirm)
+  checks.equal("form.confirm.inspectRepreparedAvailable", beforeConfirm.available, true)
+  checks.equal("form.confirm.repreparedPendingReview", beforeConfirm.pendingReview, true)
+  checks.equal("form.confirm.repreparedOwner", beforeConfirm.ownerMatches, true)
+
+  const confirmed = await recoveryCall("confirm", refreshed, {
+    expectedVersion: second.task.version,
+    challenge: second.challenge,
+    termsDigest: second.termsDigest,
+  })
+  scenario.calls.push({ ...confirmed.report, phase: "confirmed" })
+  checks.equal("form.confirm.confirmed", confirmed.report.facts.ok, true)
+  const afterConfirm = await inspect(task)
+  scenario.inspections.push(afterConfirm)
+  checks.equal("form.confirm.inspectAfterAvailable", afterConfirm.available, true)
+  checks.equal("form.confirm.consumedAfterConfirm", afterConfirm.pendingReview, false)
+  const after = await showTask(task)
+  scenario.taskAfter = after
+  checks.equal("form.confirm.newGeneration", after?.generation, task.generation + 1)
+  checks.equal("form.confirm.active", after?.watchState, "active")
 }
 
 /* ------------------------------------------------------------------ */
@@ -705,12 +842,13 @@ try {
   await formScenario("reply")
   await formScenario("cancel")
   await permissionConfirmScenario()
+  await formConfirmScenario()
 
   const diagnostics = record(await rpc.call("diagnostics", {}), "diagnostics")
   checks.equal("queue.zero", diagnostics["deliverySends"], 0)
   const logText = readFileSync(probeLogPath, "utf8")
   checks.equal("log.noGoal", logText.includes(W2_GOAL), false)
-  checks.equal("log.noNonce", /challenge":"[0-9a-f-]{20,}"/i.test(logText), false)
+  checks.add("log.probeNoNonce", !containsAnyNonce(logText, nonces))
 
   waitCompleted = true
   await stopOrThrow(ledger, instance, "phase-1")
@@ -750,23 +888,51 @@ checks.add("isolation.liveServiceUntouched", liveUntouched, {
 checks.add("isolation.allServersStopped", ledger.unconfirmed.length === 0)
 const cleanupEntries = readProbeLog(probeLogPath).filter((entry) => entry.kind === "cleanup")
 checks.add("watch.cleanup", cleanupEntries.length > 0, cleanupEntries.length)
-const inboxClear = scenarios.every((scenario) =>
-  scenario.calls.every((call) =>
-    call.snapshots.every((snapshot) => snapshot.inboxCount === null || snapshot.inboxCount === 0),
-  ),
+let serverLogText = ""
+try {
+  serverLogText = readFileSync(layout.serverLog, "utf8")
+  checks.add("log.serverNoNonce", !containsAnyNonce(serverLogText, nonces))
+} catch {
+  checks.add("log.serverNoNonce", false, "server log unreadable")
+}
+
+// A call with no data or an unknown snapshot is not an empty inbox.
+const perCallReads = scenarios.every(
+  (scenario) =>
+    scenario.calls.length > 0 &&
+    scenario.calls.every(
+      (call) =>
+        call.facts.reads.snapshots === 2 &&
+        call.facts.reads.permissions === 2 &&
+        call.facts.reads.asks === 2,
+    ),
 )
-checks.add("queue.noInboxItems", inboxClear)
+checks.add("reads.perCall222", perCallReads)
+const noInboxItems = scenarios.every(
+  (scenario) =>
+    scenario.calls.length > 0 &&
+    scenario.calls.every(
+      (call) =>
+        call.snapshots.length === 2 &&
+        call.snapshots.every(
+          (snapshot) => snapshot.kind === "available" && snapshot.inboxCount === 0,
+        ),
+    ),
+)
+checks.add("queue.noInboxItems", noInboxItems)
+
 const completedGroups = new Set<CoverageGroup>(["isolation"])
 if (waitCompleted) completedGroups.add("wait")
-const failed = checks.failed
-const ok = failed.length === 0 && scenarioError === null
-const keepScratch = process.env["WATCH64_KEEP_SCRATCH"] === "1"
-const retained = keepScratch || !ok
-const verified = verifiedCoverage(claims, completedGroups, checks.entries)
 
-const report = {
-  ok,
-  failure: scenarioError ?? (failed.length === 0 ? null : `failed checks: ${failed.map((entry) => entry.name).join(", ")}`),
+const reportFor = (
+  okValue: boolean,
+  failureValue: string | null,
+  failedNames: readonly string[],
+  verifiedNames: readonly string[],
+  retainedValue: boolean,
+) => ({
+  ok: okValue,
+  failure: failureValue,
   guard: { confirmation: true, composition: "actual-host-actual-modules-private" },
   runtime: runtimeFacts,
   artifact: {
@@ -789,12 +955,12 @@ const report = {
     database: layout.database,
     probeLog: probeLogPath,
     serverLog: layout.serverLog,
-    retained,
+    retained: retainedValue,
   },
   sessions,
   checks: checks.entries,
-  failed: failed.map((entry) => entry.name),
-  coverage: { planned: claims.map((claim) => claim.name), verified, notCovered },
+  failed: failedNames,
+  coverage: { planned: claims.map((claim) => claim.name), verified: verifiedNames, notCovered },
   manifest: {
     productionEntry: false,
     productionWhitelist: false,
@@ -803,11 +969,33 @@ const report = {
     modelRequestMeasured: false,
     externalModelEndpointMeasured: false,
     realHostHttpWaits: true,
+    matrix: {
+      planned: ["permission-prepare", "form-reply", "form-cancel", "permission-confirm", "form-confirm"],
+      executed: scenarios.map((scenario) => scenario.label),
+      completed: waitCompleted,
+    },
   },
   facts: { scenarios },
   scenarioError,
-}
-console.log(JSON.stringify(report, null, 2))
+})
+
+// Scan the same report shape before it can reach stdout. A leak is a failed
+// check and the printed text is redacted; a check detail never carries a nonce.
+const draft = reportFor(false, null, [], [], true)
+const reportLeaks = containsAnyNonce(JSON.stringify(draft), nonces)
+checks.add("log.reportNoNonce", !reportLeaks)
+const failed = checks.failed
+const ok = failed.length === 0 && scenarioError === null
+const keepScratch = process.env["WATCH64_KEEP_SCRATCH"] === "1"
+const retained = keepScratch || !ok
+const verified = verifiedCoverage(claims, completedGroups, checks.entries)
+const failure =
+  scenarioError ??
+  (failed.length === 0 ? null : `failed checks: ${failed.map((entry) => entry.name).join(", ")}`)
+const report = reportFor(ok, failure, failed.map((entry) => entry.name), verified, retained)
+let output = JSON.stringify(report, null, 2)
+if (reportLeaks) output = redactNonces(output, nonces)
+console.log(output)
 if (!ok) process.exitCode = 1
 if (!retained) rmSync(scratchRoot, { recursive: true, force: true })
 

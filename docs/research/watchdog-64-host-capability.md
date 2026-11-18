@@ -647,6 +647,16 @@ same-activation pause and a real `quiesced`/`drained` TaskStopReport:
    unconsumed and the task binding is unchanged. Reply `once`, verify the list
    clears, re-prepare (new nonce) and confirm; the inspection then shows the
    challenge consumed and generation +1.
+4. **form pending before confirm**: the same flow with a real public form.
+   Confirm fails with `forms-pending`, the prepared challenge stays unconsumed,
+   the task stays paused with the same binding/budget, and after reply clears
+   the form a new prepare/confirm consumes only the new challenge and advances
+   generation +1.
+
+The prepare-stage cases also inspect the actual ledger after the failed
+prepare: no challenge exists (`pendingReview=false`), not merely a null field in
+the RPC response. A failed pending prepare must have `facts.ok=false`; the typed
+reason alone is not treated as the failure proof.
 
 The new private `inspect` RPC opens a short-lived own read-only SQLite
 connection to the watch ledger with a 500 ms busy timeout. It selects only
@@ -654,15 +664,31 @@ connection to the watch ledger with a 500 ms busy timeout. It selects only
 returns `pendingReview`, whether that owner is this instance, and the safe task
 binding/attempt count, then closes the connection in `finally`. It never returns
 the nonce, terms, goal or raw rows and never reads the host session database.
+When the inspection is unavailable, `pendingReview` is **null**, never a
+synthesized `false`; the runner fails the relevant check instead of treating an
+unknown as a cleared challenge.
 
 Every recovery call records the two actual S1 snapshot summaries (kind/reason,
 session, real directory, contract, boot, incarnation, revision, inbox
 cursor/ordinal, observedAt, execution, coverage, `formsCount`, `retryPresent`,
 `inboxCount`). The runner records the actual revision/ordinal values around each
 pending and clear and does not claim which permission/form events advance them.
-`deliverySends` stays 0 and every snapshot has an empty inbox item list; a
-legitimate journal ordinal advance is recorded as observed evidence, not as a
-queued model message.
+Each actual recovery call is pinned to two snapshots, two permission rounds and
+two ask rounds; a call with fewer reads is not counted as a completed matrix.
+`deliverySends` stays 0 and every call must have two **available** snapshots
+with an empty inbox item list; an unknown or missing snapshot fails the check
+instead of vacuously passing as empty. A legitimate journal ordinal advance is
+recorded as observed evidence, not as a queued model message. Recovery retries
+are bounded to one real stale retry; `staleRetries` is a fact, and an
+attempt-0 success adds no failed retry check.
+
+Every prepare nonce is kept only in a harness-memory set. After the scenarios,
+the probe log, server log and the serialized report are checked for each nonce
+literal; the checks carry only a boolean. If the report serialization ever
+contained a nonce it is replaced with `[REDACTED]` before stdout and the run is
+marked failed. Terms, goal, bodies and credentials are not logged. A non-JSON
+host response raises a generic `invalid JSON` error without echoing a body
+excerpt.
 
 Run only after parent authorization:
 
@@ -671,11 +697,15 @@ TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
   bun scripts/research/watchdog-64/run-wait-probe.ts
 ```
 
-This checkpoint is offline: the payload/path tests and actual-module composition
-tests use the fake host transport. The real permission/form HTTP matrix is
-parent-run. W2 does not cover a running session, peer ask/reply actions, the
-full field-type matrix, permission `save`/`always`, scope/boot negatives,
-retry/execution/blocked-init/subscriber or production support.
+This checkpoint is offline-prepared: the payload/path tests and actual-module
+composition tests use the fake host transport, and **no real W2 pass exists
+yet**. The real permission/form HTTP matrix is parent-run; the coverage claims
+separate the permission-confirm and form-confirm proofs rather than using a
+generic confirm claim. The report's matrix records planned/executed/completed
+scenarios; `realHostHttpWaits=true` describes the runner's design and is not
+proof that every planned check ran. W2 does not cover a running session, peer ask/reply
+actions, the full field-type matrix, permission `save`/`always`, scope/boot
+negatives, retry/execution/blocked-init/subscriber or production support.
 
 ## Known limits
 

@@ -15,13 +15,16 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+import { Checks } from "../scripts/research/watchdog-64/checks.ts"
 import { PROBE_LOG_ENV } from "../scripts/research/watchdog-64/environment.ts"
 import {
+  createHostApi,
   formCollectionPath,
   formCreatePayload,
   formItemPath,
   formReplyPath,
   formReplyPayload,
+  HostApiParseError,
   permissionCollectionPath,
   permissionCreatePayload,
   permissionItemPath,
@@ -31,6 +34,12 @@ import {
   sessionPermissionsPayload,
 } from "../scripts/research/watchdog-64/host-api.ts"
 import { captureRecoveryFacts, captureSnapshotSummaries } from "../scripts/research/watchdog-64/safe-facts.ts"
+import {
+  captureInspection,
+  containsAnyNonce,
+  recoveryAttemptDecision,
+  redactNonces,
+} from "../scripts/research/watchdog-64/wait-facts.ts"
 import { WATCH_RPC_ID } from "../scripts/research/watchdog-64/watch-plugin/protocol.ts"
 import { setupWatchProbe } from "../scripts/research/watchdog-64/watch-plugin/index.ts"
 import { fakeHost } from "./fake-host.ts"
@@ -205,6 +214,74 @@ describe("W2 public host payloads", () => {
     expect(serialized).not.toContain("generate")
     expect(serialized).not.toContain("interrupt")
     expect(serialized).not.toContain("steer")
+  })
+
+  test("a first-attempt success is not a failed stale retry", () => {
+    const ledger = new Checks()
+    const decision = recoveryAttemptDecision({ ok: true, stale: false, attempt: 0, maxAttempts: 2 })
+    if (decision === "succeeded") ledger.equal("probe.confirm", true, true)
+    expect(ledger.failed).toEqual([])
+    expect(decision).toBe("succeeded")
+    expect(recoveryAttemptDecision({ ok: false, stale: true, attempt: 0, maxAttempts: 2 })).toBe("retry")
+    expect(recoveryAttemptDecision({ ok: false, stale: true, attempt: 1, maxAttempts: 2 })).toBe("failed")
+    expect(recoveryAttemptDecision({ ok: false, stale: false, attempt: 0, maxAttempts: 2 })).toBe("failed")
+    const runner = readFileSync(
+      join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "run-wait-probe.ts"),
+      "utf8",
+    )
+    expect(runner).not.toContain(".staleRetry")
+    expect(runner).toContain("staleRetries")
+  })
+
+  test("an unavailable inspection is unknown, never pending=false", () => {
+    const task = {
+      taskID: "tsk_w2",
+      version: 1,
+      generation: 1,
+      watchState: "paused",
+      taskState: "not-started",
+      attempts: { used: 0, limit: 3 },
+    }
+    const unavailable = captureInspection({
+      ok: true,
+      outcome: { ok: true, task },
+      inspection: { available: false, pendingReview: false, expiresAt: null, ownerActivation: null },
+    })
+    expect(unavailable.available).toBe(false)
+    expect(unavailable.pendingReview).toBeNull()
+    const missing = captureInspection({ ok: true, outcome: { ok: true, task }, inspection: null })
+    expect(missing.available).toBe(false)
+    expect(missing.pendingReview).toBeNull()
+    const pending = captureInspection({
+      ok: true,
+      outcome: { ok: true, task },
+      inspection: { available: true, pendingReview: true, expiresAt: 1, ownerActivation: "act_w2" },
+    })
+    expect(pending.available).toBe(true)
+    expect(pending.pendingReview).toBe(true)
+    expect(pending.ownerActivation).toBe("act_w2")
+  })
+
+  test("nonce literals are detected and redacted only in memory", () => {
+    const nonce = "123e4567-e89b-12d3-a456-426614174000"
+    expect(containsAnyNonce(`text ${nonce} text`, [nonce])).toBe(true)
+    expect(containsAnyNonce("no nonce here", [nonce])).toBe(false)
+    expect(redactNonces(`text ${nonce} text`, [nonce])).toBe("text [REDACTED] text")
+    expect(redactNonces("no nonce here", [nonce])).toBe("no nonce here")
+  })
+
+  test("an invalid JSON body never echoes its excerpt", async () => {
+    const fakeFetch = (async () =>
+      new Response("SECRET-BODY{not-json", { status: 200 })) as unknown as typeof fetch
+    const api = createHostApi("http://127.0.0.1:9", "password", fakeFetch)
+    try {
+      await api.listPermissions("ses_w2", "/tmp")
+      throw new Error("expected HostApiParseError")
+    } catch (error) {
+      expect(error).toBeInstanceOf(HostApiParseError)
+      expect(String((error as Error).message)).toContain("invalid JSON")
+      expect(String((error as Error).message)).not.toContain("SECRET")
+    }
   })
 })
 

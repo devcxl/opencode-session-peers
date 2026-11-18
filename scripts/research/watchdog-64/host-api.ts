@@ -20,6 +20,17 @@ export class HostApiError extends Error {
   }
 }
 
+/** A non-JSON body must not echo a body excerpt into an error message. */
+export class HostApiParseError extends Error {
+  constructor(
+    readonly method: string,
+    readonly path: string,
+  ) {
+    super(`${method} ${path} returned invalid JSON`)
+    this.name = "HostApiParseError"
+  }
+}
+
 export interface EnqueuedInput {
   readonly id: string
   readonly type: string
@@ -227,7 +238,12 @@ export function createHostApi(baseUrl: string, password: string, fetchImpl: type
     })
     const text = await response.text()
     if (!response.ok) throw new HostApiError(response.status, method, path)
-    return text.length === 0 ? null : JSON.parse(text)
+    if (text.length === 0) return null
+    try {
+      return JSON.parse(text)
+    } catch {
+      throw new HostApiParseError(method, path)
+    }
   }
 
   return {
