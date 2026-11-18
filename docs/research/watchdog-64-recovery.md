@@ -1,10 +1,10 @@
 # #64 responsibility recovery: policy and ledger slice
 
-Status: the controlled ordinary-task service and private `watchRecovery`
-view/prepare/confirm are implemented. Delegated parent/child rebind, a
-production verified host observation adapter, UI and real-host acceptance are
-not implemented. The model-facing `resume`/`transfer` operations remain
-explicitly unavailable. `resume-monitoring` is accepted by the pure gate but
+Status: the controlled ordinary, delegated child-rebind and parent-cascade
+service/private `watchRecovery` branches are implemented for transfer-only.
+A production verified host observation adapter, the same-activation manual
+resume, UI and real-host acceptance are not implemented. The model-facing
+`resume`/`transfer` operations remain explicitly unavailable. `resume-monitoring` is accepted by the pure gate but
 the service and ledger refuse it until a verified new observation baseline
 exists, so a paused task is not silently resumed by a changed owner.
 
@@ -154,6 +154,73 @@ from the old binding, a late old sample cannot store over the new binding, and
 a paused task is not sampled. Alert transfer remains alert-only; it does not
 claim automatic correction readiness.
 
+## Controlled recovery contract shape (UI checkpoint)
+
+`watchRecovery` remains one sibling surface with a `branch` discriminator;
+there is no second model entry point.
+
+- Input: `operation` (`view|prepare|confirm`), `sessionID`, `mode`, `intent`
+  are always required. `branch` is optional and defaults to `ordinary`.
+- `ordinary`: `taskID` required and is the watched task; `parentTaskID`/
+  `childTaskID` are forbidden. `expectedVersion` is required for
+  prepare/confirm and means that task's version.
+- `child-rebind`: `parentTaskID` and `childTaskID` are both required; `taskID`
+  is forbidden. `expectedVersion` means the child version and
+  `expectedParentVersion` is required for prepare/confirm.
+- `parent-cascade`: only `parentTaskID` is required; `taskID` and
+  `childTaskID` are forbidden. `expectedVersion` means the parent version;
+  `expectedParentVersion` is forbidden.
+- Any other task-id combination is ambiguous and rejected before a ledger
+  write. The external body carries only user choices; new owner, generation,
+  location/scope, host fence, trust flags, child/source lists, consent and
+  force fields are never external inputs.
+- `view` is read-only, has no challenge/nonce and no notification; it may be
+  `ok: true` with `missingEvidence` when recovery is not ready. `prepare` is the
+  only response carrying the raw private challenge. `confirm` accepts no child
+  or source list; the service/ledger recompute the complete reviewed set.
+- The payload's `task` is the primary task view: ordinary task, rebinding child,
+  or cascading parent. Cascade child rows are metadata only and carry `goal:
+  null` unless this caller is authorized; the child set and source grants are
+  bounded (`64` each) and an oversized set is refused, never silently
+  truncated. The review and challenge expose `children` and `sourceGrants` for
+  a paged UI, but the ledger still verifies the full set.
+- Ordinary legacy calls without `branch` keep the existing behavior and reader
+  defaults (`branch: "ordinary"`, null parent/child, empty sets).
+- Challenge/document terms remain the recovery/delegated terms; a new
+  correction grant's `review_summary` is the canonical
+  `WATCH_CORRECTION_TERMS`, with its digest matching that review. A callback
+  port's fresh fence is metadata, not human consent.
+
+## Delegated service/RPC branch wire
+
+The service now exposes `view/prepare/confirmDelegatedRecovery` and
+`view/prepare/confirmParentCascade`, mapped through the one `watchRecovery`
+sibling by the explicit `branch` (see the contract shape above). The service
+reads the current parent/child/source binding and fresh one-hop facts, checks
+`options.activationID`/current parent owner, location/scope and source
+coverage, then lets the ledger transaction recompute the complete child/source
+set and terms. A child-rebind view is authorized only with the fresh one-hop
+parent/scope/source match; otherwise it returns `ok: true` with missing facts
+and no child `goal`. A cascade view returns bounded child metadata with
+`goal: null`, plus the complete source-grant set, and refuses an oversized set
+instead of silently truncating. `confirm` never accepts a child/source list.
+
+`readWatchRecoveryPayload` rejects an explicit unknown branch, enforces
+branch-specific parent/child/expectedParentVersion fields, and requires derived
+grant id/version/state to be all null or all present. Only an omitted branch
+defaults to legacy ordinary. A source-only/limited source echoed in a
+child-rebind challenge keeps its **actual** source mode (`source_grant_mode`
+is persisted in the private challenge), not the requested child mode. A cascade child's `stopClosedAt: null` means no proof (zero is a
+real epoch), and a redacted child goal is `null`, never a false empty string.
+The service rejects a parent task that is itself a delegated child, while a
+self-enrolled parent may have a real host parent session (no extra root-only
+restriction). A missing parent session fact is never evidence, even when two
+reads agree: both parent and every child session fact must be present and its
+directory must equal the fresh plugin-scope directory. Child-rebind and
+parent-cascade apply the same rule. The entry-registered test drives parent cascade →
+explicit new parent source → original-child same-task rebind with real ledger,
+and asserts no prompt/generation/interrupt/steer and no raw nonce in view/audit.
+
 ## Delegated recovery ledger (first checkpoint)
 
 The delegated ledger branch is implemented; its service/RPC wire is not yet.
@@ -241,6 +308,20 @@ Bun 1.4.4, real SQLite:
   attempt/session unresolved; new owner/target/location/scope; limited
   deployment/host continuity/trust/gap/strict-fence/exact-coverage;
   intent/host-fence/terms digest; no force mode.
+- `test/watch-recovery-contract.test.ts`: 6 pass — branch shape, legacy
+  ordinary defaults, bounded child/source sets, explicit unknown branch and
+  inconsistent parent/child/expectedParentVersion rejection, paired derived
+  grant fields, nullable stop closure/redacted goal, challenge branch
+  consistency and reader round-trips.
+- `test/watch-recovery-entry.test.ts`: 3 pass — real plugin entry parent
+  cascade, explicit new parent source, original-child same-task rebind keeps
+  identity/budget and paused state; ambiguous branch fields and stale confirm
+  are refused; one-hop/source/closing changes during prepare refuse without a
+  returned challenge; no model calls or raw nonce leakage.
+- `test/watch-recovery-branch-service.test.ts`: 2 pass — stable null parent
+  facts and stable session/scope directory contradictions refuse both
+  child-rebind and parent-cascade prepare/confirm without consuming or changing
+  owner/grant; a nested self-enrolled parent is allowed.
 - `test/watch-recovery-ledger.test.ts`: 12 pass — limited forward keeps task/
   goal/target/session/budget, old grant revoked, new explicit grant, new owner
   reserve allowed and old owner denied; alert revokes grant/no new grant;
@@ -291,15 +372,22 @@ Bun 1.4.4, real SQLite:
    runtime tuple plus snapshot/event cursor with `coverage.inbox='exact'`.
    Only then may a paused task become active, and only after observing a new
    baseline; receipts alone never lift the pause.
-2. Delegated branch: child recovery keeps the original child task/budget and
-   rebinds the source grant only after a fresh one-hop parent identity; parent
-   transfer first atomically revokes the source and derived grants, pauses the
-   unchanged children, then a new parent grant enables controlled child rebind.
-   No new child task/quota reset and no silent inheritance.
-3. UI/panel work only after the service contract is stable; the raw nonce is
-   never a view field.
+   The same-activation seam needs a task-local fence keyed by taskID + old
+   owner + generation: pause synchronously invalidates that task's observer
+   cache/queued work, writes a single-task stopping barrier, and awaits only
+   that task's real samples/service operations. It must not await a global
+   consumer, call global `beginClosing`, or dispose the application. Post-await
+   binding/task-fence is rechecked; unknown/pending/timeout writes no proof; a
+   late outcome is still recorded; a new generation starts from a cleared
+   baseline and never reuses paused session facts.
+2. UI/panel work can consume the stable branch contract; the raw nonce is never
+   a view field and cascade goals stay null. Remaining backend follow-ups are
+   the same-activation manual resume and the verified host adapter.
+3. Real-host/full-suite/two-axis acceptance stays with the parent; production
+   limited/resume remains unavailable until the adapter and fresh permission/
+   ask coverage are integrated.
 
-Not implemented/verified: delegated service/RPC wire, a production verified
-host observation adapter/runtime tuple, UI, real host multiprocess/fault/
+Not implemented/verified: a production verified host observation adapter/runtime
+tuple, same-activation manual resume, UI, real host multiprocess/fault/
 real-host acceptance. No model force/clear-unknown path is
 exposed; `resume`/`transfer` remain unavailable.

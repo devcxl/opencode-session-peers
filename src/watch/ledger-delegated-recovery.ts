@@ -92,6 +92,7 @@ export interface DelegatedRecoveryChallengeRecord {
   readonly newOwnerActivation: string
   readonly sourceGrantID: string
   readonly sourceGrantVersion: number
+  readonly sourceGrantMode: WatchMode
   readonly targetSessionID: string
   readonly directory: string
   readonly peerScope: string
@@ -243,6 +244,7 @@ CREATE TABLE IF NOT EXISTS watch_delegated_recovery_challenges (
   new_owner_activation TEXT NOT NULL,
   source_grant_id TEXT NOT NULL,
   source_grant_version INTEGER NOT NULL CHECK (source_grant_version >= 1),
+  source_grant_mode TEXT NOT NULL CHECK (source_grant_mode IN ('alert','limited-correction')),
   target_session_id TEXT NOT NULL,
   scope_directory TEXT NOT NULL,
   scope_peer_scope TEXT NOT NULL,
@@ -346,6 +348,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_open_parent_cascade_challenge
 CREATE TABLE IF NOT EXISTS watch_parent_cascade_children (
   challenge TEXT NOT NULL REFERENCES watch_parent_cascade_challenges(challenge),
   task_id TEXT NOT NULL,
+  target_session_id TEXT NOT NULL,
   owner_activation TEXT NOT NULL,
   generation INTEGER NOT NULL CHECK (generation >= 1),
   task_version INTEGER NOT NULL CHECK (task_version >= 1),
@@ -431,7 +434,7 @@ export const REQUIRED_DELEGATED_RECOVERY_CHALLENGE_COLUMNS = [
   "challenge", "task_id", "caller_session_id", "old_owner_activation", "old_generation",
   "expected_task_version", "parent_task_id", "parent_session_id", "parent_owner_activation",
   "parent_generation", "expected_parent_version", "new_owner_activation", "source_grant_id",
-  "source_grant_version", "target_session_id", "scope_directory", "scope_peer_scope", "mode",
+  "source_grant_version", "source_grant_mode", "target_session_id", "scope_directory", "scope_peer_scope", "mode",
   "intent", "deployment_statement", "terms_digest", "review_summary", "host_contract_version",
   "host_boot_id", "host_incarnation", "host_revision", "host_inbox_frontier",
   "host_inbox_coverage", "created_at", "expires_at", "consumed_at",
@@ -456,7 +459,7 @@ export const REQUIRED_PARENT_CASCADE_CHALLENGE_COLUMNS = [
 ] as const
 
 export const REQUIRED_PARENT_CASCADE_CHILD_COLUMNS = [
-  "challenge", "task_id", "owner_activation", "generation", "task_version", "watch_state",
+  "challenge", "task_id", "target_session_id", "owner_activation", "generation", "task_version", "watch_state",
   "task_state", "stop_closed_at", "source_grant_id", "source_grant_version", "source_grant_state",
   "derived_grant_id", "derived_grant_version", "derived_grant_state",
 ] as const
@@ -547,6 +550,7 @@ interface DelegatedChallengeRow {
   readonly new_owner_activation: string
   readonly source_grant_id: string
   readonly source_grant_version: number
+  readonly source_grant_mode: string
   readonly target_session_id: string
   readonly scope_directory: string
   readonly scope_peer_scope: string
@@ -596,6 +600,7 @@ interface CascadeChallengeRow {
 interface CascadeChildRow {
   readonly challenge: string
   readonly task_id: string
+  readonly target_session_id: string
   readonly owner_activation: string
   readonly generation: number
   readonly task_version: number
@@ -659,11 +664,11 @@ export function prepareDelegatedRecovery(
         challenge, task_id, caller_session_id, old_owner_activation, old_generation,
         expected_task_version, parent_task_id, parent_session_id, parent_owner_activation,
         parent_generation, expected_parent_version, new_owner_activation,
-        source_grant_id, source_grant_version, target_session_id,
+        source_grant_id, source_grant_version, source_grant_mode, target_session_id,
         scope_directory, scope_peer_scope, mode, intent, deployment_statement,
         terms_digest, review_summary, host_contract_version, host_boot_id, host_incarnation,
         host_revision, host_inbox_frontier, host_inbox_coverage, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transfer-only', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       challenge,
@@ -680,6 +685,7 @@ export function prepareDelegatedRecovery(
       validation.parent.owner_activation,
       source.grant_id,
       source.version,
+      parseGrantMode(source.mode),
       validation.child.target_session_id,
       validation.link.verified_directory,
       validation.link.verified_scope,
@@ -711,6 +717,7 @@ export function prepareDelegatedRecovery(
     newOwnerActivation: validation.parent.owner_activation,
     sourceGrantID: source.grant_id,
     sourceGrantVersion: source.version,
+    sourceGrantMode: parseGrantMode(source.mode),
     targetSessionID: validation.child.target_session_id,
     directory: validation.link.verified_directory,
     peerScope: validation.link.verified_scope,
@@ -767,6 +774,7 @@ export function confirmDelegatedRecovery(
     row.new_owner_activation !== validation.parent.owner_activation ||
     row.source_grant_id !== validation.source.grant_id ||
     row.source_grant_version !== validation.source.version ||
+    row.source_grant_mode !== parseGrantMode(validation.source.mode) ||
     row.target_session_id !== validation.child.target_session_id ||
     row.scope_directory !== validation.link.verified_directory ||
     row.scope_peer_scope !== validation.link.verified_scope ||
@@ -1036,14 +1044,15 @@ export function prepareParentCascade(
     host.db
       .query(
         `INSERT INTO watch_parent_cascade_children (
-          challenge, task_id, owner_activation, generation, task_version, watch_state, task_state,
+          challenge, task_id, target_session_id, owner_activation, generation, task_version, watch_state, task_state,
           stop_closed_at, source_grant_id, source_grant_version, source_grant_state,
           derived_grant_id, derived_grant_version, derived_grant_state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         challenge,
         child.task.task_id,
+        child.task.target_session_id,
         child.task.owner_activation,
         child.task.generation,
         child.task.version,
@@ -1741,6 +1750,7 @@ function sameFence(left: RecoveryHostFence | null, right: RecoveryHostFence | nu
 function childSnapshot(child: CascadeChildValidation): DelegatedRecoveryChildSnapshot {
   return {
     taskID: child.task.task_id,
+    targetSessionID: child.task.target_session_id,
     ownerActivation: child.task.owner_activation,
     generation: child.task.generation,
     version: child.task.version,
@@ -1784,6 +1794,7 @@ function sameChildSet(
     if (child === undefined) return false
     return (
       row.task_id === child.task.task_id &&
+      row.target_session_id === child.task.target_session_id &&
       row.owner_activation === child.task.owner_activation &&
       row.generation === child.task.generation &&
       row.task_version === child.task.version &&

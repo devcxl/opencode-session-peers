@@ -19,6 +19,7 @@ export const WATCH_PARENT_CASCADE_TERMS =
 
 export interface DelegatedRecoveryChildSnapshot {
   readonly taskID: string
+  readonly targetSessionID: string
   readonly ownerActivation: string
   readonly generation: number
   readonly version: number

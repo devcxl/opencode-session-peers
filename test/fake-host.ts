@@ -190,10 +190,14 @@ export interface FakeHost {
   setIdle(sessionID: string, idleAt: number): void
   /** Replace the pending permission snapshot for one session. */
   setPermissions(sessionID: string, requests: readonly { readonly id: string; readonly action: string; readonly resources: readonly string[]; readonly message?: string }[]): void
+  /** Replace one known session's fresh facts (test-only, for post-await races). */
+  setSession(session: FakeSession): void
   /** Change the storage-read failure predicate during a test. */
   setStorageReadFailure(failure?: (key: string) => boolean): void
   /** Hold session lookups until released, for post-await closing fences. */
   setSessionGetGate(gate?: Promise<void>): void
+  /** Hold lookups for one session only (test-only post-await race). */
+  setSessionGate(sessionID: string, gate?: Promise<void>): void
   /** Hold the next prompts at the host admission boundary. */
   setPromptGate(gate?: Promise<void>): void
   /** Called when a prompt reaches the admission boundary, before any gate. */
@@ -251,6 +255,7 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
   const permissionOverrides = new Map<string, readonly { readonly id: string; readonly action: string; readonly resources: readonly string[]; readonly message?: string }[]>()
   let storageReadFailure = options.storageReadFailure
   let sessionGetGate = options.sessionGetGate
+  const sessionGates = new Map<string, Promise<void>>()
   let promptGate = options.promptGate
   let promptStarted: (() => void) | undefined
   let eventCloseGate = options.eventCloseGate
@@ -288,6 +293,8 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
         const session = known.get(input.sessionID)
         if (session === undefined) throw new Error("Session.NotFoundError")
         if (sessionGetGate !== undefined) await sessionGetGate
+        const sessionGate = sessionGates.get(input.sessionID)
+        if (sessionGate !== undefined) await sessionGate
         return {
           id: input.sessionID,
           title: session.title ?? "fake session",
@@ -483,11 +490,18 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
     setPermissions(sessionID, requests) {
       permissionOverrides.set(sessionID, requests)
     },
+    setSession(session) {
+      known.set(session.id, session)
+    },
     setStorageReadFailure(failure) {
       storageReadFailure = failure
     },
     setSessionGetGate(gate) {
       sessionGetGate = gate
+    },
+    setSessionGate(sessionID, gate) {
+      if (gate === undefined) sessionGates.delete(sessionID)
+      else sessionGates.set(sessionID, gate)
     },
     setPromptGate(gate) {
       promptGate = gate
