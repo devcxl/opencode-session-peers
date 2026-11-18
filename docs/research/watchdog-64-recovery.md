@@ -68,8 +68,9 @@ trusted; the migration never downgrades the metadata. A failed 12→13 ALTER
 rolls back the whole transaction, leaving schema 12 and no partial columns.
 Task, attempt, episode, grant, delegation and stop history is not rewritten.
 Old schema 9/unknown/corrupt/read-only/locked stores fail closed; a schema above
-13 is refused before any mutation. No fallback or budget recreation. Real
-multi-process migration is not verified yet.
+13 is refused before any mutation. No fallback or budget recreation. The
+parent's bounded two-process 12→13 probe is recorded below; crash/power-loss
+migration and all concurrency interleavings remain unverified.
 
 ## Pure recovery gate
 
@@ -370,6 +371,32 @@ tuple was added and no production recovery was enabled. The attempted
 independent S3 advisory check failed with quota 429; it is not an independent
 review pass.
 
+### Parent-integrated S3a checkpoint
+
+The parent integrated the ordinal slice and test resource cleanup through
+`53d5838`. Bun 1.4.4 passed **1,032 tests / 0 failures / 4,893 expectations
+across 90 files**; typecheck and diff check passed. Both fixed schema-12 DDL
+strings were checked byte-for-byte against the pre-S3a source.
+
+A separate parent-run SQLite probe used two real Bun processes against each
+schema-12 fixture, released from a held write lock. All **10 rounds / 20 child
+processes** opened successfully at schema 13 with the same ledger identity,
+one ordinal column on each of the six tables, an updated identity anchor and
+unchanged task/report/grant/attempt/stop row hashes. All probe children exited
+and scratch databases were removed. Report:
+`/tmp/opencode/watch64-schema13-mp-58d35903a300498cbceb329945208559.json`.
+
+The first probe attempt passed four rounds, then failed in an extra raw
+inspection connection that omitted a busy timeout. That harness failure is
+retained in
+`/tmp/opencode/watch64-schema13-mp-c726186ab4244f2099ee885c0b1df806.json`;
+the corrected run inspects the database after both openers exit. It is not
+reported as a product migration failure or a passing fifth round.
+
+This is a bounded multi-process ledger check, not a real-host recovery,
+power-loss, kill-during-migration or exhaustive concurrency proof. Production
+evidence wiring and resume remain unavailable; runtime whitelists are unchanged.
+
 ## Tests
 
 Bun 1.4.4, real SQLite:
@@ -468,26 +495,19 @@ Bun 1.4.4, real SQLite:
 
 ## Next slice plan
 
-1. Resume-monitoring stays unavailable until the host lane provides a verified
-   runtime tuple plus snapshot/event cursor with `coverage.inbox='exact'`.
-   Only then may a paused task become active, and only after observing a new
-   baseline; receipts alone never lift the pause.
-   The same-activation seam needs a task-local fence keyed by taskID + old
-   owner + generation: pause synchronously invalidates that task's observer
-   cache/queued work, writes a single-task stopping barrier, and awaits only
-   that task's real samples/service operations. It must not await a global
-   consumer, call global `beginClosing`, or dispose the application. Post-await
-   binding/task-fence is rechecked; unknown/pending/timeout writes no proof; a
-   late outcome is still recorded; a new generation starts from a cleared
-   baseline and never reuses paused session facts.
-2. UI/panel work can consume the stable branch contract; the raw nonce is never
-   a view field and cascade goals stay null. Remaining backend follow-ups are
-   the same-activation manual resume and the verified host adapter.
+1. Task-local pause fencing/drain, the fresh evidence collector and persisted
+   ordinal fences exist. The next backend seam is the sole baseline/confirm
+   transaction for ordinary resume, including same-activation manual resume.
+   No paused task may become active without verified fresh evidence; receipts
+   alone never lift the pause, and a new generation cannot inherit old facts.
+2. The recovery TUI consumes the stable branch contract; the raw nonce is never
+   a view field and cascade goals stay null. Production evidence wiring and
+   verified runtime capability remain separate from the backend transaction.
 3. Real-host/full-suite/two-axis acceptance stays with the parent; production
    limited/resume remains unavailable until the adapter and fresh permission/
    ask coverage are integrated.
 
 Not implemented/verified: a production verified host observation adapter/runtime
-tuple, same-activation manual resume, UI, real host multiprocess/fault/
-real-host acceptance. No model force/clear-unknown path is
+tuple, same-activation manual resume, real-host multiprocess/fault/
+full recovery acceptance. No model force/clear-unknown path is
 exposed; `resume`/`transfer` remain unavailable.
