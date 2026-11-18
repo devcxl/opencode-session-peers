@@ -45,10 +45,14 @@ const OLD_OWNER = "act-old"
 const NEW_OWNER = "act-new"
 
 function open(clock: { value: number }, path?: string): WatchLedger {
-  const directory = mkdtempSync(join(tmpdir(), "session-peers-delegated-recovery-"))
-  if (path === undefined) scratch.push(directory)
+  let file = path
+  if (file === undefined) {
+    const directory = mkdtempSync(join(tmpdir(), "session-peers-delegated-recovery-"))
+    scratch.push(directory)
+    file = join(directory, "watch-ledger.sqlite3")
+  }
   const opened = openWatchLedger({
-    path: path ?? join(directory, "watch-ledger.sqlite3"),
+    path: file,
     busyTimeoutMs: 2_000,
     openAttempts: 20,
     now: () => clock.value,

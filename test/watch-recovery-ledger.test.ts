@@ -42,10 +42,14 @@ const DIRECTORY = "/tmp/opencode/recovery"
 const SCOPE = "default"
 
 function open(clock: { value: number }, path?: string): WatchLedger {
-  const directory = mkdtempSync(join(tmpdir(), "session-peers-recovery-"))
-  if (path === undefined) scratch.push(directory)
+  let file = path
+  if (file === undefined) {
+    const directory = mkdtempSync(join(tmpdir(), "session-peers-recovery-"))
+    scratch.push(directory)
+    file = join(directory, "watch-ledger.sqlite3")
+  }
   const opened = openWatchLedger({
-    path: path ?? join(directory, "watch-ledger.sqlite3"),
+    path: file,
     busyTimeoutMs: 2_000,
     openAttempts: 20,
     now: () => clock.value,
@@ -746,11 +750,13 @@ describeRecovery("recovery ledger", () => {
       const confirmed = confirm(confirming, task, "limited-correction", prepared.value, clock)
       if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
       expect(confirmed.value.audit.hostFence).toMatchObject({ inboxOrdinal: 8 })
-      const audit = new Database(path)
+      const auditDb = new Database(path)
+      const audit = auditDb
         .query(
           "SELECT host_contract_version, host_boot_id, host_inbox_frontier, host_inbox_ordinal FROM watch_recovery_audit WHERE task_id = ?",
         )
         .get(task.taskID) as Record<string, unknown>
+      auditDb.close()
       expect(audit).toEqual({
         host_contract_version: 1,
         host_boot_id: "boot-1",
