@@ -32,6 +32,7 @@ import { sessionAtLocation } from "./watch/access.ts"
 import { createDelegationAuthority, createScopeFactReader } from "./watch/delegation-authority.ts"
 import { createCorrectionExecutor } from "./watch/executor.ts"
 import { createWatchObserver } from "./watch/observe.ts"
+import { createRecoveryEvidencePort } from "./watch/recovery-evidence-port.ts"
 import { createTaskStopCoordinator, type TaskStopCoordinator } from "./watch/task-stop.ts"
 import { watchRecoveryRpc } from "./watch/recovery-rpc.ts"
 import { createWatchApplication } from "./watch/service.ts"
@@ -77,6 +78,18 @@ export default {
         ? null
         : { directory: host.location.directory, peerScope: scope.scope }
     }
+    const recoveryEvidence = createRecoveryEvidencePort({
+      runtime: host.runtime,
+      source: host.sessionObservation === undefined
+        ? undefined
+        : {
+            observation: host.sessionObservation,
+            permissions: host.permissions,
+            asks: host.storage.asks,
+            replies: host.storage.replies,
+          },
+      now: () => host.scheduler.now(),
+    })
     const watch = config.enabled
       ? createWatchApplication({
           ledgerPath: watchLedgerPath(),
@@ -97,12 +110,12 @@ export default {
               closing: () => watchRef?.isClosing() ?? true,
               now: () => host.scheduler.now(),
             }),
-          // Fresh scope for recovery. No observation adapter is wired: this
-          // build has no verified host runtime tuple, so limited/resume stay
-          // unavailable instead of trusting contractVersion 1 or caller facts.
+          // Observation has a separate, currently empty runtime whitelist.
+          // A present host method or correction tuple does not enable recovery.
           onTaskPaused: (task) => taskStop?.begin(task),
           recoveryPort: () => ({
             scope: recoveryScopeFor,
+            ...(recoveryEvidence === undefined ? {} : { evidence: recoveryEvidence }),
             sessionFacts: async (sessionID) => {
               try {
                 const session = await host.sessions.get(sessionID)
