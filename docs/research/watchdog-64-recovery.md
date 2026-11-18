@@ -366,9 +366,27 @@ compare the persisted fence, including the ordinal.
   Confirm never calls `kick`, `refresh` or `onTaskPaused`, so it creates no
   extra queue; normal sampling/reporting starts the new generation from unknown.
 
-Production still has no verified evidence adapter/tuple, so this transaction is
+Production still has no verified evidence tuple, so this transaction is
 reachable only through the internal service test seam today. Delegated/cascade
 resume and all cascade child resumes remain unsupported.
+
+### Static observation wiring gate
+
+`src/index.ts` now constructs the optional evidence port through
+`createRecoveryEvidencePort`. Its separate `VERIFIED_OBSERVATION_TUPLES` list
+is **empty**: neither stock OpenCode, the correction-only location build nor
+the lifecycle candidate enables production recovery evidence. A present
+`session.observe` method is not runtime protocol proof.
+
+The source-level `recoveryEvidencePortWithVerifiedTuples` factory is for
+isolated tests/candidate harnesses only, matching the correction gate pattern;
+no model tool, RPC, config option or environment variable selects it. It
+requires the exact app/version/platform/architecture and a real observation
+port. Each call invokes the fresh collector rather than caching a baseline.
+Three targeted tests cover the production rejection cases and a candidate
+composition through the actual S1 adapter and S2 collector (four opens/closes
+for two evidence calls, pending permission refused, no prompt/generation/
+interrupt). This does not add a verified tuple or enable production resume.
 
 ## Fresh recovery evidence (S2)
 
@@ -444,6 +462,20 @@ This is a bounded multi-process ledger check, not a real-host recovery,
 power-loss, kill-during-migration or exhaustive concurrency proof. Production
 evidence wiring remains unavailable; runtime whitelists are unchanged. The
 following S3b slice adds the ordinary resume transaction internally.
+
+### Parent-integrated S3b and wiring checkpoint
+
+The parent reviewed the ordinary transaction, executor/service fence changes,
+reported-wait checks, typed RPC tracer and real three-spent-attempt fixture,
+then integrated through `8c67326` with the empty-whitelist wiring in `b7e5d81`.
+Bun 1.4.4 passed **1,054 tests / 0 failures / 5,037 expectations across 91
+files**; typecheck and diff check passed. Existing OpenTUI listener warnings
+and deliberate fail-closed fixture warnings remain.
+
+These are plugin-side and fake-host composition checks, not production
+resume, real-host recovery or independent two-axis review acceptance.
+Delegated/cascade resume and runtime whitelist changes remain out of this
+checkpoint.
 
 ## Tests
 
