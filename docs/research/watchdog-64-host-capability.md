@@ -947,18 +947,50 @@ TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
   bun scripts/research/watchdog-64/run-cascade-probe.ts
 ```
 
-This is an offline checkpoint: the payload and actual-module composition tests
-use the fake host transport. No real W4 run is recorded yet; the parent performs
-it after the independent backend race fix is integrated. A completed run also
-requires every planned coverage claim to be verified; a missing required check
-fails the final `coverage.complete` gate instead of leaving `ok=true`. W4 does
-not claim the real held stop race (the B duty/grant fence is demonstrated
-sequentially), the limited-correction derived-grant revocation, cross-owner
-transfer, grandchild recursion or broader sibling matrices, running-session
-stop, child permission/form pending, production entry/whitelist support or full
-#64 recovery. The two-child A/B matrix is covered, including B staying paused
-while A is re-granted and rebound. The production observation tuple list remains
-empty.
+Offline payload and actual-module composition tests use the fake host
+transport. The parent then integrated the stop-duty race fixes and W4 at
+`bd349e6`, froze all write lanes, and ran the complete suite: **1,115 pass /
+0 fail / 5,709 expectations across 95 files**, with typecheck and diff checks
+clean, before the separate real run below.
+
+### Passing W4 parent-cascade candidate run
+
+- report: `/tmp/opencode/watch64-W4-report.abCl64.json`;
+- scratch: `/tmp/opencode/opencode/watchdog-64-cascade-uv3nkO` (retained);
+- runtime: `cli/2.3.0-watchdog-lifecycle.1/linux/x64`;
+- `ok=true`, exit 0, **165 checks / 0 failed / 7 verified claims**;
+- `coverage.complete=true`, with all three planned phases completed;
+- PID 3978293 / port 35755 stopped after SIGTERM, port closed;
+- live registry digest remained `fe79ebf3151c4a3fdb132d6b3193fca2`.
+
+Two public one-hop children and controlled source grants were created without
+a turn. Child A, child B and parent pauses each produced actual stored, drained,
+closed quiescence without timeout. Parent cascade advanced parent generation
+1→2 and version 2→3 to active; both children stayed paused at generation 1,
+version 3 and zero attempts. Both exact old source IDs were revoked from
+version 1→2, with no active source inherited. The audit bound the same activation
+and recorded the actual parent inbox ordinal 1; the old finalizer refused and
+observer facts were null/unknown.
+
+A separately reviewed generation-2 source grant to A enabled only A's
+child-rebind: A reached generation 2/version 4/active, B stayed generation
+1/version 3/paused, and parent and new A-source safe projections were unchanged.
+A subsequent real pause retry on B produced another actual stop report and
+made the parent's B-source prepare return `E_WATCH_UNSUPPORTED`, without
+challenge or new grant.
+
+The five recovery calls each used two available snapshots for the correct
+target, two permission rounds and two ask rounds. Parent/A/B inboxes were empty,
+delivery count was zero, and nonce literal scans passed for both logs and the
+report. All required claim checks were present; a missing required check would
+fail the final completeness gate rather than leave `ok=true`.
+
+This remains an actual-host/actual-module **private composition** of idle,
+not-started, zero-attempt tasks. W4 does not claim the real held stop race
+(the B duty/grant fence was sequential), limited derived-grant revocation,
+cross-owner transfer, grandchild recursion or broader sibling matrices,
+running-session stop, child permission/form pending, production-entry/tuple
+support or full #64 recovery. Production observation tuples remain empty.
 
 ## Known limits
 

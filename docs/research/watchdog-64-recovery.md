@@ -551,6 +551,17 @@ was still emitted; it is not a real-host acceptance result. W2 separately passed
 178 real-host checks (see the host-capability document). Parent-cascade resume
 was added later by S4b; the production observation tuple list remains empty.
 
+### Parent-integrated S4b / W4 checkpoint
+
+At `bd349e6`, after every write lane was frozen, the parent ran the full suite:
+**1,115 pass / 0 fail / 5,709 expectations across 95 files** (Bun 1.4.4).
+`tsc --noEmit` and `git diff --check` passed. The existing OpenTUI listener
+warning remains. This includes intent/mode binding, repeated-pause duty
+revisions, late foreign unknown-root refusal, pending nonce preservation,
+old-proof rejection, and the W1–W4 offline private compositions. W4 real-host
+execution is a separate acceptance step; no production observation tuple was
+added and #64 is not declared complete.
+
 ## Fresh recovery evidence (S2)
 
 `src/watch/recovery-evidence.ts` is a read-only collector. One call reads a
