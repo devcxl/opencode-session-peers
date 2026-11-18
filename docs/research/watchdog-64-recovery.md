@@ -208,7 +208,13 @@ instead of silently truncating. `confirm` never accepts a child/source list.
 `readWatchRecoveryPayload` rejects an explicit unknown branch, enforces
 branch-specific parent/child/expectedParentVersion fields, and requires derived
 grant id/version/state to be all null or all present. Only an omitted branch
-defaults to legacy ordinary. The entry-registered test drives parent cascade →
+defaults to legacy ordinary. A source-only/limited source echoed in a
+child-rebind challenge keeps its **actual** source mode, not the requested
+child mode. A cascade child's `stopClosedAt: null` means no proof (zero is a
+real epoch), and a redacted child goal is `null`, never a false empty string.
+The service rejects a parent task that is itself a delegated child, while a
+self-enrolled parent may have a real host parent session (no extra root-only
+restriction). The entry-registered test drives parent cascade →
 explicit new parent source → original-child same-task rebind with real ledger,
 and asserts no prompt/generation/interrupt/steer and no raw nonce in view/audit.
 
@@ -299,14 +305,16 @@ Bun 1.4.4, real SQLite:
   attempt/session unresolved; new owner/target/location/scope; limited
   deployment/host continuity/trust/gap/strict-fence/exact-coverage;
   intent/host-fence/terms digest; no force mode.
-- `test/watch-recovery-contract.test.ts`: 5 pass — branch shape, legacy
+- `test/watch-recovery-contract.test.ts`: 6 pass — branch shape, legacy
   ordinary defaults, bounded child/source sets, explicit unknown branch and
   inconsistent parent/child/expectedParentVersion rejection, paired derived
-  grant fields, challenge branch consistency and reader round-trips.
-- `test/watch-recovery-entry.test.ts`: 2 pass — real plugin entry parent
+  grant fields, nullable stop closure/redacted goal, challenge branch
+  consistency and reader round-trips.
+- `test/watch-recovery-entry.test.ts`: 3 pass — real plugin entry parent
   cascade, explicit new parent source, original-child same-task rebind keeps
   identity/budget and paused state; ambiguous branch fields and stale confirm
-  are refused; no model calls or raw nonce leakage.
+  are refused; one-hop/source/closing changes during prepare refuse without a
+  returned challenge; no model calls or raw nonce leakage.
 - `test/watch-recovery-ledger.test.ts`: 12 pass — limited forward keeps task/
   goal/target/session/budget, old grant revoked, new explicit grant, new owner
   reserve allowed and old owner denied; alert revokes grant/no new grant;
@@ -357,6 +365,14 @@ Bun 1.4.4, real SQLite:
    runtime tuple plus snapshot/event cursor with `coverage.inbox='exact'`.
    Only then may a paused task become active, and only after observing a new
    baseline; receipts alone never lift the pause.
+   The same-activation seam needs a task-local fence keyed by taskID + old
+   owner + generation: pause synchronously invalidates that task's observer
+   cache/queued work, writes a single-task stopping barrier, and awaits only
+   that task's real samples/service operations. It must not await a global
+   consumer, call global `beginClosing`, or dispose the application. Post-await
+   binding/task-fence is rechecked; unknown/pending/timeout writes no proof; a
+   late outcome is still recorded; a new generation starts from a cleared
+   baseline and never reuses paused session facts.
 2. UI/panel work can consume the stable branch contract; the raw nonce is never
    a view field and cascade goals stay null. Remaining backend follow-ups are
    the same-activation manual resume and the verified host adapter.
