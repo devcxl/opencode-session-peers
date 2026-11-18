@@ -24,7 +24,12 @@ import type { SessionObservationEvidence, SessionObservationPort } from "../../.
 import type { PermissionLookup } from "../../../../src/host/permission.ts"
 import type { RecordStore } from "../../../../src/host/storage.ts"
 import { watchLedgerPath } from "../../../../src/host/watch.ts"
+import { watchDelegationRpc, watchDelegationViewRpc } from "../../../../src/actions/watch-delegation-rpc.ts"
 import { sessionAtLocation } from "../../../../src/watch/access.ts"
+import type {
+  WatchDelegationGrantPayload,
+  WatchDelegationViewPayload,
+} from "../../../../src/watch/delegation-contract.ts"
 import { createDelegationAuthority, createScopeFactReader } from "../../../../src/watch/delegation-authority.ts"
 import { createCorrectionExecutor } from "../../../../src/watch/executor.ts"
 import { createWatchObserver } from "../../../../src/watch/observe.ts"
@@ -114,8 +119,17 @@ interface SafeRecovery {
     readonly mode: string
     readonly resultingWatchState: string | null
     readonly expectedTaskVersion: number
+    readonly expectedParentVersion: number | null
     readonly oldOwnerActivation: string
     readonly oldGeneration: number
+    readonly parentTaskID: string | null
+    readonly childTaskID: string | null
+    readonly sourceGrants: readonly {
+      readonly grantID: string
+      readonly version: number
+      readonly targetSessionID: string
+      readonly mode: string
+    }[]
   } | null
   readonly missingEvidence: string | null
   readonly failure: { readonly code: string; readonly reason: string } | null
@@ -301,8 +315,17 @@ function safeRecovery(payload: WatchRecoveryPayload, operation: string): SafeRec
             mode: review.mode,
             resultingWatchState: review.resultingWatchState,
             expectedTaskVersion: review.expectedTaskVersion,
+            expectedParentVersion: review.expectedParentVersion,
             oldOwnerActivation: review.oldOwnerActivation,
             oldGeneration: review.oldGeneration,
+            parentTaskID: review.parentTaskID,
+            childTaskID: review.childTaskID,
+            sourceGrants: review.sourceGrants.map((grant) => ({
+              grantID: grant.grantID,
+              version: grant.version,
+              targetSessionID: grant.targetSessionID,
+              mode: grant.mode,
+            })),
           },
     missingEvidence: payload.missingEvidence,
     failure: payload.failure === null ? null : { code: payload.failure.code, reason: payload.failure.reason },
@@ -349,6 +372,238 @@ function readPendingReview(path: string, taskID: string): PendingReviewRead {
     }
   } catch {
     return { available: false, pendingReview: false, expiresAt: null, ownerActivation: null }
+  } finally {
+    try {
+      database?.close()
+    } catch {
+      // Inspection evidence must never fail the host action.
+    }
+  }
+}
+
+interface SafeDelegationGrant {
+  readonly grantID: string
+  readonly parentTaskID: string
+  readonly parentSessionID: string
+  readonly mode: string
+  readonly state: string
+  readonly version: number
+  readonly generation: number
+  readonly targetSessionID: string
+  readonly scopeDirectory: string
+  readonly scopePeerScope: string
+  readonly deployment: string | null
+  readonly grantedAt: number
+  readonly revokedAt: number | null
+}
+
+interface SafeDelegationChild {
+  readonly taskID: string
+  readonly parentTaskID: string
+  readonly parentSessionID: string
+  readonly targetSessionID: string
+  readonly authorized: boolean
+  readonly authorization: {
+    readonly allowed: boolean
+    readonly reason: string | null
+    readonly grantID: string | null
+    readonly grantVersion: number | null
+    readonly mode: string | null
+    readonly scopeDirectory: string | null
+    readonly scopePeerScope: string | null
+    readonly scopeSource: string
+    readonly checkedAt: number
+  }
+  readonly task: SafeTask | null
+}
+
+interface SafeDelegationView {
+  readonly ok: boolean
+  readonly parentTaskID: string
+  readonly parentSessionID: string
+  readonly grants: readonly SafeDelegationGrant[]
+  readonly children: readonly SafeDelegationChild[]
+  readonly failure: { readonly code: string; readonly reason: string } | null
+}
+
+function safeDelegationGrant(
+  grant: NonNullable<WatchDelegationGrantPayload["grant"]>,
+): SafeDelegationGrant {
+  return {
+    grantID: grant.grantID,
+    parentTaskID: grant.parentTaskID,
+    parentSessionID: grant.parentSessionID,
+    mode: grant.mode,
+    state: grant.state,
+    version: grant.version,
+    generation: grant.generation,
+    targetSessionID: grant.targetSessionID,
+    scopeDirectory: grant.scopeDirectory,
+    scopePeerScope: grant.scopePeerScope,
+    deployment: grant.deployment,
+    grantedAt: grant.grantedAt,
+    revokedAt: grant.revokedAt,
+  }
+}
+
+function safeDelegationView(view: WatchDelegationViewPayload): SafeDelegationView {
+  return {
+    ok: view.ok,
+    parentTaskID: view.parentTaskID,
+    parentSessionID: view.parentSessionID,
+    grants: view.grants.map(safeDelegationGrant),
+    children: view.children.map((child) => ({
+      taskID: child.taskID,
+      parentTaskID: child.parentTaskID,
+      parentSessionID: child.parentSessionID,
+      targetSessionID: child.targetSessionID,
+      authorized: child.authorized,
+      authorization: {
+        allowed: child.authorization.allowed,
+        reason: child.authorization.reason,
+        grantID: child.authorization.grantID,
+        grantVersion: child.authorization.grantVersion,
+        mode: child.authorization.mode,
+        scopeDirectory: child.authorization.scopeDirectory,
+        scopePeerScope: child.authorization.scopePeerScope,
+        scopeSource: child.authorization.scopeSource,
+        checkedAt: child.authorization.checkedAt,
+      },
+      task: safeTask(child.task),
+    })),
+    failure: view.failure === null ? null : { code: view.failure.code, reason: view.failure.reason },
+  }
+}
+
+interface PendingDelegatedReview {
+  readonly available: boolean
+  readonly pendingReview: boolean
+  readonly expiresAt: number | null
+  readonly ownerActivation: string | null
+  readonly parentTaskID: string | null
+  readonly childTaskID: string | null
+  readonly sourceGrantID: string | null
+  readonly sourceGrantVersion: number | null
+  readonly sourceGrantMode: string | null
+  readonly intent: string | null
+  readonly hostInboxOrdinal: number | null
+  readonly hostRevision: number | null
+}
+
+const emptyDelegatedReview = (available: boolean): PendingDelegatedReview => ({
+  available,
+  pendingReview: false,
+  expiresAt: null,
+  ownerActivation: null,
+  parentTaskID: null,
+  childTaskID: null,
+  sourceGrantID: null,
+  sourceGrantVersion: null,
+  sourceGrantMode: null,
+  intent: null,
+  hostInboxOrdinal: null,
+  hostRevision: null,
+})
+
+const safeString = (value: unknown): string | null =>
+  typeof value === "string" && value.length > 0 ? value : null
+const safeInteger = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) ? value : null
+
+/**
+ * Read-only view of an unconsumed delegated child-rebind challenge.
+ * The nonce, terms and raw rows never leave this query.
+ */
+function readPendingDelegatedReview(path: string, taskID: string): PendingDelegatedReview {
+  let database: Database | undefined
+  try {
+    database = new Database(path, { readonly: true })
+    database.run("PRAGMA busy_timeout = 500")
+    const row = database
+      .query(
+        `SELECT expires_at, new_owner_activation, parent_task_id, task_id,
+                source_grant_id, source_grant_version, source_grant_mode, intent,
+                host_inbox_ordinal, host_revision
+         FROM watch_delegated_recovery_challenges
+         WHERE task_id = ? AND consumed_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1`,
+      )
+      .get(taskID) as Record<string, unknown> | null
+    if (row === null) return emptyDelegatedReview(true)
+    return {
+      available: true,
+      pendingReview: true,
+      expiresAt: safeInteger(row["expires_at"]),
+      ownerActivation: safeString(row["new_owner_activation"]),
+      parentTaskID: safeString(row["parent_task_id"]),
+      childTaskID: safeString(row["task_id"]),
+      sourceGrantID: safeString(row["source_grant_id"]),
+      sourceGrantVersion: safeInteger(row["source_grant_version"]),
+      sourceGrantMode: safeString(row["source_grant_mode"]),
+      intent: safeString(row["intent"]),
+      hostInboxOrdinal: safeInteger(row["host_inbox_ordinal"]),
+      hostRevision: safeInteger(row["host_revision"]),
+    }
+  } catch {
+    return emptyDelegatedReview(false)
+  } finally {
+    try {
+      database?.close()
+    } catch {
+      // Inspection evidence must never fail the host action.
+    }
+  }
+}
+
+interface ChildBindingRead {
+  readonly available: boolean
+  readonly watchState: string | null
+  readonly taskState: string | null
+  readonly version: number | null
+  readonly generation: number | null
+  readonly attemptsUsed: number | null
+}
+
+/** The child task's own ledger row, safe metadata only; no goal, report or audit text. */
+function readChildBinding(path: string, taskID: string): ChildBindingRead {
+  let database: Database | undefined
+  try {
+    database = new Database(path, { readonly: true })
+    database.run("PRAGMA busy_timeout = 500")
+    const row = database
+      .query(
+        `SELECT watch_state, task_state, version, generation, attempts_used
+         FROM watch_tasks WHERE task_id = ?`,
+      )
+      .get(taskID) as Record<string, unknown> | null
+    if (row === null) {
+      return {
+        available: false,
+        watchState: null,
+        taskState: null,
+        version: null,
+        generation: null,
+        attemptsUsed: null,
+      }
+    }
+    return {
+      available: true,
+      watchState: safeString(row["watch_state"]),
+      taskState: safeString(row["task_state"]),
+      version: safeInteger(row["version"]),
+      generation: safeInteger(row["generation"]),
+      attemptsUsed: safeInteger(row["attempts_used"]),
+    }
+  } catch {
+    return {
+      available: false,
+      watchState: null,
+      taskState: null,
+      version: null,
+      generation: null,
+      attemptsUsed: null,
+    }
   } finally {
     try {
       database?.close()
@@ -413,8 +668,12 @@ const WATCH_DEFINITION = {
     enroll: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     pauseAndAwait: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     recovery: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    delegation: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    delegate: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    childRecovery: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     show: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     inspect: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    inspectChild: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     diagnostics: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
   },
   events: {},
@@ -903,6 +1162,344 @@ export async function setupWatchProbe(
                     ownerActivation: pending.ownerActivation,
                   }
                 : null,
+          }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
+      async delegation(input: unknown) {
+        try {
+          if (!isRecord(input)) throw new InputError("input must be an object")
+          const operation = requiredLiteral(input, "operation", ["view", "prepare", "confirm", "revoke"] as const)
+          const allowed =
+            operation === "view"
+              ? ["operation", "sessionID", "parentTaskID"]
+              : operation === "revoke"
+                ? ["operation", "sessionID", "parentTaskID", "expectedVersion", "targetSessionID"]
+                : [
+                    "operation",
+                    "sessionID",
+                    "parentTaskID",
+                    "expectedVersion",
+                    "targetSessionID",
+                    "mode",
+                    "deployment",
+                    ...(operation === "confirm"
+                      ? ["challenge", "generation", "termsDigest", "scopeDirectory", "scopePeerScope"]
+                      : []),
+                  ]
+          inputRecord(input, allowed)
+          const sessionID = requiredString(input, "sessionID")
+          const parentTaskID = requiredString(input, "parentTaskID")
+          const deps = {
+            enabled: true,
+            watch,
+            sessions: host.sessions,
+            directory: host.location.directory,
+          }
+          if (operation === "view") {
+            const view = await watchDelegationViewRpc(deps, { sessionID, parentTaskID })
+            log({
+              kind: "watch-op",
+              op: "delegation-view",
+              ok: view.ok,
+              parentTaskID,
+              failureCode: view.failure?.code ?? null,
+            })
+            return {
+              ok: true,
+              operation,
+              delegationOk: view.ok,
+              view: safeDelegationView(view),
+              challenge: null,
+              grant: null,
+              task: null,
+              failure:
+                view.failure === null ? null : { code: view.failure.code, reason: view.failure.reason },
+            }
+          }
+          const expectedVersion = requiredPositive(input, "expectedVersion")
+          const targetSessionID = requiredString(input, "targetSessionID")
+          const request: Record<string, unknown> = {
+            operation,
+            sessionID,
+            parentTaskID,
+            expectedVersion,
+            targetSessionID,
+          }
+          if (operation !== "revoke") {
+            request["mode"] = requiredLiteral(input, "mode", ["alert", "limited-correction"] as const)
+            const deployment = optionalString(input, "deployment")
+            if (deployment !== undefined) request["deployment"] = deployment
+          }
+          if (operation === "confirm") {
+            request["challenge"] = requiredString(input, "challenge")
+            request["generation"] = requiredPositive(input, "generation")
+            request["termsDigest"] = requiredString(input, "termsDigest")
+            request["scopeDirectory"] = requiredString(input, "scopeDirectory")
+            request["scopePeerScope"] = requiredString(input, "scopePeerScope")
+          }
+          const payload = await watchDelegationRpc(deps, request)
+          log({
+            kind: "watch-op",
+            op: `delegation-${operation}`,
+            ok: payload.ok,
+            parentTaskID,
+            failureCode: payload.failure?.code ?? null,
+            challenge: operation === "prepare" && payload.challenge !== null,
+          })
+          return {
+            ok: true,
+            operation,
+            delegationOk: payload.ok,
+            view: null,
+            challenge: operation === "prepare" && payload.challenge !== null ? payload.challenge : null,
+            grant: payload.grant === null ? null : safeDelegationGrant(payload.grant),
+            task: safeTask(payload.task),
+            failure:
+              payload.failure === null
+                ? null
+                : { code: payload.failure.code, reason: payload.failure.reason },
+            review: {
+              deploymentRequired: payload.review.deploymentRequired,
+              derivesCorrectionGrant: payload.review.derivesCorrectionGrant,
+            },
+          }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
+      async delegate(input: unknown) {
+        try {
+          const source = inputRecord(input, [
+            "callerSessionID",
+            "parentTaskID",
+            "targetSessionID",
+            "requestID",
+            "goal",
+            "mode",
+            "expectedVersion",
+          ])
+          const mode = optionalString(source, "mode")
+          const outcome = await watch.delegate({
+            callerSessionID: requiredString(source, "callerSessionID"),
+            parentTaskID: requiredString(source, "parentTaskID"),
+            targetSessionID: requiredString(source, "targetSessionID"),
+            requestID: requiredString(source, "requestID"),
+            goal: requiredString(source, "goal"),
+            ...(mode === undefined ? {} : { mode }),
+            expectedVersion: requiredPositive(source, "expectedVersion"),
+          })
+          log({
+            kind: "watch-op",
+            op: "delegate",
+            ok: outcome.ok,
+            taskID: outcome.task?.taskID ?? null,
+            failureCode: outcome.failure?.code ?? null,
+          })
+          return { ok: true, outcome: safeOutcome(outcome) }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
+      async childRecovery(input: unknown) {
+        try {
+          const source = inputRecord(input, [
+            "operation",
+            "sessionID",
+            "parentTaskID",
+            "childTaskID",
+            "mode",
+            "intent",
+            "expectedVersion",
+            "expectedParentVersion",
+            "challenge",
+            "termsDigest",
+          ])
+          const operation = requiredLiteral(source, "operation", ["view", "prepare", "confirm"] as const)
+          const sessionID = requiredString(source, "sessionID")
+          const parentTaskID = requiredString(source, "parentTaskID")
+          const childTaskID = requiredString(source, "childTaskID")
+          const mode = requiredLiteral(source, "mode", ["alert", "limited-correction"] as const) as WatchModeValue
+          const intent = requiredLiteral(source, "intent", [
+            "transfer-only",
+            "resume-monitoring",
+          ] as const) as RecoveryIntentValue
+          const expectedVersion = optionalPositive(source, "expectedVersion")
+          const expectedParentVersion = optionalPositive(source, "expectedParentVersion")
+          const challenge = optionalString(source, "challenge")
+          const termsDigest = optionalString(source, "termsDigest")
+          if (operation !== "view" && expectedVersion === undefined) {
+            return { ok: false, reason: "invalid-input" }
+          }
+          if (operation !== "view" && expectedParentVersion === undefined) {
+            return { ok: false, reason: "invalid-input" }
+          }
+          if (operation === "confirm" && (challenge === undefined || termsDigest === undefined)) {
+            return { ok: false, reason: "invalid-input" }
+          }
+          const request: Record<string, unknown> = {
+            operation,
+            branch: "child-rebind",
+            sessionID,
+            parentTaskID,
+            childTaskID,
+            mode,
+            intent,
+            ...(expectedVersion === undefined ? {} : { expectedVersion }),
+            ...(expectedParentVersion === undefined ? {} : { expectedParentVersion }),
+            ...(challenge === undefined ? {} : { challenge }),
+            ...(termsDigest === undefined ? {} : { termsDigest }),
+          }
+
+          const beforeView =
+            operation === "confirm"
+              ? await watch.delegationView({ sessionID, parentTaskID })
+              : null
+          const beforeTask =
+            beforeView === null
+              ? null
+              : (beforeView.children.find((child) => child.taskID === childTaskID)?.task ?? null)
+          const beforeObservation =
+            operation === "confirm" && observer !== undefined ? observer.observationFor(childTaskID) : null
+          const beforeReads = observationReads
+          const beforeCounts = {
+            snapshots: snapshotReads,
+            permissions: permissionReads,
+            asks: askReads,
+            replies: replyReads,
+          }
+          const portAvailable = evidencePortAvailable()
+          lastEvidence = null
+          currentSnapshots = []
+          let payload: WatchRecoveryPayload | undefined
+          let snapshots: readonly SafeSnapshotSummary[] = []
+          try {
+            payload = await watchRecoveryRpc(
+              {
+                enabled: true,
+                watch,
+                sessions: host.sessions,
+                directory: host.location.directory,
+                scopeFor: recoveryScopeFor,
+              },
+              request,
+            )
+          } finally {
+            snapshots = currentSnapshots
+            currentSnapshots = null
+          }
+          if (payload === undefined) throw new Error("the child recovery call returned no payload")
+          const afterObservation =
+            operation === "confirm" && observer !== undefined ? observer.observationFor(childTaskID) : null
+          const reads = {
+            snapshots: snapshotReads - beforeCounts.snapshots,
+            permissions: permissionReads - beforeCounts.permissions,
+            asks: askReads - beforeCounts.asks,
+            replies: replyReads - beforeCounts.replies,
+          }
+          let oldFinalizer: { readonly quiesced: boolean; readonly reason: string | null } | null = null
+          if (
+            operation === "confirm" &&
+            payload.ok &&
+            beforeTask !== null &&
+            beforeTask.ownership === "this-instance" &&
+            executor !== undefined
+          ) {
+            oldFinalizer = await executor.finalizeTaskQuiescence({
+              taskID: childTaskID,
+              ownerActivation: activationID,
+              generation: beforeTask.generation,
+              drained: true,
+              timedOut: false,
+            })
+          }
+          const evidenceNow = lastCollected()
+          const evidenceMissing = evidenceNow?.kind === "missing" ? evidenceNow.reason : null
+          log({
+            kind: "watch-op",
+            op: `child-recovery-${operation}`,
+            ok: payload.ok,
+            taskID: childTaskID,
+            failureCode: payload.failure?.code ?? null,
+            missingReason: payload.missingEvidence ?? evidenceMissing,
+            evidenceMissing,
+            portAvailable,
+            snapshotsRead: reads.snapshots,
+            assistantReads: observationReads - beforeReads,
+            challenge: operation === "prepare" && payload.challenge !== null,
+            oldFinalizerQuiesced: oldFinalizer?.quiesced ?? null,
+          })
+          return {
+            ok: true,
+            operation,
+            payload: safeRecovery(payload, operation),
+            challenge: operation === "prepare" ? (payload.challenge?.challenge ?? null) : null,
+            termsDigest: operation === "prepare" ? (payload.challenge?.termsDigest ?? null) : null,
+            evidence: safeEvidence(evidenceNow),
+            evidenceMissing,
+            portAvailable,
+            snapshots,
+            reads,
+            observerBefore: safeObservation(beforeObservation),
+            observerAfter: safeObservation(afterObservation),
+            observationReads: observationReads - beforeReads,
+            oldTask: safeTask(beforeTask),
+            oldFinalizer,
+          }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
+      async inspectChild(input: unknown) {
+        try {
+          const source = inputRecord(input, ["sessionID", "parentTaskID", "childTaskID"])
+          const sessionID = requiredString(source, "sessionID")
+          const parentTaskID = requiredString(source, "parentTaskID")
+          const childTaskID = requiredString(source, "childTaskID")
+          const view = await watch.delegationView({ sessionID, parentTaskID })
+          const child = view.children.find((entry) => entry.taskID === childTaskID)?.task ?? null
+          const pending = readPendingDelegatedReview(ledgerPath, childTaskID)
+          const binding = readChildBinding(ledgerPath, childTaskID)
+          const pendingReview = pending.available ? pending.pendingReview : null
+          const ownerMatches =
+            pending.available && pending.ownerActivation !== null
+              ? pending.ownerActivation === activationID
+              : null
+          log({
+            kind: "watch-op",
+            op: "inspect-child",
+            ok: view.ok,
+            taskID: childTaskID,
+            pendingReview,
+          })
+          return {
+            ok: true,
+            view: safeDelegationView(view),
+            child: safeTask(child),
+            binding,
+            inspection: {
+              available: pending.available,
+              pendingReview,
+              expiresAt: pending.expiresAt,
+              ownerMatches,
+              parentTaskID: pending.parentTaskID,
+              childTaskID: pending.childTaskID,
+              sourceGrantID: pending.sourceGrantID,
+              sourceGrantVersion: pending.sourceGrantVersion,
+              sourceGrantMode: pending.sourceGrantMode,
+              intent: pending.intent,
+              hostInboxOrdinal: pending.hostInboxOrdinal,
+              hostRevision: pending.hostRevision,
+            },
           }
         } catch (error) {
           if (error instanceof InputError) return { ok: false, reason: "invalid-input" }

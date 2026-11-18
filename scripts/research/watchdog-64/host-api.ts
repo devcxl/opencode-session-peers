@@ -46,6 +46,29 @@ export interface InboxItem {
 export interface SessionRef {
   readonly id: string
   readonly directory: string
+  /** The host's direct-parent fact, absent for a root session. */
+  readonly parentID: string | null
+}
+
+export interface SessionCreateInput {
+  /** Required for a root session; ignored by the host when parentID is set. */
+  readonly directory?: string
+  readonly title: string
+  /** Creates a linked one-hop child at the parent's location. */
+  readonly parentID?: string
+}
+
+/**
+ * The frozen public create payload. A parentID derives the location from the
+ * parent; the host rejects a parentID that does not exist.
+ */
+export function sessionCreatePayload(input: SessionCreateInput): Record<string, unknown> {
+  return {
+    title: input.title,
+    ...(input.parentID === undefined
+      ? { location: { directory: input.directory } }
+      : { parentID: input.parentID }),
+  }
 }
 
 /** The normal move-control DTO: a destination only, never a prompt or delivery override. */
@@ -168,7 +191,7 @@ export function formReplyPath(sessionID: string, formID: string): string {
 }
 
 export interface HostApi {
-  createSession(input: { directory: string; title: string }): Promise<SessionRef>
+  createSession(input: SessionCreateInput): Promise<SessionRef>
   getSession(id: string): Promise<SessionRef>
   prompt(input: {
     sessionID: string
@@ -251,8 +274,8 @@ export function createHostApi(baseUrl: string, password: string, fetchImpl: type
       const data = recordAt(
         dataAt(
           await request("POST", "/api/session", {
-            body: { location: { directory: input.directory }, title: input.title },
-            directory: input.directory,
+            body: sessionCreatePayload(input),
+            ...(input.directory === undefined ? {} : { directory: input.directory }),
           }),
         ),
         "session",
@@ -260,6 +283,7 @@ export function createHostApi(baseUrl: string, password: string, fetchImpl: type
       return {
         id: stringAt(data["id"], "session.id"),
         directory: stringAt(recordAt(data["location"], "session.location")["directory"], "session.location.directory"),
+        parentID: typeof data["parentID"] === "string" && data["parentID"].length > 0 ? data["parentID"] : null,
       }
     },
 
@@ -268,6 +292,7 @@ export function createHostApi(baseUrl: string, password: string, fetchImpl: type
       return {
         id: stringAt(data["id"], "session.id"),
         directory: stringAt(recordAt(data["location"], "session.location")["directory"], "session.location.directory"),
+        parentID: typeof data["parentID"] === "string" && data["parentID"].length > 0 ? data["parentID"] : null,
       }
     },
 

@@ -76,6 +76,94 @@ export function captureInspection(value: unknown): SafeInspection {
   }
 }
 
+export interface SafeChildBinding {
+  readonly available: boolean
+  readonly watchState: string | null
+  readonly taskState: string | null
+  readonly version: number | null
+  readonly generation: number | null
+  readonly attemptsUsed: number | null
+}
+
+export interface SafeChildInspection {
+  readonly available: boolean
+  readonly pendingReview: boolean | null
+  readonly ownerMatches: boolean | null
+  readonly parentTaskID: string | null
+  readonly childTaskID: string | null
+  readonly sourceGrantID: string | null
+  readonly sourceGrantVersion: number | null
+  readonly sourceGrantMode: string | null
+  readonly intent: string | null
+  readonly hostInboxOrdinal: number | null
+  readonly hostRevision: number | null
+  readonly child: SafeWaitTask | null
+  readonly binding: SafeChildBinding
+}
+
+const safeString = (value: unknown): string | null =>
+  typeof value === "string" && value.length > 0 ? value : null
+const safeInteger = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) ? value : null
+const safeBool = (value: unknown): boolean | null => (typeof value === "boolean" ? value : null)
+
+/** The inspectChild response, narrowed; an unavailable read stays unknown. */
+export function captureChildInspection(value: unknown): SafeChildInspection {
+  if (!isRecord(value)) {
+    return {
+      available: false,
+      pendingReview: null,
+      ownerMatches: null,
+      parentTaskID: null,
+      childTaskID: null,
+      sourceGrantID: null,
+      sourceGrantVersion: null,
+      sourceGrantMode: null,
+      intent: null,
+      hostInboxOrdinal: null,
+      hostRevision: null,
+      child: null,
+      binding: {
+        available: false,
+        watchState: null,
+        taskState: null,
+        version: null,
+        generation: null,
+        attemptsUsed: null,
+      },
+    }
+  }
+  const inspection = isRecord(field(value, "inspection"))
+    ? (field(value, "inspection") as Record<string, unknown>)
+    : null
+  const available = inspection !== null && field(inspection, "available") === true
+  const binding = isRecord(field(value, "binding"))
+    ? (field(value, "binding") as Record<string, unknown>)
+    : null
+  return {
+    available,
+    pendingReview: available ? field(inspection, "pendingReview") === true : null,
+    ownerMatches: available ? safeBool(field(inspection, "ownerMatches")) : null,
+    parentTaskID: available ? safeString(field(inspection, "parentTaskID")) : null,
+    childTaskID: available ? safeString(field(inspection, "childTaskID")) : null,
+    sourceGrantID: available ? safeString(field(inspection, "sourceGrantID")) : null,
+    sourceGrantVersion: available ? safeInteger(field(inspection, "sourceGrantVersion")) : null,
+    sourceGrantMode: available ? safeString(field(inspection, "sourceGrantMode")) : null,
+    intent: available ? safeString(field(inspection, "intent")) : null,
+    hostInboxOrdinal: available ? safeInteger(field(inspection, "hostInboxOrdinal")) : null,
+    hostRevision: available ? safeInteger(field(inspection, "hostRevision")) : null,
+    child: captureWaitTask(field(value, "child")),
+    binding: {
+      available: binding !== null && field(binding, "available") === true,
+      watchState: binding === null ? null : safeString(field(binding, "watchState")),
+      taskState: binding === null ? null : safeString(field(binding, "taskState")),
+      version: binding === null ? null : safeInteger(field(binding, "version")),
+      generation: binding === null ? null : safeInteger(field(binding, "generation")),
+      attemptsUsed: binding === null ? null : safeInteger(field(binding, "attemptsUsed")),
+    },
+  }
+}
+
 export type RecoveryAttemptDecision = "succeeded" | "retry" | "failed"
 
 /**

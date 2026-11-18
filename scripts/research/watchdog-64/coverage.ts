@@ -7,7 +7,7 @@
  * failure from looking like the full core run passed.
  */
 
-export type CoverageGroup = "core" | "journal" | "typed" | "watch" | "wait" | "restart" | "isolation"
+export type CoverageGroup = "core" | "journal" | "typed" | "watch" | "wait" | "child" | "restart" | "isolation"
 
 export interface CheckOutcome {
   readonly name: string

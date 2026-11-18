@@ -471,6 +471,11 @@ no host database write or plugin-storage mutation creates a wait:
   (`packages/protocol/src/groups/session.ts:740-754`, handler
   `packages/server/src/handlers/session.ts:650-669`); list/get/reply/cancel are
   `:725-738`/`:756-769`/`:771-786`/`:787-801` and handler `:643-700`.
+- session child: `POST /api/session` accepts `parentID`
+  (`packages/protocol/src/groups/session.ts:165-190`, handler
+  `packages/server/src/handlers/session.ts:110-120`); the child inherits the
+  parent's location and the public session info includes `parentID`. A missing
+  parent is refused; no prompt or model turn is involved.
 - session-peers ask/reply are plugin storage/actions, not host API
   (`src/host/storage.ts:45-50`, `src/actions/ask.ts:44`,
   `src/actions/reply.ts:41`); the model-facing tool path is not a public
@@ -736,6 +741,76 @@ cover running-session stop, peer ask/reply actions, the full field-type matrix,
 permission `save`/`always`, scope/boot negatives, retry/execution/blocked-init/
 subscriber counts or production support. Production observation whitelist
 remains empty.
+
+## W3 private child delegation probe
+
+`scripts/research/watchdog-64/run-child-probe.ts` is a separate opt-in W3
+runner. It uses the actual frozen host and the actual watch modules through the
+private plugin, with only the source literal
+`cli/2.3.0-watchdog-lifecycle.1/linux/x64` as the candidate identity. It never
+prompts, generates, interrupts, steers or starts a model turn.
+
+The runner:
+
+1. creates a root parent session and enrolls an ordinary self-target alert task
+   (the parent stays active; it is never paused or regenerated);
+2. creates a real one-hop child with `POST /api/session { parentID }` and reads
+   the child's `parentID` back from the public session info;
+3. calls the actual `watchDelegationRpc` for a controlled source grant
+   (prepare → confirm), keeping the nonce only in harness memory;
+4. enrolls the child through the actual `watch.delegate`; delegation does not
+   wake or prompt the child;
+5. pauses the child task through the actual control path and requires the actual
+   `TaskStopReport` to be stored, drained, not timed out and quiesced;
+6. calls the actual `watchRecoveryRpc` with branch `child-rebind`, caller
+   parent, parentTaskID/childTaskID and `expectedParentVersion`, using the
+   candidate S2 fresh collector and the same-owner paused alert
+   `resume-monitoring` intent;
+7. prepares and confirms the child rebind, then checks the child's new active
+   generation exactly +1 and version exactly +1, zero attempts, the old
+   finalizer refusal, observer null/unknown, the parent task and source grant
+   unchanged, one child in the parent view, zero delivery sends and empty
+   parent/child inbox items.
+
+The private RPC adds strict `delegation` (view/prepare/confirm/revoke),
+`delegate`, `childRecovery` and `inspectChild` methods. They call the actual
+`watchDelegationRpc`/`watchDelegationViewRpc`, `watch.delegate` and
+`watchRecoveryRpc`; the caller identity and parent/child IDs come from the RPC
+input but every authority/gate check is the actual service/ledger check. The
+delegation and child-recovery previews return a nonce only from prepare; view
+and confirm return null. The private `show`/`inspect` path is not used to read a
+delegated child, because the actual view redacts it for the parent.
+
+`inspectChild` opens its own short-lived read-only SQLite connections to the
+watch ledger (500 ms busy timeout, closed in `finally`). It reads the
+unconsumed `watch_delegated_recovery_challenges` row and the child task's
+`watch_state/task_state/version/generation/attempts_used`, plus the actual
+delegation view. It returns parent/source/child bindings, intent and the stored
+host ordinal/revision; never the nonce, terms, goal or raw rows. An unavailable
+read leaves `pendingReview` null, not false. The child task itself is read from
+the authorized delegation view, not from `show`.
+
+Every child-recovery call is pinned to two available snapshots, two permission
+rounds and two ask rounds; the runner records the actual revision/ordinal and
+inbox counts and fails on unknown or missing snapshots instead of treating them
+as empty. Every delegation and child-recovery prepare nonce is kept in an
+in-memory set and scanned literally in the probe log, server log and serialized
+report; accidental report output is redacted and marked failed. Task pause uses
+the actual closed/drained/timeout facts; unknown cannot become quiesced.
+
+Run only after parent authorization:
+
+```sh
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
+  bun scripts/research/watchdog-64/run-child-probe.ts
+```
+
+This is an offline checkpoint: the payload and actual-module composition tests
+use the fake host transport. No real W3 run is recorded yet; the parent performs
+it. W3 does not cover parent cascade/S4b, limited correction, cross-owner
+transfer, sibling child matrices, a running child stop, permission/form pending
+on the child, or production entry/whitelist support. The production observation
+tuple list remains empty.
 
 ## Known limits
 
