@@ -30,8 +30,12 @@ import {
 } from "../watch/delegation-recovery.ts"
 import { colourFor, tableStyle } from "./table.ts"
 import {
+  childRow,
+  sourceGrantRow,
   watchRecoveryContent,
   type RecoveryPaneState,
+  RECOVERY_CASCADE_COLUMNS,
+  RECOVERY_SOURCE_GRANT_COLUMNS,
 } from "./watch-recovery.ts"
 import type { PreparedRecoveryChallengeSafeView } from "./watch-recovery-flow.ts"
 import { formatWatchTime } from "./watch-format.ts"
@@ -66,6 +70,7 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
   const [intent, setIntent] = createSignal<RecoveryIntent>(props.initialIntent ?? "transfer-only")
   const [preparedView, setPreparedView] = createSignal<PreparedRecoveryChallengeSafeView | undefined>()
   const [busy, setBusy] = createSignal(false)
+  const [tableTab, setTableTab] = createSignal<"children" | "sources">("children")
   const [childPage, setChildPage] = createSignal(0)
   const [sourcePage, setSourcePage] = createSignal(0)
 
@@ -129,8 +134,44 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
     return rows.slice(start, start + size)
   })
 
+  const frozenChildren = createMemo(() => preparedView()?.children ?? [])
+  const frozenSources = createMemo(() => preparedView()?.sourceGrants ?? [])
+
+  const totalFrozenChildPages = createMemo(() =>
+    Math.max(1, Math.ceil(frozenChildren().length / pageSize())),
+  )
+  const totalFrozenSourcePages = createMemo(() =>
+    Math.max(1, Math.ceil(frozenSources().length / pageSize())),
+  )
+
+  const pagedFrozenChildRows = createMemo(() => {
+    const rows = frozenChildren().map((c) => childRow(c))
+    const size = pageSize()
+    const start = childPage() * size
+    return rows.slice(start, start + size)
+  })
+
+  const pagedFrozenSourceRows = createMemo(() => {
+    const rows = frozenSources().map((g) => sourceGrantRow(g))
+    const size = pageSize()
+    const start = sourcePage() * size
+    return rows.slice(start, start + size)
+  })
+
   const canPrepare = createMemo(() => {
-    return !content().unavailable && content().missingEvidence === null
+    const s = props.state()
+    if (s.kind !== "payload") return false
+    const p = s.payload
+    if (!p.ok || p.failure !== null || p.missingEvidence !== null) return false
+    const r = p.review
+    if (r === null) return false
+    if (r.branch !== branch()) return false
+    if (r.mode !== mode()) return false
+    if (r.intent !== intent()) return false
+    if (branch() === "ordinary" && !props.taskID) return false
+    if (branch() === "parent-cascade" && !props.parentTaskID && !props.taskID) return false
+    if (branch() === "child-rebind" && (!props.parentTaskID || !props.childTaskID)) return false
+    return true
   })
 
   const actPrepare = async (): Promise<void> => {
@@ -184,6 +225,12 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
         setStage("review")
         return
       }
+      if (key.name === "tab") {
+        if (content().sourceColumns.length > 0) {
+          setTableTab((t) => (t === "children" ? "sources" : "children"))
+        }
+        return
+      }
       if (key.name === "left" || key.name === "pageup" || key.name === "h") {
         setChildPage((p) => Math.max(0, p - 1))
         setSourcePage((p) => Math.max(0, p - 1))
@@ -203,12 +250,15 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
         return
       }
       if (key.name === "b") {
-        const nextBranch: RecoveryBranch =
-          branch() === "ordinary"
-            ? "child-rebind"
-            : branch() === "child-rebind"
-              ? "parent-cascade"
-              : "ordinary"
+        const hasCascadeTarget = Boolean(props.parentTaskID ?? props.taskID)
+        const hasRebindTarget = Boolean(props.parentTaskID && props.childTaskID)
+
+        const candidates: RecoveryBranch[] = ["ordinary"]
+        if (hasCascadeTarget) candidates.push("parent-cascade")
+        if (hasRebindTarget) candidates.push("child-rebind")
+
+        const idx = candidates.indexOf(branch())
+        const nextBranch = candidates[(idx + 1) % candidates.length] ?? "ordinary"
         setBranch(nextBranch)
         props.onBranchChange?.(nextBranch)
         return
@@ -269,6 +319,26 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
         setStage("inspect")
         setPreparedView(undefined)
         props.onCancel?.()
+        return
+      }
+      if (key.name === "tab") {
+        setTableTab((t) => (t === "children" ? "sources" : "children"))
+        return
+      }
+      if (key.name === "left" || key.name === "pageup" || key.name === "h") {
+        if (tableTab() === "children") {
+          setChildPage((p) => Math.max(0, p - 1))
+        } else {
+          setSourcePage((p) => Math.max(0, p - 1))
+        }
+        return
+      }
+      if (key.name === "right" || key.name === "pagedown" || key.name === "l") {
+        if (tableTab() === "children") {
+          setChildPage((p) => Math.min(totalFrozenChildPages() - 1, p + 1))
+        } else {
+          setSourcePage((p) => Math.min(totalFrozenSourcePages() - 1, p + 1))
+        }
         return
       }
       return
@@ -373,7 +443,7 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
       {stage() === "inspect" && (
         <>
           <text fg={colour("muted")}>{content().contextLines.join("\n")}</text>
-          {content().columns.length > 0 && (
+          {content().columns.length > 0 && tableTab() === "children" && (
             <>
               <text fg={colour("muted")}>
                 Cascade Children (Page {childPage() + 1} of {totalChildPages()}, total {content().rows.length}):
@@ -383,7 +453,7 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
               />
             </>
           )}
-          {content().sourceColumns.length > 0 && (
+          {content().sourceColumns.length > 0 && (tableTab() === "sources" || content().columns.length === 0) && (
             <>
               <text fg={colour("muted")}>
                 Source Grants (Page {sourcePage() + 1} of {totalSourcePages()}, total {content().sourceRows.length}):
@@ -396,7 +466,7 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
           <text fg={colour("muted")}>
             {busy()
               ? "Working…"
-              : "c: configure · enter/r: review · ←/→: page tables · esc: close"}
+              : `c: configure · enter/r: review · ${content().sourceColumns.length > 0 ? "tab: toggle tables · " : ""}←/→: page tables · esc: close`}
           </text>
           <text fg={colour(content().noteTone)}>{content().notes.join("\n")}</text>
         </>
@@ -413,8 +483,18 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
                 : `Parent Task ID: ${props.parentTaskID ?? "unknown"} · Child Task ID: ${props.childTaskID ?? "unknown"}`}
           </text>
           <text fg={colour("base")}>
-            Selected branch: <b>{branch()}</b> (press b to cycle: ordinary / child-rebind / parent-cascade)
+            Selected branch: <b>{branch()}</b> (press b to cycle allowed branches)
           </text>
+          {(!props.parentTaskID && !props.taskID) && (
+            <text fg={colour("muted")}>
+              Parent cascade requires parentTaskID. Run: /peers-watch recovery cascade &lt;parentTaskID&gt;
+            </text>
+          )}
+          {(!props.parentTaskID || !props.childTaskID) && (
+            <text fg={colour("muted")}>
+              Child rebind requires parent and child IDs. Run: /peers-watch recovery child-rebind &lt;parentTaskID&gt; &lt;childTaskID&gt;
+            </text>
+          )}
           <text fg={colour("base")}>
             Selected mode: <b>{mode()}</b> (press tab/m to toggle: alert / limited-correction)
           </text>
@@ -446,7 +526,7 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
       {stage() === "review" && (
         <>
           <text fg={colour("base")}>{reviewLines().join("\n")}</text>
-          {content().columns.length > 0 && (
+          {content().columns.length > 0 && tableTab() === "children" && (
             <>
               <text fg={colour("muted")}>
                 Cascade Children (Page {childPage() + 1} of {totalChildPages()}, total {content().rows.length}):
@@ -456,7 +536,7 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
               />
             </>
           )}
-          {content().sourceColumns.length > 0 && (
+          {content().sourceColumns.length > 0 && (tableTab() === "sources" || content().columns.length === 0) && (
             <>
               <text fg={colour("muted")}>
                 Source Grants (Page {sourcePage() + 1} of {totalSourcePages()}, total {content().sourceRows.length}):
@@ -474,7 +554,7 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
             <text fg={colour("base")}>
               {busy()
                 ? "Working…"
-                : "y: declare + prepare challenge · e: reconfigure · ←/→: page tables · n: cancel"}
+                : `y: declare + prepare challenge · e: reconfigure · ${content().sourceColumns.length > 0 ? "tab: toggle tables · " : ""}←/→: page tables · n: cancel`}
             </text>
           )}
         </>
@@ -483,8 +563,30 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
       {stage() === "confirm" && (
         <>
           <text fg={colour("base")}>{confirmLines().join("\n")}</text>
+          {frozenChildren().length > 0 && tableTab() === "children" && (
+            <>
+              <text fg={colour("muted")}>
+                Frozen Prepared Children (Page {childPage() + 1} of {totalFrozenChildPages()}, total {frozenChildren().length}):
+              </text>
+              <text_table
+                style={tableStyle(RECOVERY_CASCADE_COLUMNS, pagedFrozenChildRows(), props.palette())}
+              />
+            </>
+          )}
+          {frozenSources().length > 0 && (tableTab() === "sources" || frozenChildren().length === 0) && (
+            <>
+              <text fg={colour("muted")}>
+                Frozen Prepared Source Grants (Page {sourcePage() + 1} of {totalFrozenSourcePages()}, total {frozenSources().length}):
+              </text>
+              <text_table
+                style={tableStyle(RECOVERY_SOURCE_GRANT_COLUMNS, pagedFrozenSourceRows(), props.palette())}
+              />
+            </>
+          )}
           <text fg={colour("base")}>
-            {busy() ? "Working…" : "y: confirm transfer · n: cancel"}
+            {busy()
+              ? "Working…"
+              : `y: confirm transfer · n: cancel${frozenChildren().length > 0 || frozenSources().length > 0 ? " · tab: toggle tables · ←/→: page table" : ""}`}
           </text>
         </>
       )}

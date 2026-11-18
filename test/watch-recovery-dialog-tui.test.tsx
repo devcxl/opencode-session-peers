@@ -17,6 +17,7 @@ import {
   type WatchRecoveryPayload,
 } from "../src/watch/recovery-contract.ts"
 import { WATCH_RECOVERY_TERMS } from "../src/watch/recovery.ts"
+import { WATCH_PARENT_CASCADE_TERMS } from "../src/watch/delegation-recovery.ts"
 import {
   WatchRecoveryDialog,
   type WatchRecoveryDialogProps,
@@ -98,6 +99,9 @@ async function renderRecoveryDialog(
   options: {
     readonly width?: number
     readonly height?: number
+    readonly taskID?: string
+    readonly parentTaskID?: string
+    readonly childTaskID?: string
     readonly taskVersion?: number | (() => number | undefined)
     readonly parentVersion?: number | (() => number | undefined)
     readonly initialBranch?: "ordinary" | "child-rebind" | "parent-cascade"
@@ -115,7 +119,9 @@ async function renderRecoveryDialog(
       <WatchRecoveryDialog
         state={state}
         sessionID={SELF}
-        taskID="task_01"
+        taskID={options.taskID ?? "task_01"}
+        parentTaskID={options.parentTaskID}
+        childTaskID={options.childTaskID}
         taskVersion={options.taskVersion ?? 3}
         parentVersion={options.parentVersion}
         palette={() => palette}
@@ -305,16 +311,30 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
       }),
     })
 
-    // Height 50 terminal
+    // Height 35: small terminal
     const { setup, text } = await renderRecoveryDialog(
       { kind: "payload", payload },
-      { height: 50 },
+      { height: 35, initialBranch: "parent-cascade", parentTaskID: "task_parent_01" },
     )
 
     let frame = text()
     expect(frame).toContain("Cascade Children (Page 1 of")
-    expect(frame).toContain("Source Grants (Page 1 of")
     expect(frame).toContain("Child work item")
+
+    // Press tab to toggle to Source Grants table
+    setup.mockInput.pressTab()
+    await setup.flush()
+
+    frame = text()
+    expect(frame).toContain("Source Grants (Page 1 of")
+    expect(frame).toContain("grant_01")
+
+    // Press tab to toggle back to Children table
+    setup.mockInput.pressTab()
+    await setup.flush()
+
+    frame = text()
+    expect(frame).toContain("Cascade Children (Page 1 of")
 
     // Press right arrow to page to page 2
     setup.mockInput.pressArrow("right")
@@ -362,5 +382,168 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
     await setup.flush()
 
     expect(prepareCalls).toBe(0)
+  })
+
+  test("loading state disables prepare in review stage", async () => {
+    let prepareCalls = 0
+    const { setup, text } = await renderRecoveryDialog(
+      { kind: "loading" },
+      {
+        onPrepare: async () => {
+          prepareCalls += 1
+          return undefined
+        },
+      },
+    )
+
+    // Enter review stage via 'r'
+    setup.mockInput.pressKey("r")
+    await setup.flush()
+
+    const frame = text()
+    expect(frame).toContain("Prepare is unavailable")
+
+    // Pressing 'y' must NOT trigger prepare
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+
+    expect(prepareCalls).toBe(0)
+  })
+
+  test("configure stage without child targets displays exact slash command help and limits cycle", async () => {
+    const { setup, text } = await renderRecoveryDialog(
+      { kind: "payload", payload: mockPayload() },
+      {
+        taskID: "task_01",
+        parentTaskID: undefined,
+        childTaskID: undefined,
+      },
+    )
+
+    // Enter configure stage
+    setup.mockInput.pressKey("c")
+    await setup.flush()
+
+    let frame = text()
+    expect(frame).toContain("configure recovery parameters")
+    expect(frame).toContain("/peers-watch recovery child-rebind")
+
+    // Press 'b' to cycle branch
+    setup.mockInput.pressKey("b")
+    await setup.flush()
+
+    // Must not have cycled to child-rebind without childTaskID
+    frame = text()
+    expect(frame).not.toContain("Selected branch: child-rebind")
+  })
+
+  test("small terminal with 64 children and 64 sources supports pagination to last page and confirm stage frozen review", async () => {
+    const children: RecoveryCascadeChildView[] = []
+    const sourceGrants: { grantID: string; version: number; targetSessionID: string; mode: "alert" }[] = []
+    for (let i = 1; i <= 64; i++) {
+      children.push(
+        mockChild({
+          taskID: `task_c_${i.toString().padStart(2, "0")}`,
+          targetSessionID: `ses_c_${i.toString().padStart(2, "0")}`,
+          goal: `Child work item ${i}`,
+        }),
+      )
+      sourceGrants.push({
+        grantID: `grant_${i.toString().padStart(2, "0")}`,
+        version: 1,
+        targetSessionID: `ses_c_${i.toString().padStart(2, "0")}`,
+        mode: "alert",
+      })
+    }
+
+    const payload = mockPayload({
+      review: mockReview({
+        branch: "parent-cascade",
+        parentTaskID: "task_parent_01",
+        children,
+        sourceGrants,
+      }),
+    })
+
+    const safePrepared: PreparedRecoveryChallengeSafeView = {
+      branch: "parent-cascade",
+      taskID: "task_parent_01",
+      targetSessionID: SELF,
+      mode: "alert",
+      intent: "transfer-only",
+      deployment: null,
+      expectedTaskVersion: 3,
+      expectedParentVersion: null,
+      oldOwnerActivation: "act-old",
+      oldGeneration: 1,
+      newOwnerActivation: "act-new",
+      termsDigest: "digest-terms-cascade-64",
+      reviewSummary: WATCH_PARENT_CASCADE_TERMS,
+      expiresAt: Date.now() + 60_000,
+      resultingWatchState: "paused",
+      children,
+      sourceGrants,
+      childrenCount: 64,
+      sourceGrantsCount: 64,
+    }
+
+    let confirmCalls = 0
+    const { setup, text } = await renderRecoveryDialog(
+      { kind: "payload", payload },
+      {
+        height: 45,
+        initialBranch: "parent-cascade",
+        parentTaskID: "task_parent_01",
+        onPrepare: async () => safePrepared,
+        onConfirm: async () => {
+          confirmCalls += 1
+        },
+      },
+    )
+
+    // Inspect stage shows 64 count
+    let frame = text()
+    expect(frame).toContain("total 64")
+
+    // Page right arrow in inspect stage to the last page of children
+    for (let p = 0; p < 15; p++) setup.mockInput.pressArrow("right")
+    await setup.flush()
+    expect(text()).toContain("Page 10 of 10")
+
+    // Enter review stage
+    setup.mockInput.pressKey("r")
+    await setup.flush()
+
+    // Prepare with 'y'
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+
+    // Confirmation stage renders frozen metadata
+    frame = text()
+    expect(frame).toContain("Challenge prepared for task")
+    expect(frame).toContain("digest-terms-cascade-64")
+    expect(frame).toContain("Frozen Prepared Children")
+    expect(frame).toContain("total 64")
+
+    // Toggle to frozen source grants with tab
+    setup.mockInput.pressTab()
+    await setup.flush()
+
+    frame = text()
+    expect(frame).toContain("Frozen Prepared Source Grants")
+    expect(frame).toContain("total 64")
+
+    // Page right arrow in confirm stage to last page of sources
+    for (let p = 0; p < 15; p++) setup.mockInput.pressArrow("right")
+    await setup.flush()
+
+    frame = text()
+    expect(frame).toContain("Page 10 of 10")
+
+    // Confirm button is accessible and works on last page
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+
+    expect(confirmCalls).toBe(1)
   })
 })
