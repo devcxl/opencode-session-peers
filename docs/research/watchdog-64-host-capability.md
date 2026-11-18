@@ -2,7 +2,8 @@
 
 Status: host-source candidate only. No production plugin whitelist, live service,
 or default persistence change is included. A read-only probe harness is
-prepared but **not run**; see “Read-only observation probe” below.
+prepared; the parent ran isolated core twice. Both runs failed in the harness,
+not in the host, and are recorded below. Full core still needs a clean rerun.
 
 ## Decision
 
@@ -234,12 +235,39 @@ records only what was admitted (`none` or `resume:false-only-observed`), and
 absence of a model prompt is by construction, not a measured provider request
 count.
 
+### Probe run history (harness bugs, not host conclusions)
+
+Two isolated core runs by the parent were stopped cleanly (SIGTERM, port
+closed; live service digest unchanged at `fe79ebf3151c4a3fdb132d6b3193fca2`).
+Both failures were in this probe harness, so neither is evidence for or against
+the host journal contract:
+
+1. The read-only sentinel used SQL `PRAGMA busy_timeout = 2_000`, which SQLite
+   rejects. The parent fixed it to `2000` in integration (`5973bf4`), with a
+   real SQLite open/read-only-bytes regression test. This outer worktree
+   cherry-picked that change as `abcf7a1`.
+2. The first real `ctx.session.observe` read failed with
+   `read.events[0]: event: event.event must be an object`. The plugin already
+   flattened the raw host event through `projectEvent`; `projectRead` then
+   re-ran the raw-host reader and demanded `{ event: ... }` a second time. This
+   was a double-projection bug at the plugin-to-harness metadata seam. The fix
+   adds a strict `projectEventMetadata` reader (allowlisted keys, cursor/seq/
+   enum checks, no payload) and `projectRead` consumes that. The composition
+   test now runs the real plugin setup: raw host event -> drain -> registered
+   `read` -> external `projectRead`, and fails with that exact error when the
+   old reader is restored.
+
+Those runs did prove only the real `ctx.session.observe` path and the untouched
+live registry, not the full core or journal protocol. The report's
+`coverage.verified` reflects exactly that; it is not a host support claim.
+
 ### Checkpoint status and residual risk
 
-This checkpoint contains the harness, the controlled plugin and pure tests only.
-**The harness has not been run; no serve has been started.** The parent must
-read the isolation plan and authorize the run. Independent advisor review was
-not available (quota 429), so no independent-review pass is claimed.
+This checkpoint contains the harness, the controlled plugin and pure tests. The
+parent must rerun isolated core; this worktree did not start a serve. Independent
+advisor review was not available (quota 429), so no independent-review pass is
+claimed. The known untested facts remain the core move/delete/eviction/restart
+checks, the opt-in journal rows, and every item in “Not covered”.
 
 Residual risks to check on the first authorized run: `debug.location.evict`
 must exist in this artifact and must actually dispose the location; removing the

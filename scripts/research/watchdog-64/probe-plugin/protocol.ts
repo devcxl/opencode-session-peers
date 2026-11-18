@@ -125,6 +125,16 @@ function arrayAt(value: unknown, path: string): readonly unknown[] {
   return value
 }
 
+/** No payload/raw-host field may ride along on the metadata boundary. */
+function assertExactKeys(source: Record<string, unknown>, allowed: readonly string[], path: string): void {
+  const known = new Set(allowed)
+  const unexpected = Object.keys(source).filter((key) => !known.has(key))
+  if (unexpected.length > 0)
+    throw new ShapeError("keys", `${path} has unexpected keys: ${unexpected.join(", ")}`)
+  const missing = allowed.filter((key) => !(key in source))
+  if (missing.length > 0) throw new ShapeError("keys", `${path} is missing keys: ${missing.join(", ")}`)
+}
+
 const field = (source: Record<string, unknown>, key: string) => source[key]
 
 function project<T>(path: string, build: () => T): Result<T> {
@@ -353,9 +363,15 @@ export interface ProbeEventView {
 function cursorViewAt(value: unknown): EventCursorView {
   const source = recordAt(value, "event.cursor")
   const kind = literalAt(field(source, "kind"), ["transition", "durable", "barrier"] as const, "event.cursor.kind")
-  if (kind === "transition")
+  if (kind === "transition") {
+    assertExactKeys(source, ["kind", "revision"], "event.cursor")
     return { kind, revision: intAt(field(source, "revision"), "event.cursor.revision") }
-  if (kind === "durable") return { kind, seq: intAt(field(source, "seq"), "event.cursor.seq") }
+  }
+  if (kind === "durable") {
+    assertExactKeys(source, ["kind", "seq"], "event.cursor")
+    return { kind, seq: intAt(field(source, "seq"), "event.cursor.seq") }
+  }
+  assertExactKeys(source, ["kind", "event"], "event.cursor")
   return { kind, event: literalAt(field(source, "event"), BARRIERS, "event.cursor.event") }
 }
 
@@ -369,6 +385,11 @@ function nullableJournalInboxType(value: unknown, path: string): InboxType | nul
 
 function journalViewAt(value: unknown): JournalView {
   const source = recordAt(value, "event")
+  assertExactKeys(
+    source,
+    ["type", "sessionID", "seq", "eventID", "op", "inboxID", "inboxType", "delivery"],
+    "event",
+  )
   const inboxID = field(source, "inboxID")
   return {
     type: literalAt(field(source, "type"), [JOURNAL_EVENT_TYPE] as const, "event.type"),
@@ -421,8 +442,64 @@ function eventUnsafe(input: unknown): ProbeEventView {
   }
 }
 
+/** Host raw boundary: only used on the event yielded by `ctx.session.observe`. */
 export function projectEvent(input: unknown): Result<ProbeEventView> {
   return project("event", () => eventUnsafe(input))
+}
+
+/**
+ * Plugin-to-harness metadata boundary. The probe plugin already flattened the
+ * host event through `projectEvent`; re-running the raw-host reader here would
+ * require `{ event: ... }` again and is a double-projection bug. This reader
+ * validates the flattened allowlist and rejects any raw payload/extra key.
+ */
+function eventMetadataUnsafe(input: unknown): ProbeEventView {
+  const source = recordAt(input, "event")
+  assertExactKeys(source, ["boot", "incarnation", "cursor", "type", "eventID", "journal"], "event")
+  const cursor = cursorViewAt(field(source, "cursor"))
+  const type = stringAt(field(source, "type"), "event.type")
+  const rawEventID = field(source, "eventID")
+  const eventID = rawEventID === null ? null : nonEmptyStringAt(rawEventID, "event.eventID")
+  const rawJournal = field(source, "journal")
+  if (rawJournal === null) {
+    if (cursor.kind === "barrier" && type !== cursor.event)
+      throw new ShapeError("cursor", `event.cursor.event ${cursor.event} must match event.type ${type}`)
+    return {
+      boot: stringAt(field(source, "boot"), "event.boot"),
+      incarnation: stringAt(field(source, "incarnation"), "event.incarnation"),
+      cursor,
+      type,
+      eventID,
+      journal: null,
+    }
+  }
+  const journal = journalViewAt(rawJournal)
+  if (journal.type !== type)
+    throw new ShapeError("type", `event.type ${type} must equal journal.type ${journal.type}`)
+  if (journal.eventID !== eventID)
+    throw new ShapeError("event-id", `event.eventID ${eventID ?? "null"} must equal journal.eventID ${journal.eventID}`)
+  if (journal.op === "moved" || journal.op === "deleted") {
+    const expected = journal.op === "moved" ? "session.moved" : "session.deleted"
+    if (cursor.kind !== "barrier" || cursor.event !== expected)
+      throw new ShapeError("cursor", `journal op ${journal.op} must arrive as a ${expected} barrier`)
+  } else {
+    if (cursor.kind !== "durable")
+      throw new ShapeError("cursor", `event.cursor must be durable for a journal event, got ${cursor.kind}`)
+    if (cursor.seq !== journal.seq)
+      throw new ShapeError("cursor", `event.cursor.seq ${cursor.seq} must equal journal seq ${journal.seq}`)
+  }
+  return {
+    boot: stringAt(field(source, "boot"), "event.boot"),
+    incarnation: stringAt(field(source, "incarnation"), "event.incarnation"),
+    cursor,
+    type,
+    eventID,
+    journal,
+  }
+}
+
+export function projectEventMetadata(input: unknown): Result<ProbeEventView> {
+  return project("event", () => eventMetadataUnsafe(input))
 }
 
 /* ------------------------------------------------------------------------- */
@@ -518,14 +595,12 @@ export function projectRead(input: unknown): Result<ReadView> {
     const source = recordAt(input, "read")
     const error = field(source, "error")
     return {
-      events: arrayAt(field(source, "events"), "read.events").map((event, index) =>
-        (() => {
-          const projected = projectEvent(event)
-          if (!projected.ok)
-            throw new ShapeError(projected.issue.code, `read.events[${index}]: ${projected.issue.detail}`)
-          return projected.value
-        })(),
-      ),
+      events: arrayAt(field(source, "events"), "read.events").map((event, index) => {
+        const projected = projectEventMetadata(event)
+        if (!projected.ok)
+          throw new ShapeError(projected.issue.code, `read.events[${index}]: ${projected.issue.detail}`)
+        return projected.value
+      }),
       next: intAt(field(source, "next"), "read.next"),
       count: intAt(field(source, "count"), "read.count"),
       done: boolAt(field(source, "done"), "read.done"),

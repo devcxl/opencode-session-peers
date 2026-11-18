@@ -48,6 +48,7 @@ import {
   metadataColumnsIssue,
   projectClose,
   projectEvent,
+  projectEventMetadata,
   projectHello,
   projectRead,
   projectSnapshot,
@@ -110,7 +111,37 @@ function journalEvent(overrides?: {
       inboxID: overrides?.inboxID === undefined ? "msg_1" : overrides.inboxID,
       inboxType: overrides?.inboxType === undefined ? "user" : overrides.inboxType,
       delivery: overrides?.delivery === undefined ? "queue" : overrides.delivery,
-      data: { text: SENTINEL },
+    },
+  }
+}
+
+function journalMetadata(overrides?: {
+  seq?: number
+  op?: string
+  eventID?: string
+  inboxID?: string | null
+  inboxType?: string | null
+  delivery?: string | null
+  cursor?: unknown
+}): Record<string, unknown> {
+  const seq = overrides?.seq ?? 8
+  const op = overrides?.op ?? "enqueue"
+  const eventID = overrides?.eventID ?? `evt_${op}_${seq}`
+  return {
+    boot: "boot-a",
+    incarnation: "incarnation-a",
+    cursor: overrides?.cursor ?? { kind: "durable", seq },
+    type: "session.observation.journal",
+    eventID,
+    journal: {
+      type: "session.observation.journal",
+      sessionID: "ses_watchdog64_test",
+      seq,
+      eventID,
+      op,
+      inboxID: overrides?.inboxID === undefined ? "msg_1" : overrides.inboxID,
+      inboxType: overrides?.inboxType === undefined ? "user" : overrides.inboxType,
+      delivery: overrides?.delivery === undefined ? "queue" : overrides.delivery,
     },
   }
 }
@@ -266,7 +297,7 @@ describe("snapshot projection", () => {
 })
 
 describe("event projection", () => {
-  test("keeps journal metadata and drops the payload", () => {
+  test("keeps journal metadata with the allowlist", () => {
     const projected = projectEvent(journalEvent())
     expect(projected.ok).toBe(true)
     if (!projected.ok) return
@@ -361,6 +392,48 @@ describe("event projection", () => {
   })
 })
 
+describe("metadata event boundary", () => {
+  test("accepts the flattened metadata the plugin actually returns", () => {
+    const projected = projectEventMetadata(journalMetadata())
+    expect(projected.ok).toBe(true)
+    if (projected.ok) {
+      expect(projected.value.journal?.op).toBe("enqueue")
+      expect(projected.value.eventID).toBe("evt_enqueue_8")
+      expect(containsSentinel(projected.value, SENTINEL)).toBe(false)
+    }
+  })
+
+  test("rejects a raw host event at the metadata boundary", () => {
+    const projected = projectEventMetadata(journalEvent())
+    expect(projected).toMatchObject({ ok: false, issue: { code: "keys" } })
+  })
+
+  test("rejects payload/extra keys and cursor/journal mismatches", () => {
+    const withPayload = { ...journalMetadata(), data: { text: SENTINEL } }
+    expect(projectEventMetadata(withPayload)).toMatchObject({ ok: false, issue: { code: "keys" } })
+
+    expect(
+      projectEventMetadata(journalMetadata({ cursor: { kind: "durable", seq: 9 } })),
+    ).toMatchObject({ ok: false, issue: { code: "cursor" } })
+
+    const moved = journalMetadata({
+      op: "moved",
+      inboxID: null,
+      inboxType: null,
+      delivery: null,
+      cursor: { kind: "barrier", event: "session.moved" },
+    })
+    expect(projectEventMetadata(moved).ok).toBe(true)
+    expect(
+      projectEventMetadata({ ...moved, cursor: { kind: "durable", seq: 8 } }),
+    ).toMatchObject({ ok: false, issue: { code: "cursor" } })
+
+    expect(
+      projectEventMetadata(journalMetadata({ op: "unknown" })),
+    ).toMatchObject({ ok: false })
+  })
+})
+
 describe("probe RPC result projections", () => {
   test("start carries a projected snapshot", () => {
     const projected = projectStart({
@@ -385,7 +458,7 @@ describe("probe RPC result projections", () => {
     ).toMatchObject({ ok: true, value: { started: false } })
 
     const read = projectRead({
-      events: [journalEvent()],
+      events: [journalMetadata()],
       next: 1,
       count: 1,
       done: false,
@@ -731,6 +804,84 @@ describe("probe plugin per-location identity", () => {
       expect(afterB.find((entry) => entry.kind === "cleanup" && entry.pluginID === helloB.value.pluginID)?.directory).toBe(
         "/tmp/probe-b",
       )
+    } finally {
+      if (previous === undefined) delete process.env[PROBE_LOG_ENV]
+      else process.env[PROBE_LOG_ENV] = previous
+      rmSync(logPath, { force: true })
+    }
+  })
+})
+
+describe("probe plugin read composition", () => {
+  test("raw host event -> plugin drain -> registered read -> external projectRead", async () => {
+    const logPath = join(scratchDir, "composition.jsonl")
+    rmSync(logPath, { force: true })
+    const previous = process.env[PROBE_LOG_ENV]
+    process.env[PROBE_LOG_ENV] = logPath
+    try {
+      interface Registration {
+        readonly handlers: Readonly<Record<string, (input: unknown) => Promise<unknown>>>
+      }
+      let registration: Registration | undefined
+      const rawJournal = journalEvent()
+      const rawTransition = {
+        boot: "boot-a",
+        incarnation: "incarnation-a",
+        cursor: { kind: "transition", revision: 1 },
+        event: {
+          type: "session.renamed",
+          id: "evt_renamed",
+          data: { title: SENTINEL, sessionID: "ses_watchdog64_test" },
+        },
+      }
+      const context = {
+        app: { version: WATCH64_ARTIFACT.version, channel: WATCH64_ARTIFACT.channel },
+        location: { directory: "/tmp/probe-composition" },
+        session: {
+          observe: async () => ({
+            snapshot: availableSnapshot(),
+            events: (async function* () {
+              yield rawJournal
+              yield rawTransition
+            })(),
+            close: async () => undefined,
+          }),
+        },
+        rpc: {
+          register: async (_definition: unknown, handlers: Registration["handlers"]) => {
+            registration = { handlers }
+            return {}
+          },
+        },
+      }
+      const cleanup = await probePlugin.setup(context)
+      expect(registration).toBeDefined()
+      if (registration === undefined) return
+      const started = projectStart(
+        await registration.handlers["start"]!({ sessionID: "ses_watchdog64_test", mode: "iterate" }),
+      )
+      expect(started.ok).toBe(true)
+      if (!started.ok || !started.value.started) return
+      let read: unknown
+      let projected: ReturnType<typeof projectRead> | undefined
+      for (let attempt = 0; attempt < 50; attempt++) {
+        read = await registration.handlers["read"]!({
+          observationID: started.value.observationID,
+          after: 0,
+        })
+        projected = projectRead(read)
+        if (projected.ok && projected.value.events.length >= 2) break
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      expect(projected === undefined ? "no read" : projected.ok ? null : projected.issue.detail).toBeNull()
+      if (projected === undefined || !projected.ok) return
+      expect(projected.value.events).toHaveLength(2)
+      expect(projected.value.events[0]?.journal?.op).toBe("enqueue")
+      expect(projected.value.events[1]?.type).toBe("session.renamed")
+      expect(projected.value.events[1]?.journal).toBeNull()
+      expect(containsSentinel(read, SENTINEL)).toBe(false)
+      await registration.handlers["close"]!({ observationID: started.value.observationID })
+      await cleanup()
     } finally {
       if (previous === undefined) delete process.env[PROBE_LOG_ENV]
       else process.env[PROBE_LOG_ENV] = previous
