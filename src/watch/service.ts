@@ -300,7 +300,7 @@ export interface WatchApplication {
     readonly taskID: string
     readonly ownerActivation: string
     readonly generation: number
-  }): void
+  }): { readonly ok: boolean; readonly reason: string | null }
   /** Wait only for already-tracked mutations related to this task. */
   settleTaskForStop(
     taskID: string,
@@ -519,25 +519,40 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     }
     return tracked
   }
-  const relatedTaskIDs = (taskID: string): readonly string[] => {
+  interface RelatedTaskResult {
+    readonly ok: true
+    readonly ids: readonly string[]
+  }
+  type RelatedTasks = RelatedTaskResult | { readonly ok: false; readonly reason: string }
+  const relatedTaskIDs = (taskID: string): RelatedTasks => {
     const ids = new Set<string>([taskID])
     const current = ensure()
-    if (current.ledger === undefined) return [...ids]
+    if (current.ledger === undefined) {
+      return { ok: false, reason: "the watch ledger is unavailable while resolving related tasks" }
+    }
     const link = current.ledger.delegatedTaskLink(taskID)
-    if (link.ok && link.value !== null) ids.add(link.value.parentTaskID)
+    if (!link.ok) return { ok: false, reason: `the delegated link is unreadable: ${link.code}: ${link.detail}` }
+    if (link.value !== null) ids.add(link.value.parentTaskID)
     const children = current.ledger.listDelegatedChildren(taskID)
-    if (children.ok) for (const child of children.value) ids.add(child.task.taskID)
-    return [...ids]
+    if (!children.ok) {
+      return { ok: false, reason: `the delegated children are unreadable: ${children.code}: ${children.detail}` }
+    }
+    for (const child of children.value) ids.add(child.task.taskID)
+    return { ok: true, ids: [...ids] }
   }
-  const isTaskServiceFenced = (taskIDs: readonly string[]): boolean => {
+  const isTaskServiceFenced = (related: RelatedTasks): boolean => {
+    if (!related.ok) return true
     const current = ensure()
-    if (current.ledger === undefined) return false
-    for (const taskID of taskIDs) {
+    if (current.ledger === undefined) return true
+    for (const taskID of related.ids) {
       const fence = taskServiceFences.get(taskID)
       if (fence === undefined) continue
       const facts = current.ledger.recoveryFacts(taskID)
+      if (!facts.ok) {
+        // A read failure is unknown, not evidence that the fence disappeared.
+        return true
+      }
       if (
-        !facts.ok ||
         facts.value.task.ownerActivation !== fence.ownerActivation ||
         facts.value.task.generation !== fence.generation
       ) {
@@ -548,6 +563,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     }
     return false
   }
+  const isAnyTaskServiceFenced = (taskIDs: readonly string[]): boolean =>
+    taskIDs.some((taskID) => isTaskServiceFenced(relatedTaskIDs(taskID)))
 
   const ensure = (): LedgerState => {
     if (state !== undefined) return state
@@ -3296,29 +3313,37 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
 
     fenceTaskForStop(input) {
       const current = ensure()
-      if (current.ledger === undefined) return
-      for (const id of relatedTaskIDs(input.taskID)) {
-        if (id === input.taskID) {
-          taskServiceFences.set(id, {
-            ownerActivation: input.ownerActivation,
-            generation: input.generation,
-          })
-          continue
-        }
-        const facts = current.ledger.recoveryFacts(id)
-        if (facts.ok) {
-          taskServiceFences.set(id, {
-            ownerActivation: facts.value.task.ownerActivation,
-            generation: facts.value.task.generation,
-          })
-        }
+      if (current.ledger === undefined) {
+        return { ok: false, reason: "the watch ledger is unavailable during the task fence" }
       }
+      const related = relatedTaskIDs(input.taskID)
+      if (!related.ok) return { ok: false, reason: related.reason }
+      // Fence the primary binding first even if a related read later fails.
+      taskServiceFences.set(input.taskID, {
+        ownerActivation: input.ownerActivation,
+        generation: input.generation,
+      })
+      for (const id of related.ids) {
+        if (id === input.taskID) continue
+        const facts = current.ledger.recoveryFacts(id)
+        if (!facts.ok) {
+          return { ok: false, reason: `a related task binding is unreadable: ${facts.code}: ${facts.detail}` }
+        }
+        taskServiceFences.set(id, {
+          ownerActivation: facts.value.task.ownerActivation,
+          generation: facts.value.task.generation,
+        })
+      }
+      return { ok: true, reason: null }
     },
 
     async settleTaskForStop(taskID, timeoutMs = 5_000) {
-      const ids = relatedTaskIDs(taskID)
+      const related = relatedTaskIDs(taskID)
+      if (!related.ok) {
+        return { drained: false, timedOut: false, pending: 0 }
+      }
       const pending = new Set<Promise<unknown>>()
-      for (const id of ids) {
+      for (const id of related.ids) {
         for (const run of taskOperationRuns.get(id) ?? []) pending.add(run)
       }
       if (pending.size === 0) return { drained: true, timedOut: false, pending: 0 }
@@ -3381,14 +3406,14 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     viewDelegatedRecovery: (input) => track(application.viewDelegatedRecovery(input)),
     prepareDelegatedRecovery: (input) => {
       const ids = [input.parentTaskID, input.childTaskID]
-      if (isTaskServiceFenced(ids.flatMap(relatedTaskIDs))) {
+      if (isAnyTaskServiceFenced(ids)) {
         return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this parent/child; no delegated recovery was prepared.")))
       }
       return track(trackTaskOperation(ids, application.prepareDelegatedRecovery(input)))
     },
     confirmDelegatedRecovery: (input) => {
       const ids = [input.parentTaskID, input.childTaskID]
-      if (isTaskServiceFenced(ids.flatMap(relatedTaskIDs))) {
+      if (isAnyTaskServiceFenced(ids)) {
         return Promise.resolve(recoveryFailure(unsupported("A task stop is fencing this parent/child; no delegated recovery was confirmed.")))
       }
       return track(trackTaskOperation(ids, application.confirmDelegatedRecovery(input)))

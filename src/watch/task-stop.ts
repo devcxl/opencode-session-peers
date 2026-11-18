@@ -69,11 +69,21 @@ export function createTaskStopCoordinator(deps: TaskStopDeps): TaskStopCoordinat
           reason: barrier.reason ?? "the task stopping barrier was not stored",
         })
       }
-      deps.service.fenceTaskForStop({
+      const serviceFence = deps.service.fenceTaskForStop({
         taskID: binding.taskID,
         ownerActivation: binding.ownerActivation,
         generation: binding.generation,
       })
+      if (!serviceFence.ok) {
+        return Promise.resolve({
+          taskID: binding.taskID,
+          barrier: "stored",
+          drained: false,
+          timedOut: false,
+          quiesced: false,
+          reason: serviceFence.reason ?? "a related service participant is unknown; no proof was written",
+        })
+      }
       return (async (): Promise<TaskStopReport> => {
         const [executorSettled, observerSettled, serviceSettled] = await Promise.all([
           deps.executor.settleTask(binding.taskID, timeoutMs),

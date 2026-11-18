@@ -130,7 +130,10 @@ global shutdown path:
   mutations are tracked by task/parent/child binding and synchronously fenced
   when that task is paused. The drain awaits only already-tracked related
   operations; unrelated tasks and the coordinator's own promise are excluded.
-  If a participant cannot be attributed, proof is not written.
+  If the relationship tables or a related binding cannot be read, the
+  participant is `unknown`, not empty: the barrier stays `stopping` and no
+  proof is finalized. A ledger read failure never clears an existing fence or
+  passes an expanding mutation.
 - A receipt is monotonic accounting, not a new authority mutation: a paused or
   fenced task still records `seen` and duplicate receipts with
   `continuePermit:false`, never a second permit, refund or send. Revoking or
@@ -246,8 +249,9 @@ sample past the bounded timeout leaves only a `stopping` barrier. It also
 covers a foreign activation that cannot write the old owner's proof but can
 still transfer after the real old-owner proof, a failed barrier that never
 calls the finalizer, a held delegation mutation that keeps the barrier at
-`stopping`, and a paused accepted-queue receipt that records seen/duplicate
-without a permit or refund. The executor tests cover a held delivery queue and
+`stopping`, an accepted (not merely claimed) queue receipt while paused that
+records seen/duplicate without a permit or refund, and an unreadable
+relationship table that leaves only a `stopping` barrier. The executor tests cover a held delivery queue and
 held delegated-authority await with no second send, no replay and permanent
 attempt accounting.
 

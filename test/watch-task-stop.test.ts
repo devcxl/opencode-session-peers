@@ -49,6 +49,7 @@ const TASK_A = "ses_task_a"
 const TASK_B = "ses_task_b"
 const TASK_C = "ses_task_c"
 const TASK_D = "ses_task_d"
+const TASK_E = "ses_task_e"
 const WATCH_OPTIONS = {
   idleMs: 2_000,
   runningSilentMs: 10_000,
@@ -62,7 +63,7 @@ describeStop("one-task pause/drain", () => {
   test("task A fences and proves while task B keeps sampling and activation stays open", async () => {
     const state = mkdtempSync(join(tmpdir(), "session-peers-task-stop-"))
     scratch.push(state)
-    const host = fakeHost({ sessions: [TASK_A, TASK_B, TASK_C, TASK_D], caller: TASK_A })
+    const host = fakeHost({ sessions: [TASK_A, TASK_B, TASK_C, TASK_D, TASK_E], caller: TASK_A })
     const ports = createHost(host.context)
     const directory = ports.location.directory
     const path = join(state, "watch-ledger.sqlite3")
@@ -297,6 +298,19 @@ describeStop("one-task pause/drain", () => {
         at: host.now(),
       })
       if (!claimed.ok) throw new Error(`${claimed.code}: ${claimed.detail}`)
+      const accepted = ledger.recordCorrectionOutcome({
+        taskId: taskDID,
+        reservationId: "task-d-attempt",
+        ownerActivation: "activation-a",
+        outcome: "accepted",
+        admissionID: "task-d-admission",
+        at: host.now(),
+      })
+      if (!accepted.ok) throw new Error(`${accepted.code}: ${accepted.detail}`)
+      expect(ledger.correction(taskDID)).toMatchObject({
+        ok: true,
+        value: { attempts: [{ reservationID: "task-d-attempt", phase: "accepted" }] },
+      })
       const pausedD = app.control({
         callerSessionID: TASK_D,
         taskID: taskDID,
@@ -330,6 +344,40 @@ describeStop("one-task pause/drain", () => {
       })
       expect(downgraded.ok).toBe(true)
       expect(sent).toEqual([])
+
+      // A relationship-read failure is unknown: the barrier may be stored but
+      // no task proof may be finalized.
+      const enrolledE = app.enroll({ callerSessionID: TASK_E, requestID: "task-e", goal: "unreadable related set" })
+      if (!enrolledE.ok || enrolledE.task === null) throw new Error("task E enroll failed")
+      const beganE = app.report({
+        callerSessionID: TASK_E,
+        taskID: enrolledE.task.taskID,
+        expectedVersion: enrolledE.task.version,
+        reportID: "task-e-begin",
+        kind: "begin",
+        evidence: {},
+      })
+      if (!beganE.ok || beganE.task === null) throw new Error("task E report failed")
+      const recordE = ledger.show({ taskID: beganE.task.taskID, sessionID: TASK_E })
+      if (!recordE.ok || recordE.value === null) throw new Error("task E record missing")
+      const rawE = new Database(path)
+      rawE.run("DROP TABLE watch_delegated_tasks")
+      rawE.close()
+      const pausedE = app.control({
+        callerSessionID: TASK_E,
+        taskID: beganE.task.taskID,
+        expectedVersion: beganE.task.version,
+        operation: "pause",
+      })
+      expect(pausedE.ok).toBe(true)
+      await app.settled(1_000)
+      expect(
+        ledger.executorStopState({
+          taskID: recordE.value.taskID,
+          generation: recordE.value.generation,
+          ownerActivation: recordE.value.ownerActivation,
+        }),
+      ).toMatchObject({ ok: true, value: { state: "stopping" } })
     } finally {
       await app.whenSettled()
       observer?.dispose()
@@ -676,7 +724,7 @@ describeStop("one-task pause/drain", () => {
         settleTask: async () => ({ drained: true, timedOut: false, pending: 0 }),
       },
       service: {
-        fenceTaskForStop: () => {},
+        fenceTaskForStop: () => ({ ok: true, reason: null }),
         settleTaskForStop: async () => ({ drained: true, timedOut: false, pending: 0 }),
       },
       timeoutMs: 50,
