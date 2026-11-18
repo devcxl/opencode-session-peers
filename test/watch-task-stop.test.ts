@@ -1828,11 +1828,13 @@ describeStop("one-task pause/drain", () => {
     const parentSession = "ses_cascade_parent"
     const childASession = "ses_cascade_child_a"
     const childBSession = "ses_cascade_child_b"
+    const foreignSession = "ses_cascade_foreign"
     const host = fakeHost({
       sessions: [
         { id: parentSession },
         { id: childASession, parentID: parentSession },
         { id: childBSession, parentID: parentSession },
+        { id: foreignSession },
       ],
       caller: parentSession,
     })
@@ -1882,6 +1884,7 @@ describeStop("one-task pause/drain", () => {
       } as RecordStore<ReplyRecord>,
     }
     let evidenceGate: Promise<void> | undefined
+    let evidenceStarted: (() => void) | undefined
     const app = createWatchApplication({
       ledgerPath: path,
       activationID: "activation-a",
@@ -1913,6 +1916,8 @@ describeStop("one-task pause/drain", () => {
           return null
         },
         async evidence({ sessionID }) {
+          evidenceStarted?.()
+          evidenceStarted = undefined
           if (evidenceGate !== undefined) await evidenceGate
           return collectRecoveryEvidence(evidenceSource, sessionID, { now: () => ports.scheduler.now() })
         },
@@ -2028,6 +2033,16 @@ describeStop("one-task pause/drain", () => {
       }
       const childA = delegateChild(childASession, "cascade-child-a")
       const childB = delegateChild(childBSession, "cascade-child-b")
+      const foreignEnrolled = app.enroll({
+        callerSessionID: foreignSession,
+        requestID: "cascade-foreign",
+        goal: "foreign ordinary goal",
+      })
+      if (!foreignEnrolled.ok || foreignEnrolled.task === null) {
+        throw new Error(JSON.stringify(foreignEnrolled.failure))
+      }
+      const foreignRecord = ledger.show({ taskID: foreignEnrolled.task.taskID, sessionID: foreignSession })
+      if (!foreignRecord.ok || foreignRecord.value === null) throw new Error("foreign record missing")
 
       for (const task of [parentRecord.value, childA, childB]) {
         const paused = app.control({
@@ -2080,7 +2095,11 @@ describeStop("one-task pause/drain", () => {
       evidenceGate = new Promise((resolve) => {
         releaseEvidence = resolve
       })
+      const startedConfirm = new Promise<void>((resolve) => {
+        evidenceStarted = resolve
+      })
       const heldConfirm = watchRecoveryRpc(rpcDeps, confirmInput)
+      await startedConfirm
       const fencedConfirm = await watchRecoveryRpc(rpcDeps, confirmInput)
       expect(fencedConfirm).toMatchObject({ ok: false, failure: { code: "E_WATCH_UNSUPPORTED" } })
       const fencedPrepare = await watchRecoveryRpc(rpcDeps, cascadeInput)
@@ -2142,6 +2161,56 @@ describeStop("one-task pause/drain", () => {
       const grantsBeforeReview = ledger.delegationGrantsFor(parentRecord.value.taskID)
       if (!grantsBeforeReview.ok) throw new Error(`${grantsBeforeReview.code}: ${grantsBeforeReview.detail}`)
       expect(grantsBeforeReview.value.every((grant) => grant.state === "granted")).toBe(true)
+
+      // A late foreign root with unknown relations must also fail the final
+      // duty review even though it shares no participant with this cascade.
+      let releaseForeign!: () => void
+      evidenceGate = new Promise((resolve) => {
+        releaseForeign = resolve
+      })
+      const startedForeign = new Promise<void>((resolve) => {
+        evidenceStarted = resolve
+      })
+      const heldForeignConfirm = watchRecoveryRpc(rpcDeps, confirmInput)
+      await startedForeign
+      const hiddenLinks = new Database(path)
+      hiddenLinks.run("ALTER TABLE watch_delegated_tasks RENAME TO watch_delegated_tasks_race_hidden")
+      hiddenLinks.close()
+      const unknownForeign = app.fenceTaskForStop({
+        taskID: foreignRecord.value.taskID,
+        ownerActivation: "activation-a",
+        generation: foreignRecord.value.generation,
+      })
+      expect(unknownForeign.ok).toBe(false)
+      const restoredLinks = new Database(path)
+      restoredLinks.run("ALTER TABLE watch_delegated_tasks_race_hidden RENAME TO watch_delegated_tasks")
+      restoredLinks.close()
+      releaseForeign()
+      evidenceGate = undefined
+      const foreignRefused = readWatchRecoveryPayload(await heldForeignConfirm)
+      if (foreignRefused === undefined || foreignRefused.failure === null) {
+        throw new Error("foreign unknown-root confirm unexpectedly succeeded")
+      }
+      expect(foreignRefused).toMatchObject({ ok: false, failure: { code: "E_WATCH_STALE" } })
+      const foreignNonceDb = new Database(path, { readonly: true })
+      try {
+        expect(
+          foreignNonceDb
+            .query("SELECT consumed_at FROM watch_parent_cascade_challenges WHERE challenge = ?")
+            .get(nonce),
+        ).toEqual({ consumed_at: null })
+      } finally {
+        foreignNonceDb.close()
+      }
+      // A controlled retry rebuilds the foreign root as known, so it is proven
+      // foreign and no longer blocks the reviewed parent set.
+      expect(
+        app.fenceTaskForStop({
+          taskID: foreignRecord.value.taskID,
+          ownerActivation: "activation-a",
+          generation: foreignRecord.value.generation,
+        }).ok,
+      ).toBe(true)
 
       await app.settled(2_000)
       const retryPreparedRpc = await watchRecoveryRpc(rpcDeps, cascadeInput)

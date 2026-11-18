@@ -687,6 +687,9 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     const relatedSet = new Set(relatedIDs)
     const roots: CascadeRootDuty[] = []
     for (const root of taskServiceFences.values()) {
+      // An unknown relation cannot be proven foreign; a late unknown root must
+      // fail the final review even when it shares no participant with this set.
+      if (root.relations === "unknown") return null
       if (!relatedSet.has(root.rootTaskID) && !relatedIDs.some((id) => root.participants.has(id))) {
         continue
       }
