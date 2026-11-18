@@ -587,10 +587,31 @@ alias/normalization and no runtime echo. This corrects the gate assumption; it
 does not weaken the gate, and the production whitelist remains empty. The W1
 literal is now statically `cli/2.3.0-watchdog-lifecycle.1/linux/x64`.
 
-H2 (fresh A/B boot/incarnation/revision/inbox/idle stability) and H3 (actual
-scope/permission/ask reads) have **not** been executed against the corrected
-gate, so neither is claimed stable. The parent performs the next real candidate
-run and cleanup after reviewing this checkpoint.
+### Passing W1 control-only candidate run
+
+The parent reran the corrected identity against the same frozen artifact:
+
+- report: `/tmp/opencode/watch64-W1-cli-report.9heCUl.json`;
+- scratch: `/tmp/opencode/opencode/watchdog-64-watch-VeMVzj` (retained);
+- `ok=true`, exit 0, **77 checks / 0 failed / 6 verified claims**;
+- actual runtime: `cli/2.3.0-watchdog-lifecycle.1/linux/x64`;
+- PID 3828317 / port 34439 stopped after SIGTERM, port closed;
+- live registry digest remained `fe79ebf3151c4a3fdb132d6b3193fca2`.
+
+The actual module composition reached a stored, drained, closed quiescence
+proof, then ordinary same-activation prepare/confirm advanced generation 1→2
+and version exactly +1 with unchanged identity/target/attempts. Each view,
+prepare and confirm used two fresh snapshots plus two permission and two ask
+reads. In this idle/empty-wait case A/B fences were stable and scope/read ports
+worked; the old finalizer refused with “the task binding changed before proof”.
+Observer facts were null/unknown at confirm, the delivery wrapper counted zero,
+inbox cursor/ordinal stayed unchanged and no nonce appeared in probe/server logs.
+
+This resolves H2/H3 only for the **not-started, idle, zero-attempt, empty-wait**
+W1 path. It does not verify running-session stop, pending/clear waits, non-empty
+asks, retries or subscriber counts. The two earlier failed reports remain
+failed evidence and are not relabelled. Production observation whitelist is
+still empty; this private composition is not production-entry acceptance.
 
 The pure composition test requires the runtime SQLite gate (Bun 1.4.4 / SQLite
 >= 3.51.3); under older Bun it skips rather than lowering the gate. W1 does not
