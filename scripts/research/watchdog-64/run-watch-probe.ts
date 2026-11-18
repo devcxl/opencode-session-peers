@@ -94,16 +94,44 @@ const claims: readonly CoverageClaim[] = [
     requires: ["pause.quiesced"],
   },
   {
+    name: "ordinary control-only task is not-started and idle",
+    group: "watch",
+    prefixes: ["task."],
+    requires: ["task.beforeState", "task.afterState", "task.idle", "task.attemptsZero"],
+  },
+  {
     name: "candidate factory fresh evidence and typed recovery prepare/confirm",
     group: "watch",
     prefixes: ["recovery."],
-    requires: ["recovery.prepare", "recovery.confirm"],
+    requires: [
+      "recovery.prepare",
+      "recovery.confirm",
+      "recovery.prepare.snapshots",
+      "recovery.prepare.permissions",
+      "recovery.prepare.asks",
+      "recovery.confirm.snapshots",
+      "recovery.confirm.permissions",
+      "recovery.confirm.asks",
+    ],
   },
   {
     name: "new generation, old finalizer rejection and no extra queue",
     group: "watch",
     prefixes: ["generation.", "queue.", "inbox."],
-    requires: ["generation.new", "queue.zero", "inbox.unchanged"],
+    requires: [
+      "generation.new",
+      "version.exact",
+      "generation.taskID",
+      "generation.target",
+      "generation.ownership",
+      "generation.attempts",
+      "generation.review.oldOwner",
+      "generation.review.newOwner",
+      "generation.observerBefore",
+      "generation.observerAfter",
+      "queue.zero",
+      "inbox.unchanged",
+    ],
   },
   {
     name: "live service registry untouched",
@@ -113,6 +141,7 @@ const claims: readonly CoverageClaim[] = [
   },
 ]
 const notCovered = [
+  "real running-session pause/quiescence: the W1 task is not-started/idle with no business turn",
   "real ask/reply plugin actions: W1 uses the actual empty ask/reply stores",
   "permission/form pending and clear matrix: public HTTP entries exist, but W2",
   "retry, execution starting/running/suspended, blocked-init abort and subscriber count",
@@ -215,6 +244,7 @@ try {
   }
   if (hello === undefined) throw new Error("the W1 watch plugin did not answer hello")
   checks.add("hello.ok", true)
+  const activationID = string(hello["activationID"], "hello.activationID")
   checks.equal("hello.version", hello["version"], WATCH64_ARTIFACT.version)
   checks.equal("hello.directory", hello["directory"], layout.projectA)
 
@@ -263,7 +293,14 @@ try {
   checks.equal("pause.timedOut", boolean(stop["timedOut"], "pause.timedOut"), false)
   checks.equal("pause.quiesced", boolean(stop["quiesced"], "pause.quiesced"), true)
   const pausedTask = record(pauseOutcome["task"], "pause.task")
-  facts = { ...facts, pausedGeneration: number(pausedTask["generation"], "paused.generation") }
+  const pausedGeneration = number(pausedTask["generation"], "paused.generation")
+  const pausedVersion = number(pausedTask["version"], "paused.version")
+  const pausedAttempts = record(pausedTask["attempts"], "paused.attempts")
+  facts = { ...facts, pausedGeneration }
+  checks.equal("task.beforeState", pausedTask["taskState"], "not-started")
+  checks.equal("task.beforeWatch", pausedTask["watchState"], "paused")
+  checks.equal("task.beforeOwner", pausedTask["ownership"], "this-instance")
+  checks.equal("task.attemptsZero", pausedAttempts["used"], 0)
 
   const viewed = record(
     await rpc.call("recovery", {
@@ -285,7 +322,7 @@ try {
       taskID,
       mode: "alert",
       intent: "resume-monitoring",
-      expectedVersion: number(pausedTask["version"], "paused.version"),
+      expectedVersion: pausedVersion,
     }),
     "prepare",
   )
@@ -299,6 +336,7 @@ try {
   const prepareEvidence = prepared["evidence"] === null ? null : record(prepared["evidence"], "prepare.evidence")
   facts = { ...facts, prepareEvidence }
   checks.equal("recovery.prepare.evidence", prepareEvidence?.["kind"], "stable")
+  checks.equal("task.idle", prepareEvidence?.["executionState"], "idle")
   const prepareReads = record(prepared["reads"], "prepare.reads")
   checks.equal("recovery.prepare.snapshots", prepareReads["snapshots"], 2)
   checks.equal("recovery.prepare.permissions", prepareReads["permissions"], 2)
@@ -325,8 +363,26 @@ try {
   const confirmTask = record(confirmPayload["task"], "confirm.task")
   const newGeneration = number(confirmTask["generation"], "new.generation")
   facts = { ...facts, newGeneration }
-  checks.add("generation.new", newGeneration > number(pausedTask["generation"], "paused.generation"))
-  checks.equal("generation.state", confirmTask["watchState"], "active")
+  checks.equal("generation.new", newGeneration, pausedGeneration + 1)
+  checks.equal("version.exact", number(confirmTask["version"], "new.version"), pausedVersion + 1)
+  checks.equal("generation.taskID", confirmTask["taskID"], taskID)
+  checks.equal("generation.target", confirmTask["targetSessionID"], initiatorID)
+  checks.equal("generation.ownership", confirmTask["ownership"], "this-instance")
+  checks.equal("task.afterState", confirmTask["taskState"], "not-started")
+  checks.equal("task.afterWatch", confirmTask["watchState"], "active")
+  const confirmAttempts = record(confirmTask["attempts"], "confirm.attempts")
+  checks.equal("generation.attempts", confirmAttempts["used"], pausedAttempts["used"])
+  const confirmReview = record(confirmPayload["review"], "confirm.review")
+  checks.equal("generation.review.oldOwner", confirmReview["oldOwnerActivation"], activationID)
+  checks.equal("generation.review.newOwner", confirmReview["newOwnerActivation"], activationID)
+  const confirmReads = record(confirmed["reads"], "confirm.reads")
+  checks.equal("recovery.confirm.snapshots", confirmReads["snapshots"], 2)
+  checks.equal("recovery.confirm.permissions", confirmReads["permissions"], 2)
+  checks.equal("recovery.confirm.asks", confirmReads["asks"], 2)
+  const observerBefore = confirmed["observerBefore"] === null ? null : record(confirmed["observerBefore"], "observerBefore")
+  const observerAfter = confirmed["observerAfter"] === null ? null : record(confirmed["observerAfter"], "observerAfter")
+  checks.add("generation.observerBefore", observerBefore === null || observerBefore["state"] === "unknown")
+  checks.add("generation.observerAfter", observerAfter === null || observerAfter["state"] === "unknown")
   const confirmEvidence = confirmed["evidence"] === null ? null : record(confirmed["evidence"], "confirm.evidence")
   facts = { ...facts, confirmEvidence }
   checks.equal("recovery.confirm.evidence", confirmEvidence?.["kind"], "stable")
@@ -335,12 +391,7 @@ try {
   facts = { ...facts, oldFinalizer }
   checks.equal("oldFinalizer.rejected", oldFinalizer?.["quiesced"], false)
   checks.add("oldFinalizer.reason", typeof oldFinalizer?.["reason"] === "string" && String(oldFinalizer["reason"]).length > 0)
-  facts = {
-    ...facts,
-    reads: record(confirmed["reads"], "confirm.reads"),
-    observerBefore: confirmed["observerBefore"] === null ? null : record(confirmed["observerBefore"], "observerBefore"),
-    observerAfter: confirmed["observerAfter"] === null ? null : record(confirmed["observerAfter"], "observerAfter"),
-  }
+  facts = { ...facts, reads: confirmReads, observerBefore, observerAfter }
 
   const diagnostics = record(await rpc.call("diagnostics", {}), "diagnostics")
   const deliverySends = number(diagnostics["deliverySends"], "deliverySends")

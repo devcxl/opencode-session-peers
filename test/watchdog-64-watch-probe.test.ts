@@ -165,6 +165,7 @@ describe("W1 actual host + actual modules composition", () => {
 
         const hello = record(await surface.call("hello"))
         expect(hello).toMatchObject({ ok: true, version: "2.3.0-watchdog-lifecycle.1", directory: LOCATION })
+        const activationID = hello["activationID"] as string
 
         const enrolled = record(await surface.call("enroll", {
           callerSessionID: INITIATOR,
@@ -188,6 +189,13 @@ describe("W1 actual host + actual modules composition", () => {
         const pausedOutcome = subrecord(paused["outcome"])
         expect(pausedOutcome).toMatchObject({ ok: true })
         const pausedTask = subrecord(pausedOutcome["task"])
+        const pausedGeneration = pausedTask["generation"] as number
+        const pausedVersion = pausedTask["version"] as number
+        const pausedAttempts = subrecord(pausedTask["attempts"])
+        expect(pausedTask["taskState"]).toBe("not-started")
+        expect(pausedTask["watchState"]).toBe("paused")
+        expect(pausedTask["ownership"]).toBe("this-instance")
+        expect(pausedAttempts["used"]).toBe(0)
         const stop = subrecord(paused["stop"])
         expect(stop).toMatchObject({ barrier: "stored", drained: true, timedOut: false, quiesced: true })
 
@@ -217,7 +225,7 @@ describe("W1 actual host + actual modules composition", () => {
         expect(challenge.length).toBeGreaterThan(0)
         expect(termsDigest.length).toBeGreaterThan(0)
         const prepareEvidence = subrecord(prepare["evidence"])
-        expect(prepareEvidence).toMatchObject({ kind: "stable", directory: LOCATION })
+        expect(prepareEvidence).toMatchObject({ kind: "stable", directory: LOCATION, executionState: "idle" })
         expect(prepare["reads"]).toMatchObject({ snapshots: 2, permissions: 2, asks: 2 })
 
         const confirm = record(await surface.call("recovery", {
@@ -234,7 +242,23 @@ describe("W1 actual host + actual modules composition", () => {
         const confirmPayload = subrecord(confirm["payload"])
         expect(confirmPayload).toMatchObject({ ok: true })
         const confirmTask = subrecord(confirmPayload["task"])
-        expect(confirmTask["generation"] as number).toBeGreaterThan(pausedTask["generation"] as number)
+        expect(confirmTask["generation"]).toBe(pausedGeneration + 1)
+        expect(confirmTask["version"]).toBe(pausedVersion + 1)
+        expect(confirmTask["taskID"]).toBe(taskID)
+        expect(confirmTask["targetSessionID"]).toBe(INITIATOR)
+        expect(confirmTask["ownership"]).toBe("this-instance")
+        expect(confirmTask["taskState"]).toBe("not-started")
+        expect(confirmTask["watchState"]).toBe("active")
+        expect(subrecord(confirmTask["attempts"])["used"]).toBe(pausedAttempts["used"])
+        const confirmReview = subrecord(confirmPayload["review"])
+        expect(confirmReview["oldOwnerActivation"]).toBe(activationID)
+        expect(confirmReview["newOwnerActivation"]).toBe(activationID)
+        expect(confirm["reads"]).toMatchObject({ snapshots: 2, permissions: 2, asks: 2 })
+        const observerBefore = confirm["observerBefore"]
+        const observerAfter = confirm["observerAfter"]
+        for (const observation of [observerBefore, observerAfter]) {
+          if (observation !== null) expect(subrecord(observation)["state"]).toBe("unknown")
+        }
         const confirmEvidence = subrecord(confirm["evidence"])
         expect(confirmEvidence).toMatchObject({ kind: "stable" })
         expect(confirmEvidence["inboxCursor"]).toBe(prepareEvidence["inboxCursor"])

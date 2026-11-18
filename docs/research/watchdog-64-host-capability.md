@@ -232,7 +232,9 @@ database.
   `deliver` row is covered by core, but a user-input `deliver` is not;
 - model-work transitions, execution `starting`/`running`/`suspended`, and retry:
   require a real turn, a provider failure or the deterministic stub;
-- permission asks: no public probe entry;
+- permission request matrix (create/list/reply): public HTTP entries exist, but
+  W2 owns the pending/clear run; session-peers peer asks/replies need actual
+  action composition, not the host public API;
 - aborting while host initialization is blocked: only the public adapter's
   pre-aborted and post-start abort paths are observed;
 - typed late abort, close timeout and quarantine on the candidate: pure S1
@@ -509,22 +511,30 @@ prepare response returned to harness memory; view/confirm return null and the
 JSON report/probe/server logs do not contain it.
 
 The scenario creates isolated scratch sessions A and B; A is the ordinary alert
-task target/initiator and B is a bystander. It enrolls A, pauses through the
-actual `watch.control`, awaits the actual `TaskStopReport` and requires
-`quiesced=true`, then prepares/confirms a same-activation `resume-monitoring`
-recovery with the fresh candidate collector. It captures the actual new
-generation, the actual old-generation finalizer refusal, `observer.observationFor`
-before/after confirm, a delegates-to-actual correction-delivery count (expected
-0), and the real S1 inbox cursor/ordinal before/after. The actual recovery
-collector runs two permission rounds, two ask rounds and two snapshots per
-evidence call; with empty asks the reply count is genuinely zero, not claimed as
-a non-empty ask matrix.
+task target/initiator and B is a bystander. It enrolls A but never begins a
+business/report turn: the task is `not-started`, execution is idle and there is
+zero in-flight work. It pauses through the actual `watch.control`, awaits the
+actual `TaskStopReport` and requires `quiesced=true`, then prepares/confirms a
+same-activation `resume-monitoring` recovery with the fresh candidate collector.
+It captures the actual new generation (exactly old + 1), exact version (paused +
+1), unchanged task/target/ownership/attempts, review old/new owner equal to the
+private activation, the actual old-generation finalizer refusal,
+`observer.observationFor` before/after confirm (must be null or `unknown`, never
+an untrusted ready claim), a delegates-to-actual correction-delivery count
+(expected 0), and the real S1 inbox cursor/ordinal before/after. Confirm's own
+collector reads are pinned to two snapshots, two permission rounds and two ask
+rounds; with empty asks the reply count is genuinely zero, not claimed as a
+non-empty ask matrix. The actual recovery collector runs these two rounds per
+evidence call.
+
+This is an ordinary **control-only** path, not evidence that a real running
+session can be paused/quiesced: W1 never starts or drains a model turn.
 
 This checkpoint implements the runner and a real-plugin-setup composition test.
 It has **not** run the candidate watch scenario; the parent runs it. W1 does not
-cover permission/form pending-clear, real ask/reply actions, revoke-pending,
-scope/boot negative variants, retry, execution states, blocked-init abort,
-subscriber count or production recovery. The pure composition test requires the
+cover real running-session pause/quiescence, permission/form pending-clear,
+real ask/reply actions, revoke-pending, scope/boot negative variants, retry,
+execution states, blocked-init abort, subscriber count or production recovery. The pure composition test requires the
 runtime SQLite gate (Bun 1.4.4 / SQLite >= 3.51.3); under older Bun it skips
 rather than lowering the gate.
 

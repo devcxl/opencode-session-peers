@@ -492,7 +492,7 @@ const claims: readonly CoverageClaim[] = [
 const notCovered = [
   "form/permission pending-clear: the frozen host has public no-model HTTP entries (session form create/reply/cancel and session permission create/reply), but the current core/journal/typed scenarios do not exercise them; deferred to W2",
   "model-work transitions, retry, and delivery of a real user/compaction input: the control move `deliver` row is covered, but these require a real turn or provider failure",
-  "permission asks: no public probe entry",
+  "permission request matrix (create/list/reply) deferred to W2; session-peers peer asks/replies need actual action composition, not the host public API",
   "execution starting/running/suspended and aborting while host initialization is blocked",
   "typed late abort, close timeout and quarantine: pure S1 tests only; the candidate typed run makes no stream/subscriber count claim",
   "full session-peers ordinary/cascade -> source -> rebind, no-extra-queue recovery, #61/#63 integration and UI",
