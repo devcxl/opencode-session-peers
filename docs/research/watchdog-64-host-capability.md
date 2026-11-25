@@ -999,9 +999,10 @@ support or full #64 recovery. Production observation tuples remain empty.
 It uses the same frozen artifact, the same private actual-host/actual-modules
 watch composition, and the committed scripted stub provider
 (`scripts/harness/stub`) as a deterministic local model: no remote endpoint, no
-provider account and no credential. The harness starts every business turn; the
-watchdog never prompts, generates, interrupts or steers, and delivery stays
-`queue` only.
+provider account and no credential. The harness starts the ordinary target
+turns. The watchdog's open/read/enroll/pause/end operations do not start, steer
+or interrupt a turn; an eligible authorized correction can start a new target
+turn through the host's `queue` delivery only, and W5 measures exactly that.
 
 The probe needs a Bun whose embedded SQLite is at least 3.51.3 for the ledger.
 The system Bun 1.3.13 ships SQLite 3.51.2 and is not sufficient; this run used
@@ -1011,39 +1012,49 @@ and `node_modules`). The runner revalidated the artifact path, SHA-256
 `opencode v2.3.0-watchdog-lifecycle.1` before boot.
 
 ```sh
-TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
-  /tmp/opencode/bun-1.4.4/bun-linux-x64/bun \
-  scripts/research/watchdog-64/run-running-probe.ts
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1   /tmp/opencode/bun-1.4.4/bun-linux-x64/bun   scripts/research/watchdog-64/run-running-probe.ts
 ```
 
-### What the probe proves with real turns
+### Measured outcomes
 
 - **A held business turn survives supervision pause.** A real stub turn is held
   in flight; the watchdog observation reports the target running. A real pause
   writes a stored/drained/not-timed-out/quiesced TaskStopReport and a ledger
   stop record bound to task, generation and this activation. The business turn
   is still held after the pause, the session has no terminal outcome, no
-  watchdog prompt was added, and `deliverySends` is zero. A resume-monitoring
-  prepare is then refused with the actual host evidence
+  watchdog prompt was added, and the correction delivery count is zero. A
+  resume-monitoring prepare is then refused with the actual host evidence
   `execution-not-idle`, with no challenge and no generation change. Releasing
   the stub response lets the same turn finish normally; the pause and its proof
-  remain. This proves the watcher pause does not interrupt or wait for the
+  remain. **Measured:** the watcher pause does not interrupt or wait for the
   target business turn.
 - **A timeout is not a quiescence proof.** A fault-controlled private wrapper
   parks a real `CorrectionDeliveryPort.send` *before* its real host port call
   (the report labels this injected). The pause's bounded drain times out:
   `drained=false`, `timedOut=true`, `quiesced=false`, the ledger stop record
   stays `stopping`, the attempt stays `sending`, and recovery prepare gets no
-  challenge. Releasing the wrapper records the real accepted admission; because
-  acceptance is not a receipt the attempt remains open. The target's real
-  correction turn then receives a receipt refusal (`task-paused`), and only a
-  paused retry writes `quiesced`. The same task sends no second correction.
-- **Real bounded correction reaches the cap.** A fresh task with a real `begin`
-  report and a real `limited-correction` grant runs three real scripted
+  challenge. The actual port-call counter does not advance while the wrapper is
+  parked (measured 0), and after release it advances exactly once. Releasing the
+  wrapper records the real accepted admission; because acceptance is not a
+  receipt the attempt remains open. The target's real correction turn receives
+  a `task-paused` receipt refusal. The probe then reads the authoritative
+  snapshot `open` flag (the domain `isCorrectionAttemptOpen` projection), and
+  only when `open=false`, no permit was issued and the refusal is recorded does
+  a paused retry write `quiesced`. **Measured:** a real tracked send timeout is
+  not proof, and an open attempt is never counted closed.
+- **Fresh real bounded correction reaches the cap.** A fresh task with a real
+  `begin` report and a real `limited-correction` grant runs three real scripted
   correction turns (receipt, permit, progress). `attempts.used` reaches 3/3,
-  exactly three correction prompts and sends occur, no fourth attempt appears
-  after the observation and idle windows, and the view reports
-  `attempt-limit`. Nothing is replayed.
+  exactly three correction prompts and three actual delivery-port calls occur,
+  no fourth attempt appears after the observation and idle windows, and the
+  view reports `attempt-limit`. Nothing is replayed. **Measured.**
+- **Post-resume correction is a real check, not a pass by construction.** After
+  a real recovery confirm, W5 compares the persisted granted correction grant
+  generation with the recovered task generation, then waits a measured bounded
+  window for a real second reservation/send/receipt/recovery. It can pass only
+  when the task identity, next generation, next ordinal, real send, continue
+  permit, recovery and no-replay facts all hold. In this artifact it did not
+  occur; the run records a blocker (below), not a success.
 - **States are observed, not assumed.** The ledger/view phases, the injected
   send's `sending`/timeout/`accepted`/`receipted` sequence, the host execution
   state, the watcher stop state and the view's 3/3 limit are recorded as facts.
@@ -1054,15 +1065,16 @@ TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
   a real form. Pausing each task leaves the watch paused while the business turn
   is still running and the request still pending. Fresh recovery prepare is
   refused with `permission-pending` for the permission case and with
-  `execution-not-idle` (the real running turn precedes the form check) for the
-  form case, with no challenge and no generation change. Clearing the
-  permission/form does not clear the pause. The watcher's quiescence proof is
-  the executor's own; it is not presented as a claim that the business wait
-  ended.
+  `execution-not-idle` for the form case; the real running turn precedes the
+  form check in the collector, so this run did **not** observe `forms-pending`.
+  There is no challenge and no generation change. Clearing the permission/form
+  does not clear the pause. The watcher's quiescence proof is the executor's
+  own; it is not presented as a claim that the business wait ended.
 - **Isolation.** The live registry digest stayed
-  `c77ba51db432c013876a97194ad2b8f9` before and after; the scratch instance
-  stopped after SIGTERM (pid 1935096, port 37313) with its port closed; the
-  stub stopped.
+  `de70de84742f9f7b5a82a6299ace0377` before and after; the scratch instance
+  stopped after SIGTERM (pid 1944625, port 35613) with its port closed. The
+  report records the stub as stopped only after `stop()` resolved
+  (`attempted=true, stopped=true`); clearing the handle is not evidence.
 
 ### What is still synthetic, injected or a fixture
 
@@ -1081,20 +1093,21 @@ TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
   private entry. Production `VERIFIED_APP_TUPLES` and
   `VERIFIED_OBSERVATION_TUPLES` remain unchanged.
 
-### Blocked: post-resume correction cannot re-baseline
+### Blocked: post-resume correction did not re-baseline in the measured wait
 
 The run is **blocked, not green**. The real recovery prepare/confirm succeeded:
-generation advanced 1→2, the new limited-correction grant is `granted` for
-generation 2, the task is active and cumulative attempts stayed at 1. The
-observer nevertheless reports, for the same existing session, forever:
+generation advanced 1→2, the persisted grant is `granted` with generation 2 and
+mode `limited-correction`, the task is active and cumulative attempts stayed at
+1. **Measured for 20 s:** no second correction attempt appeared, the delivery
+count stayed 1 and the correction prompt count stayed 1. The observer reported:
 
 ```
 state=unknown, trusted=false, waitsPartial=true,
 reason="session predates continuous observation; event-only wait sources incomplete"
 ```
 
-No second correction is sent and no second correction prompt appears after
-15 s. The cause is in the observer, not the correction gate:
+The measured wait is not a claim of “forever”. Source inspection explains why
+the observed failure is expected to persist:
 
 - `src/watch/observe.ts:194` — `clearSessionFacts` sets `lifecycleCovered=false`.
 - `src/watch/observe.ts:209-219` — `resetTargetFacts`, called on an
@@ -1103,26 +1116,29 @@ No second correction is sent and no second correction prompt appears after
 - `src/watch/observe.ts:260-275` — `session.created` restores coverage only for
   a session ID absent from `everSeenSessions`; the recovered session's ID was
   already seen and the host emits no second creation.
-- `src/watch/observe.ts:926-930` — with coverage false, `observe()` always
-  returns untrusted `unknown`.
+- `src/watch/observe.ts:926-930` — with coverage false, `observe()` returns
+  untrusted `unknown`.
 - `src/watch/observe.ts:112-127` — the observer deps carry no session
   observation port, so the typed recovery evidence is not fed back to restore a
   baseline.
 
-Both cases are blocked: the same observer that had covered the session before
-the generation change, and a new observer that starts afterwards, because the
-session already exists and has no `session.created` event after that observer
-starts. The only covered case is a session created after the observer started
-and never regenerated; that is the fresh-task correction lane above. The report
-records these conditions and that typed recovery evidence is not fed back to the
-observer. The probe
-does not synthesize coverage, whitelist the gate or mark the post-resume claim
-passed. Report: `/tmp/opencode/opencode/watch64-W5-report.3aebe0.json`
-(`ok=false`, `blocked=true`, 149 checks / 148 green / 1 deliberately blocked;
-7 of 8 claims verified).
+The **same-observer** condition is measured. A **new observer instance** starting
+after recovery is **not measured** here; source suggests it is blocked too
+because the existing session has no creation event after that observer starts.
+That case is listed under not covered and is not claimed as measured. The
+covered case remains a session created after the observer started and never
+regenerated; that is the fresh-task correction lane above.
+
+The probe does not synthesize coverage, whitelist the gate or mark the
+post-resume claim passed. Report:
+`/tmp/opencode/opencode/watch64-W5-report.5b65a0.json`
+(`ok=false`, `blocked=true`, 151 checks / 150 green / 1 blocked;
+7 of 8 claims verified, 1 blocked).
 
 ### Not covered by W5
 
+- A new observer instance starting after recovery for an existing session: not
+  instantiated or measured; source inference only.
 - The real held-stop race, limited derived-grant revoke, cross-owner host paths,
   grandchild/sibling matrices and restart/迁移 transfers remain unproven here.
 - Provider retry and execution `starting`/`suspended` states: no provider

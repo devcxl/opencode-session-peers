@@ -2,28 +2,35 @@
  * W5 isolated real-turn probe: a running business turn beside the watchdog.
  *
  * The private watch plugin is the same actual-host/actual-modules composition
- * as W1–W4. The target's turn is driven by the harness through the committed
- * scripted stub provider (`scripts/harness/stub`), not by a remote model. The
- * watchdog never starts, steers or interrupts a business turn; delivery stays
- * `queue` only.
+ * as W1–W4. The harness starts the ordinary target turns through the committed
+ * scripted stub provider (`scripts/harness/stub`), not a remote model. The
+ * watchdog's open/read/enroll/pause/end operations never start, steer or
+ * interrupt a turn; an eligible authorized correction can start a new target
+ * turn through the host's `queue` delivery only, and W5 measures exactly that.
  *
- * What this lane adds over W1–W4 is real, running business work:
+ * What this lane checks, with the measured outcome in the current artifact:
  *
- *   A. a held target turn genuinely stays running across a supervision pause;
- *      the watcher stop proof is independent and valid, and resume-monitoring
- *      refuses on the actual host execution-not-idle evidence until the turn ends;
- *   B. a fault-controlled wrapper parks a real `CorrectionDeliveryPort.send`
- *      before its real host call, so the stop coordinator's bounded drain
- *      times out; the timeout writes no proof and the ledger stays `stopping`;
- *      after release, the accepted-but-unreceipted attempt still blocks proof
- *      until the target's real receipt is seen;
- *   C. a legitimate stop/resume issues a new limited-correction grant; real
- *      correction turns execute after the generation change, the cumulative
- *      three-attempt cap is reached, and no attempt or prompt is replayed;
- *   D. the ledger/view phases and host execution states are captured as facts;
- *   E. a real child-session shell permission and question form are pending at
- *      pause time; fresh resume evidence refuses with permission-pending /
- *      forms-pending while the pause itself stays paused after the wait clears.
+ *   A. intended: a held target turn stays running across a supervision pause
+ *      while the watcher stop proof remains independent and valid; measured:
+ *      yes, and resume-monitoring is refused on actual host
+ *      execution-not-idle evidence until the turn ends.
+ *   B. intended: a fault-controlled wrapper parks a real
+ *      `CorrectionDeliveryPort.send` before its real host call, the bounded
+ *      drain times out without proof, and release plus the real receipt
+ *      eventually allow a paused retry to quiesce; measured: yes, with the
+ *      wrapper delay explicitly injected.
+ *   C. intended: a fresh real limited-correction task reaches the cumulative
+ *      three-attempt cap without replay; measured: yes. The separate
+ *      post-resume correction check is measured against the real observer: it
+ *      is allowed to pass only when a real second reservation/send/receipt/
+ *      recovery appears; in the current artifact it did not within the bounded
+ *      wait, so the run records a blocker instead of a pass.
+ *   D. intended: ledger/view phases and host execution states are recorded as
+ *      facts; measured: yes.
+ *   E. intended: real child-session shell permission and question form are
+ *      pending at pause time and fresh resume evidence refuses; measured:
+ *      permission-pending for the shell permission, execution-not-idle for the
+ *      question form (the running turn precedes the form check).
  *
  * The injected delivery hold is labeled as injected. It is not presented as a
  * slow host adapter or as the provider hold in A.
@@ -81,6 +88,13 @@ import {
   type SafeSnapshotSummary,
 } from "./safe-facts.ts"
 import { createWatchRpc, type WatchRpc } from "./watch-rpc.ts"
+import {
+  attemptClosure,
+  evaluateResumeAttempt,
+  stopStubHandle,
+  type ResumeFacts,
+  type StubStopFacts,
+} from "./running-facts.ts"
 import { W5_CORRECTION_TUPLE } from "./watch-plugin/protocol.ts"
 import { redactNonces } from "./wait-facts.ts"
 
@@ -181,11 +195,15 @@ const claims: readonly CoverageClaim[] = [
     prefixes: ["delivery."],
     requires: [
       "delivery.heldInFlight",
+      "delivery.actualPortCallsWhileHeld",
+      "delivery.actualPortCallsAfterRelease",
+      "delivery.attemptClosed",
       "delivery.timeout",
       "delivery.noProof",
       "delivery.noForcedTakeover",
       "delivery.acceptedRecorded",
-      "delivery.receiptCloses",
+      "delivery.receiptRefusedPermit",
+      "delivery.openAfterReceipt",
       "delivery.proofAfterReceipt",
     ],
   },
@@ -230,7 +248,7 @@ const claims: readonly CoverageClaim[] = [
     name: "live service registry untouched",
     group: "isolation",
     prefixes: ["isolation."],
-    requires: ["isolation.liveServiceUntouched", "isolation.allServersStopped"],
+    requires: ["isolation.liveServiceUntouched", "isolation.allServersStopped", "isolation.stubStopped"],
   },
 ]
 const notCovered = [
@@ -238,6 +256,7 @@ const notCovered = [
   "provider retry and execution starting/suspended states: no provider failure or stream retry was induced",
   "a stale-generation receipt crossing a real recovery: the recovery gate requires no open attempt, so an unreceipted attempt cannot legitimately cross a generation change",
   "transfer-only owner-change semantics: W5 uses only same-activation resume-monitoring; whether a previously active watch stays active or becomes paused after transfer-only is under independent spec review and is not claimed either way",
+  "a new observer instance starting after recovery for an existing session: not instantiated or measured in W5; the source suggests the same lifecycle-coverage gap, but that case is code inference only",
   "limited derived-grant revoke, cross-owner host paths, grandchild/sibling matrix and the real held-stop race",
   "production entry, production tuple/whitelist support and full #64 recovery",
 ]
@@ -306,6 +325,8 @@ interface TurnSnapshot {
     readonly closedAt: number | null
     readonly stopReason: string | null
   }[] | null
+  /** Authoritative snapshot decision from the private probe. */
+  readonly open: boolean | null
   readonly grant: {
     readonly state: string
     readonly version: number
@@ -347,6 +368,7 @@ const scenarios: Record<string, unknown> = {}
 const nonces = new Set<string>()
 let instance: InstanceHandle | undefined
 let stub: StubHandle | undefined
+let stubStop: StubStopFacts = { attempted: false, stopped: false, observed: "not started" }
 let rpc: WatchRpc | undefined
 let api: HostApi | undefined
 let client: ReturnType<typeof createClient> | undefined
@@ -416,6 +438,7 @@ function captureTurnState(raw: unknown): TurnSnapshot {
       observation: null,
       stop: null,
       attempts: null,
+      open: null,
       grant: null,
       gate: null,
       view: null,
@@ -471,6 +494,7 @@ function captureTurnState(raw: unknown): TurnSnapshot {
             stopReason: nullableString(entry["stopReason"]),
           }
         })
+  const open = typeof response["open"] === "boolean" ? response["open"] : null
   const grantRaw = isRecord(response["grant"]) ? response["grant"] : null
   const grant =
     grantRaw === null
@@ -551,7 +575,7 @@ function captureTurnState(raw: unknown): TurnSnapshot {
     hostRaw === null || hostRaw === undefined
       ? null
       : captureHost(hostRaw)
-  return { available: true, task, observation, stop, attempts, grant, gate, view, host }
+  return { available: true, task, observation, stop, attempts, open, grant, gate, view, host }
 }
 
 function captureHost(value: unknown): SafeSnapshotSummary {
@@ -985,20 +1009,24 @@ async function deliveryHoldScenario(): Promise<{ sessionID: string; taskID: stri
   checks.equal("correction.participation", shown.task?.participation, "seen")
 
   // Park the real delivery before its real host call, then confirm the grant.
+  const sendsBefore = (await diagnostics()).deliverySends
   await rpc.call("deliveryControl", { operation: "hold" })
   task = await grant(session.id, task.taskID, shown.task?.version ?? task.version, "delivery")
 
   // The observer reaches an idle candidate and the executor attempts a real
-  // send; the injected wrapper parks it before the real port call.
+  // send; the injected wrapper parks it before the real port call. The actual
+  // port counter must not advance while the wrapper is parked.
   await waitFor(
     "delivery held in flight",
     () => diagnostics(),
     (diag) => diag.deliveryHeldCalls >= 1,
     20_000,
   )
+  const heldDiagnostics = await diagnostics()
   const inFlight = await turnState(session.id, task.taskID)
   checks.equal("delivery.heldInFlight", inFlight.attempts?.[0]?.phase, "sending")
-  checks.add("delivery.heldInFlight", (await diagnostics()).deliveryHeldCalls >= 1)
+  checks.add("delivery.heldWrapperEntry", heldDiagnostics.deliveryHeldCalls >= 1, heldDiagnostics.deliveryHeldCalls)
+  checks.equal("delivery.actualPortCallsWhileHeld", heldDiagnostics.deliverySends, sendsBefore)
 
   const paused = await pause(session.id, task.taskID, inFlight.task?.version ?? task.version)
   checks.equal("delivery.pauseOk", paused.ok, true)
@@ -1009,6 +1037,7 @@ async function deliveryHoldScenario(): Promise<{ sessionID: string; taskID: stri
   checks.equal("delivery.ledgerStopping", stoppedState.stop?.state, "stopping")
   checks.add("delivery.ledgerStoppingClosed", stoppedState.stop?.closedAt === null)
   checks.equal("delivery.attemptStillSending", stoppedState.attempts?.[0]?.phase, "sending")
+  checks.equal("delivery.actualPortCallsAfterTimeout", (await diagnostics()).deliverySends, sendsBefore)
 
   // No forced takeover: recovery sees a stopping stop record and does not even
   // issue a challenge, because the previous safe attempt has not settled.
@@ -1024,9 +1053,9 @@ async function deliveryHoldScenario(): Promise<{ sessionID: string; taskID: stri
   checks.add("delivery.noForcedTakeover", refused.challenge === null)
   checks.equal("delivery.noGeneration", (await turnState(session.id, task.taskID)).task?.generation, task.generation)
 
-  // Release the wrapper: the real send reaches the host and the accepted
+  // Release the wrapper: exactly one real port call is made, and the accepted
   // admission is recorded on the same attempt/generation. Admission is not a
-  // receipt, so the attempt remains open and the proof is still refused.
+  // receipt, so the attempt stays open and the proof is still refused.
   await rpc.call("deliveryControl", { operation: "release" })
   const accepted = await waitFor(
     "delivery outcome recorded",
@@ -1035,7 +1064,8 @@ async function deliveryHoldScenario(): Promise<{ sessionID: string; taskID: stri
     20_000,
   )
   checks.equal("delivery.acceptedRecorded", lastAttempt(accepted)?.phase, "accepted")
-  checks.equal("delivery.sendCount", (await diagnostics()).deliverySends, 1)
+  checks.equal("delivery.actualPortCallsAfterRelease", (await diagnostics()).deliverySends, sendsBefore + 1)
+  checks.equal("delivery.sendCount", (await diagnostics()).deliverySends - sendsBefore, 1)
   // Wait for the real correction turn's receipt (refused because paused).
   const receipted = await waitFor(
     "delivery receipt seen",
@@ -1043,31 +1073,48 @@ async function deliveryHoldScenario(): Promise<{ sessionID: string; taskID: stri
     (state) => lastAttempt(state)?.phase === "receipted",
     20_000,
   )
-  checks.equal("delivery.receiptCloses", lastAttempt(receipted)?.receiptPermitAt, null)
-  checks.add("delivery.receiptReason", lastAttempt(receipted)?.receiptRefusalReason !== null, lastAttempt(receipted)?.receiptRefusalReason ?? null)
-  checks.add("delivery.attemptNotOpen", lastAttempt(receipted)?.closedAt === null || lastAttempt(receipted)?.phase === "receipted")
+  const receiptAttempt = lastAttempt(receipted)
+  const closure = attemptClosure({
+    open: receipted.open,
+    receiptPermitAt: receiptAttempt?.receiptPermitAt ?? null,
+    receiptRefusalReason: receiptAttempt?.receiptRefusalReason ?? null,
+  })
+  checks.equal("delivery.receiptRefusedPermit", receiptAttempt?.receiptPermitAt, null)
+  checks.equal("delivery.receiptRefusalReason", receiptAttempt?.receiptRefusalReason, "task-paused")
+  checks.add("delivery.attemptClosed", closure.closed, closure.reason)
+  checks.equal("delivery.openAfterReceipt", receipted.open, false)
 
-  // A paused retry now settles the same task and writes the proof only now.
-  const retried = await pause(
-    session.id,
-    task.taskID,
-    receipted.task?.version ?? task.version,
-  )
-  checks.equal("delivery.proofAfterReceipt", retried.stop?.quiesced, true)
-  const finalState = await turnState(session.id, task.taskID)
-  checks.equal("delivery.finalStop", finalState.stop?.state, "quiesced")
-  checks.add("delivery.finalStopClosed", finalState.stop?.closedAt !== null)
-  checks.equal("delivery.finalPaused", finalState.task?.watchState, "paused")
-  checks.equal("delivery.noSecondSend", (await diagnostics()).deliverySends, 1)
+  let proofAfterReceipt = false
+  if (closure.closed) {
+    // A paused retry now settles the same task and writes the proof only now.
+    const retried = await pause(session.id, task.taskID, receipted.task?.version ?? task.version)
+    checks.equal("delivery.proofAfterReceipt", retried.stop?.quiesced, true)
+    proofAfterReceipt = retried.stop?.quiesced === true
+    const finalState = await turnState(session.id, task.taskID)
+    checks.equal("delivery.finalStop", finalState.stop?.state, "quiesced")
+    checks.add("delivery.finalStopClosed", finalState.stop?.closedAt !== null)
+    checks.equal("delivery.finalPaused", finalState.task?.watchState, "paused")
+    checks.equal("delivery.noSecondSend", (await diagnostics()).deliverySends, sendsBefore + 1)
+  } else {
+    checks.fail(
+      "delivery.proofAfterReceipt",
+      `not considered: ${closure.reason ?? "the attempt is open"}`,
+    )
+  }
   scenarios.delivery = {
     sessionID: session.id,
     taskID: task.taskID,
     injectedHold: "private correction-delivery wrapper before the real CorrectionDeliveryPort.send",
     stopTimedOut: paused.stop?.timedOut === true,
     noProofAtTimeout: paused.stop?.quiesced === false,
+    actualPortCallsWhileHeld: heldDiagnostics.deliverySends,
+    actualPortCallsAfterRelease: (await diagnostics()).deliverySends,
+    heldWrapperEntries: heldDiagnostics.deliveryHeldCalls,
     attemptAtTimeout: stoppedState.attempts?.[0]?.phase ?? null,
     attemptAfterRelease: lastAttempt(receipted)?.phase ?? null,
-    proofAfterReceipt: retried.stop?.quiesced === true,
+    attemptOpenAfterReceipt: receipted.open,
+    attemptClosed: closure.closed,
+    proofAfterReceipt,
   }
   return { sessionID: session.id, taskID: task.taskID }
 }
@@ -1172,20 +1219,32 @@ async function boundedCorrectionFreshScenario(): Promise<void> {
   }
 }
 
+/** A bounded, measured wait for the real post-resume correction attempt. */
+const POST_RESUME_WAIT_MS = 20_000
+
 /**
- * The post-resume case. The real recovery confirm succeeds and issues a new
- * limited-correction grant, but the observer cannot regain lifecycle coverage
- * for the same existing session. That is captured as a blocker, not claimed
- * as a correction success and not worked around.
+ * The post-resume case, measured rather than assumed.
+ *
+ * The real recovery must produce a new limited-correction grant for the new
+ * generation. After that, the runner waits for a real second attempt and
+ * evaluates it with the same success rules a fixed implementation must meet.
+ * It is blocked only when no second attempt appears; a partial or incorrect
+ * second attempt is a failure. The current run is blocked by the observer
+ * lifecycle-coverage gap, but the same function turns green if production
+ * later makes the attempt happen and complete.
  */
-async function blockedResumeCorrectionScenario(input: {
+async function resumeCorrectionScenario(input: {
   sessionID: string
   taskID: string
 }): Promise<void> {
+  if (client === undefined) throw new Error("the W5 harness is not started")
   const before = await turnState(input.sessionID, input.taskID)
   const usedBefore = before.task?.attemptsUsed ?? 0
-  const sendsBefore = (await diagnostics()).deliverySends
+  const initialGeneration = before.task?.generation ?? 0
   checks.equal("correction.resume.usedBeforeResume", usedBefore, 1)
+  const sendsBefore = (await diagnostics()).deliverySends
+  const promptsBefore = (await transcript(input.sessionID)).split("[session-peers correction]").length - 1
+
   const resumed = await prepareAndConfirm(
     {
       sessionID: input.sessionID,
@@ -1196,96 +1255,175 @@ async function blockedResumeCorrectionScenario(input: {
     },
     "resume",
   )
-  checks.equal("correction.resume.generation", resumed.task?.generation, (before.task?.generation ?? 0) + 1)
+  checks.equal("correction.resume.recoveryGeneration", resumed.task?.generation, initialGeneration + 1)
   checks.equal("correction.resume.usedPreserved", resumed.task?.attemptsUsed, usedBefore)
-  checks.equal("correction.resume.grantGeneration", resumed.task?.generation, resumed.task?.generation)
   checks.add("correction.resume.recoveryConfirmed", true)
 
-  const afterResume = await waitFor(
-    "post-resume observation",
-    () => turnState(input.sessionID, input.taskID),
-    (state) => state.observation !== null,
-    20_000,
-  ).catch(async () => await turnState(input.sessionID, input.taskID))
-  checks.equal("correction.resume.active", afterResume.task?.watchState, "active")
-  checks.equal("correction.resume.granted", afterResume.grant?.state, "granted")
-  checks.equal("correction.resume.observationUnknown", afterResume.observation?.state, "unknown")
-  checks.equal("correction.resume.observationUntrusted", afterResume.observation?.trusted, false)
-  checks.equal("correction.resume.observationPartial", afterResume.observation?.waitsPartial, true)
+  // The persisted grant must match the recovered task and the new generation.
+  const afterResume = await turnState(input.sessionID, input.taskID)
+  const recoveredGeneration = afterResume.task?.generation ?? 0
+  const grant = afterResume.grant
+  checks.add("correction.resume.grantPresent", grant !== null)
+  checks.equal("correction.resume.grantState", grant?.state, "granted")
+  checks.equal("correction.resume.grantMode", grant?.mode, "limited-correction")
+  checks.equal(
+    "correction.resume.grantGeneration",
+    grant === null ? null : grant.generation,
+    recoveredGeneration,
+  )
   checks.add(
-    "correction.resume.observationReason",
-    afterResume.observation?.reason?.includes("predates continuous observation") === true,
-    afterResume.observation?.reason ?? null,
+    "correction.resume.grantMatchesRecovered",
+    grant !== null &&
+      grant.generation === recoveredGeneration &&
+      recoveredGeneration === initialGeneration + 1,
+    { grantGeneration: grant?.generation ?? null, recoveredGeneration, initialGeneration },
   )
+  checks.equal("correction.resume.active", afterResume.task?.watchState, "active")
 
-  // The legitimate gate never becomes eligible: no second real correction
-  // prompt appears. This is the blocker, not a timing assumption.
-  await sleep(15_000)
-  const later = await turnState(input.sessionID, input.taskID)
-  checks.equal("correction.resume.attemptsUnchanged", later.task?.attemptsUsed, usedBefore)
-  checks.equal("correction.resume.sendsUnchanged", (await diagnostics()).deliverySends, sendsBefore)
-  const prompts = (await transcript(input.sessionID)).split("[session-peers correction]").length - 1
-  checks.equal("correction.resume.promptsUnchanged", prompts, 1)
-  checks.fail(
-    "correction.resume.attempt2",
-    {
-      blocked: "observer cannot regain lifecycle coverage for the same existing session after a generation change",
-      observation: afterResume.observation,
-      task: afterResume.task,
-      grant: afterResume.grant,
-      attempts: afterResume.attempts,
-    },
-  )
-  blocker = {
-    code: "W5_OBSERVER_LIFECYCLE_COVERAGE",
-    message:
-      "Post-resume bounded correction is not reachable: after the real recovery generation change the observer keeps the session's lifecycleCovered=false, so its observation is permanently unknown/untrusted and the correction gate never reopens.",
-    sources: [
-      "src/watch/observe.ts:194 clearSessionFacts sets lifecycleCovered=false",
-      "src/watch/observe.ts:209-219 resetTargetFacts is called on an owner/generation change",
-      "src/watch/observe.ts:1396-1414 fenceTask also calls resetTargetFacts on pause",
-      "src/watch/observe.ts:260-275 session.created restores coverage only for a session ID absent from everSeenSessions",
-      "src/watch/observe.ts:926-930 observe() returns untrusted unknown when lifecycleCovered is false",
-      "src/watch/observe.ts:112-127 createWatchObserver deps carry no session-observation port; typed recovery evidence is never fed back",
-    ],
-    reproduction: {
-      taskID: input.taskID,
-      sessionID: input.sessionID,
-      oldGeneration: before.task?.generation ?? null,
-      newGeneration: later.task?.generation ?? null,
-      grant: later.grant,
-      observation: later.observation,
-      attemptsUsedBefore: usedBefore,
-      attemptsUsedAfterWait: later.task?.attemptsUsed ?? null,
-      deliverySendsBefore: sendsBefore,
-      deliverySendsAfterWait: (await diagnostics()).deliverySends,
-      correctionPrompts: prompts,
-      note: "same task identity, active watch, granted generation-2 correction, zero new correction prompts for 15 s",
-      conditions: {
-        sameObserverPreviouslyCovered:
-          "blocked: resetTargetFacts clears lifecycleCovered on the generation change and pause fence",
-        newObserverExistingSession:
-          "blocked too: the session already exists, so a new observer sees no session.created and cannot restore coverage",
-        coveredOnlyCase:
-          "a session created after the observer started and never regenerated (the fresh correction lane above)",
-        typedRecoveryEvidenceFedBackToObserver: false,
+  // A real second attempt must appear within the measured bounded wait. The
+  // wait stops early on recovery; otherwise the last observed state is judged.
+  const deadline = Date.now() + POST_RESUME_WAIT_MS
+  let latest = afterResume
+  while (Date.now() < deadline) {
+    latest = await turnState(input.sessionID, input.taskID)
+    const next = latest.attempts?.find((attempt) => attempt.ordinal === usedBefore + 1)
+    if (next !== undefined && next.phase === "recovered") break
+    await sleep(POLL_MS)
+  }
+  const promptsAfter = (await transcript(input.sessionID)).split("[session-peers correction]").length - 1
+  const facts: ResumeFacts = {
+    expectedTaskID: input.taskID,
+    expectedSessionID: input.sessionID,
+    initialGeneration,
+    initialAttempts: usedBefore,
+    taskID: latest.task?.taskID ?? "",
+    targetSessionID: latest.task?.targetSessionID ?? "",
+    generation: latest.task?.generation ?? 0,
+    attemptsUsed: latest.task?.attemptsUsed ?? 0,
+    attempts: (latest.attempts ?? []).map((attempt) => ({
+      ordinal: attempt.ordinal,
+      phase: attempt.phase,
+      claimedGeneration: attempt.claimedGeneration,
+      receiptPermitAt: attempt.receiptPermitAt,
+      receiptRefusalReason: attempt.receiptRefusalReason,
+      recoveredAt: attempt.recoveredAt,
+    })),
+    sendsBefore,
+    sendsAfter: (await diagnostics()).deliverySends,
+    promptsBefore,
+    promptsAfter,
+    boundedWaitMs: POST_RESUME_WAIT_MS,
+  }
+  const verdict = evaluateResumeAttempt(facts)
+  const nextAttempt = facts.attempts.find((attempt) => attempt.ordinal === usedBefore + 1) ?? null
+  checks.add("correction.resume.observation", true, latest.observation)
+  checks.add("correction.resume.attempt2", verdict.status === "passed", {
+    status: verdict.status,
+    reason: verdict.reason,
+    details: verdict.details,
+    observation: latest.observation,
+    task: latest.task,
+    grant: latest.grant,
+  })
+  if (verdict.status === "passed") {
+    checks.add(
+      "correction.resume.identity",
+      facts.taskID === input.taskID && facts.targetSessionID === input.sessionID,
+    )
+    checks.add(
+      "correction.resume.attemptGeneration",
+      nextAttempt !== null && nextAttempt.claimedGeneration === recoveredGeneration,
+      { claimedGeneration: nextAttempt?.claimedGeneration ?? null, recoveredGeneration },
+    )
+    checks.add(
+      "correction.resume.attemptOrdinal",
+      nextAttempt !== null && nextAttempt.ordinal === usedBefore + 1,
+      { expected: usedBefore + 1, observed: nextAttempt?.ordinal ?? null },
+    )
+    checks.add(
+      "correction.resume.receipt",
+      nextAttempt !== null && nextAttempt.receiptPermitAt !== null && nextAttempt.recoveredAt !== null,
+      { permitAt: nextAttempt?.receiptPermitAt ?? null, recoveredAt: nextAttempt?.recoveredAt ?? null },
+    )
+    checks.add(
+      "correction.resume.send",
+      facts.sendsAfter - facts.sendsBefore >= 1,
+      { before: facts.sendsBefore, after: facts.sendsAfter },
+    )
+    checks.add(
+      "correction.resume.noReplay",
+      facts.promptsAfter === facts.attemptsUsed && facts.attempts.length === facts.attemptsUsed,
+      { prompts: facts.promptsAfter, attemptsUsed: facts.attemptsUsed, rows: facts.attempts.length },
+    )
+  }
+
+  if (verdict.status === "blocked") {
+    blocker = {
+      code: "W5_OBSERVER_LIFECYCLE_COVERAGE",
+      message:
+        `Within the measured ${POST_RESUME_WAIT_MS} ms after a real recovery generation change, no second correction attempt appeared; ` +
+        `the observer stayed ${latest.observation?.state ?? "absent"} ` +
+        `(${latest.observation?.reason ?? "no reason"}), and the correction gate never reopened. ` +
+        "Source inspection indicates there is no path to restore lifecycle coverage for this existing session; " +
+        "the longer-term and new-observer cases are inferred from source, not measured here.",
+      sources: [
+        "src/watch/observe.ts:194 clearSessionFacts sets lifecycleCovered=false",
+        "src/watch/observe.ts:209-219 resetTargetFacts is called on an owner/generation change",
+        "src/watch/observe.ts:1396-1414 fenceTask also calls resetTargetFacts on pause",
+        "src/watch/observe.ts:260-275 session.created restores coverage only for a session ID absent from everSeenSessions",
+        "src/watch/observe.ts:926-930 observe() returns untrusted unknown when lifecycleCovered is false",
+        "src/watch/observe.ts:112-127 createWatchObserver deps carry no session-observation port; typed recovery evidence is never fed back",
+      ],
+      reproduction: {
+        measured: {
+          taskID: input.taskID,
+          sessionID: input.sessionID,
+          oldGeneration: initialGeneration,
+          newGeneration: facts.generation,
+          boundedWaitMs: POST_RESUME_WAIT_MS,
+          observation: latest.observation,
+          attemptsUsedBefore: usedBefore,
+          attemptsUsedAfterWait: facts.attemptsUsed,
+          deliverySendsBefore: facts.sendsBefore,
+          deliverySendsAfterWait: facts.sendsAfter,
+          correctionPromptsBefore: facts.promptsBefore,
+          correctionPromptsAfter: facts.promptsAfter,
+          grant: latest.grant,
+          note: "same task identity, active watch, granted generation-2 correction, no second correction attempt in the measured wait",
+        },
+        inferred: {
+          sameObserverPreviouslyCovered:
+            "source indicates lifecycleCovered stays false after the generation change; only the measured wait and observation above are direct evidence",
+          newObserverExistingSession:
+            "not measured; source indicates an existing session also has no session.created after a new observer starts",
+          coveredOnlyCase:
+            "a session created after the observer started and never regenerated (the fresh correction lane above)",
+          typedRecoveryEvidenceFedBackToObserver: false,
+        },
       },
-    },
+    }
   }
   scenarios.postResumeCorrection = {
     sessionID: input.sessionID,
     taskID: input.taskID,
     recoveryConfirmed: true,
-    generation: later.task?.generation ?? null,
-    grant: later.grant,
-    observation: later.observation,
-    attemptsUsed: later.task?.attemptsUsed ?? null,
-    sends: (await diagnostics()).deliverySends,
-    prompts,
-    blocked: true,
+    generation: facts.generation,
+    grant: latest.grant,
+    observation: latest.observation,
+    attemptsUsed: facts.attemptsUsed,
+    sends: facts.sendsAfter,
+    prompts: facts.promptsAfter,
+    status: verdict.status,
+    blocked: verdict.status === "blocked",
+    boundedWaitMs: POST_RESUME_WAIT_MS,
+    verdict: { status: verdict.status, reason: verdict.reason, details: verdict.details },
     conditions: {
-      sameObserverPreviouslyCovered: true,
-      newObserverExistingSession: true,
+      sameObserverPreviouslyCovered: { measured: true, status: verdict.status },
+      newObserverExistingSession: {
+        measured: false,
+        inferred: true,
+        note: "not instantiated; source suggests the same coverage gap for an existing session",
+      },
       coveredOnlyCase: "session created after observer start and never regenerated",
       typedRecoveryEvidenceFedBackToObserver: false,
     },
@@ -1345,8 +1483,13 @@ async function statesScenario(): Promise<void> {
   checks.equal("states.finalTask", deliveryState.task?.watchState, "active")
   checks.equal("states.finalStop", deliveryState.stop?.state, null)
   checks.equal("states.viewAttempts", view.attempts.used, correction["usedAtCap"] ?? 3)
-  checks.equal("states.postResumeBlocked", postResume["blocked"], true)
-  checks.equal("states.postResumeUnknown", record(postResume["observation"], "postResume.observation")["state"], "unknown")
+  checks.equal("states.postResumeStatusRecorded", typeof postResume["status"], "string")
+  checks.equal("states.postResumeWait", postResume["boundedWaitMs"], POST_RESUME_WAIT_MS)
+  checks.add(
+    "states.postResumeObservation",
+    postResume["observation"] !== null,
+    isRecord(postResume["observation"]) ? postResume["observation"] : null,
+  )
   checks.add("states.viewActual", typeof view.correction?.actual === "string", view.correction?.actual ?? null)
   checks.add("states.hostExecution", typeof deliveryState.host?.execution?.state === "string", deliveryState.host?.execution?.state ?? null)
   checks.add("states.retryObserved", deliveryState.host?.retryPresent === false, deliveryState.host?.retryPresent ?? null)
@@ -1367,8 +1510,13 @@ async function statesScenario(): Promise<void> {
     },
     postResume: {
       generation: postResume["generation"],
+      status: postResume["status"],
       blocked: postResume["blocked"],
+      boundedWaitMs: postResume["boundedWaitMs"],
       observation: postResume["observation"],
+      attemptsUsed: postResume["attemptsUsed"],
+      sends: postResume["sends"],
+      prompts: postResume["prompts"],
     },
     view: { actual: view.correction?.actual ?? null, attempts: view.attempts },
     hostExecution: deliveryState.host?.execution?.state ?? null,
@@ -1619,7 +1767,7 @@ try {
 
   await heldBusinessScenario()
   const delivery = await deliveryHoldScenario()
-  await blockedResumeCorrectionScenario(delivery)
+  await resumeCorrectionScenario(delivery)
   await boundedCorrectionFreshScenario()
   await statesScenario()
   await childPendingScenario()
@@ -1644,12 +1792,9 @@ try {
   } else {
     checks.add("isolation.cleanupConfirmed", true)
   }
-  try {
-    await stub?.stop()
-  } catch (error) {
-    checks.add("isolation.stubStopped", false, String(error))
-  }
+  stubStop = await stopStubHandle(stub)
   stub = undefined
+  checks.add("isolation.stubStopped", stubStop.stopped, stubStop)
 }
 
 const serverRecords = ledger.records.map((entry) => ({
@@ -1671,7 +1816,6 @@ checks.add("isolation.liveServiceUntouched", liveUntouched, {
   after: liveAfter.digest,
 })
 checks.add("isolation.allServersStopped", ledger.unconfirmed.length === 0)
-checks.add("isolation.stubStopped", stub === undefined)
 
 const completedGroups = new Set<CoverageGroup>(["isolation"])
 if (runningCompleted) completedGroups.add("watch")
@@ -1701,7 +1845,8 @@ const reportFor = (reportOk: boolean, failure: string | null, failedNames: reado
     liveServiceUntouched: liveUntouched,
     serviceJsonState: liveBefore.digest === MISSING ? "missing" : "present",
     servers: serverRecords,
-    stubStopped: stub === undefined,
+    stubStopped: stubStop.stopped,
+    stubStop,
   },
   resources: {
     scratchRoot,

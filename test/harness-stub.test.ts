@@ -21,6 +21,7 @@ import {
   STUB_PROVIDER_ID,
   STUB_URL_ENV,
   REPO_ROOT,
+  projectConfigText,
   scratchLayout,
 } from "../scripts/harness/paths.ts"
 import { expectationsMet, type Expectation, type SessionSummary } from "../scripts/harness/report.ts"
@@ -405,6 +406,22 @@ describe("the provider plugin and its environment", () => {
     const plain = scratchLayout(WORK, "stub-plugin-plain")
     prepareScratch(plain, { plugins: [] })
     expect(existsSync(plain.stubProvider)).toBe(false)
+  })
+
+  test("project settings cannot override the schema, sharing or plugin isolation keys", () => {
+    expect(() =>
+      projectConfigText(["/plugin/under-test"], {
+        $schema: "https://evil.invalid/config.json",
+        share: "enabled",
+        plugins: ["/plugin/other"],
+      }),
+    ).toThrow("projectSettings may not override")
+    const written = JSON.parse(
+      projectConfigText(["/plugin/under-test"], { permissions: [{ action: "shell", resource: "*", effect: "ask" }] }),
+    ) as { $schema: string; share: string; plugins: unknown[] }
+    expect(written.$schema).toBe("https://opencode.ai/config.json")
+    expect(written.share).toBe("disabled")
+    expect(written.plugins).toEqual(["/plugin/under-test"])
   })
 
   test("a plugin entry with options lands in the project config as the object form", () => {

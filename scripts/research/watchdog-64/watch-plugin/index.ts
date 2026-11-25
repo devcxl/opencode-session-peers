@@ -17,6 +17,7 @@ import type { Plugin } from "@opencode/plugin"
 
 import { parseConfig } from "../../../../src/config.ts"
 import type { AskRecord, ReplyRecord } from "../../../../src/domain/types.ts"
+import { isCorrectionAttemptOpen } from "../../../../src/domain/watch.ts"
 import type { WatchObservationView, WatchTaskRecord, WatchTaskView } from "../../../../src/domain/watch.ts"
 import type { CorrectionDeliveryPort } from "../../../../src/host/correction-delivery.ts"
 import { createHost } from "../../../../src/host/index.ts"
@@ -1373,14 +1374,15 @@ export async function setupWatchProbe(
 
     const delivery: CorrectionDeliveryPort = {
       send: async (request) => {
-        deliverySends += 1
-        // Injected research hold around the real port; the send is genuinely
-        // not in flight yet and its eventual result is the host's own.
+        // Injected research hold around the real port. `deliverySends` counts
+        // only calls that actually reach the real port; `deliveryHeldCalls`
+        // counts wrapper entries parked before it.
         const hold = deliveryHold
         if (hold !== null) {
           deliveryHeldCalls += 1
           await hold
         }
+        deliverySends += 1
         return host.correctionDelivery.send(request)
       },
     }
@@ -2311,6 +2313,7 @@ export async function setupWatchProbe(
                   })),
                 }
           const snapshot = authority.snapshot(taskID)
+          const open = snapshot === undefined ? null : snapshot.attempts.some(isCorrectionAttemptOpen)
           const attempts =
             snapshot === undefined
               ? null
@@ -2362,6 +2365,7 @@ export async function setupWatchProbe(
             observationReason: observation === null ? null : observation.reason,
             observationPartial: observation === null ? null : observation.waitsPartial,
             gateStop: gate === null ? null : gate["stopReason"],
+            open,
           })
           return {
             ok: true,
@@ -2370,6 +2374,7 @@ export async function setupWatchProbe(
             observation,
             stop,
             attempts,
+            open,
             grant,
             gate,
             view: {
@@ -2419,6 +2424,7 @@ export async function setupWatchProbe(
         return {
           ok: true,
           deliverySends,
+          deliveryPortCalls: deliverySends,
           deliveryHeldCalls,
           observationReads,
           counts: {
