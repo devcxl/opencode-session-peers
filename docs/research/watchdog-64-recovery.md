@@ -14,7 +14,11 @@ evidence port in `src/index.ts`, but `VERIFIED_OBSERVATION_TUPLES` is empty, so
 no verified observation port is available and production limited/resume
 remains unavailable. The model-facing `resume`/`transfer` operations
 remain explicitly unavailable, and a paused task is never silently resumed by
-a changed owner.
+a changed owner. The current safety closure closes the alert transfer-only gap: all three branches now
+refuse `mode=alert,intent=transfer-only` unless a trusted wait-ownership proof
+is available. This build has no such source, so the pure gate always stops with
+`wait-ownership-unverified`; the view stays read-only and confirms never
+consume an existing challenge or change owner/generation/task/grant/budget.
 
 ## Schema 12 → 13
 
@@ -89,13 +93,15 @@ migration and all concurrency interleavings remain unverified.
 - `recoveryGate` with explicit gates/reasons for closing, task ended/completed,
   old owner/generation/version, stop missing/stopping/misbound/unclosed,
   open attempt/receipt, session-unresolved, new-owner invalid/same, target,
-  mode/intent, an uncleared reported wait for resume, deployment,
+  mode/intent, a trusted wait-ownership proof for alert transfer-only,
+  an uncleared reported wait for resume, deployment,
   limited/resumed host contract (contractVersion 1 +
   non-empty boot/incarnation + non-negative revision/inbox frontier/ordinal +
   exact inbox coverage + trusted + no gap), resume baseline readiness,
   location/scope unknown or mismatch and terms mismatch;
-- `resultingWatchState`: `transfer-only` keeps a paused task paused; a
-  `resume-monitoring` confirm activates the task. A same-owner resume is
+- `resultingWatchState`: a limited-correction `transfer-only` keeps a paused
+  task paused; an alert `transfer-only` is refused before it can produce a
+  resulting state. A `resume-monitoring` confirm activates the task. A same-owner resume is
   allowed only from `paused`; a same-owner transfer and an active same-owner
   resume are refused. Cross-owner active/paused resume keeps the existing
   baseline rules. Resume always requires the verified host fence even when the
@@ -113,6 +119,11 @@ verified host port, limited recovery and resume-monitoring must remain
 unavailable; the current production wiring has no observation adapter.
 
 ## Ledger behavior
+
+The service gate above refuses alert transfer-only before these ledger methods.
+The ledger transactions still implement the reviewed transfer/stop/budget
+mechanics, including old alert rows, for limited/legacy and historical tests;
+no public service path reaches alert transfer-only.
 
 `prepareRecovery` refuses unless:
 
@@ -187,8 +198,10 @@ new baseline. The observer is bound to task owner+generation: a transfer
 discards the old session facts (execution/forms/retry/lifecycle/idle/waits)
 before the next sample, `observationFor` immediately refuses an observation
 from the old binding, a late old sample cannot store over the new binding, and
-a paused task is not sampled. Alert transfer remains alert-only; it does not
-claim automatic correction readiness.
+a paused task is not sampled. Alert transfer remains alert-only when it is
+allowed; the current wait-ownership gate refuses alert transfer-only, so this
+binding description is not an availability claim or an automatic correction
+claim.
 
 ## Controlled recovery contract shape (UI checkpoint)
 
@@ -307,6 +320,37 @@ only the old owner/generation and cannot be reused for the new generation.
 Ordinary recovery still refuses delegated children and parents with live
 delegation links; it never guesses child fields or cascades automatically.
 
+## Safety closure: alert transfer-only requires trusted wait ownership
+
+W6 proved that the existing `collectRecoveryEvidence` double permission read can
+report `stable` while a new pending permission exists. An empty list or a
+`stable` kind is therefore not proof that no wait remains. The production
+observation tuple is still empty, and the `.3` candidate reports
+`unrecordedWriters="unknown"`; neither is a clear or trusted baseline.
+
+The conservative temporary gate in `src/watch/recovery.ts` is:
+
+- Applies only to `mode="alert", intent="transfer-only"`, on ordinary,
+  delegated child-rebind and parent-cascade. `resume-monitoring` and
+  `limited-correction` keep their existing gates.
+- Requires a trusted wait-ownership proof that excludes a new pending wait. No
+  production or candidate source provides that proof in this build, so the gate
+  always stops with `wait-ownership-unverified` and missing evidence
+  `requires a trusted wait-ownership proof that excludes a new pending wait`.
+- Prepare and confirm both re-evaluate the gate. Prepare returns
+  `E_WATCH_UNSUPPORTED` (ordinary) or the branch's invalid-transition refusal
+  (delegated/cascade) before creating a challenge. A challenge prepared before
+  this gate is refused on confirm before the ledger call, so its nonce is not
+  consumed and owner, generation, task version, grants and attempt budget are
+  unchanged. The view remains read-only and reports the exact missing proof;
+  the TUI shows the blocked state and disables prepare.
+- There is no force, consent, synthetic trusted flag, new observation tuple or
+  optimistic exception based on the old collector's stable/empty result.
+
+This is a recorded-pause safety closure, not a recovery capability. It does not
+prove wait ownership, clear a pending permission or make alert transfer
+available.
+
 ## Ordinary resume transaction (S3b, internal)
 
 Resume uses the same ordinary prepare/confirm challenge. It is not a caller
@@ -329,8 +373,9 @@ compare the persisted fence, including the ordinal.
   identity are untouched.
 - Resume refuses every `WatchTaskRecord.reportedWaits` entry without a
   `clearedAt`, even when its `waitUntil` deadline has passed. The pure gate and
-  both ledger transactions read the real persisted wait rows; transfer-only
-  keeps its existing paused/active semantics and does not gain this gate. A new
+  both ledger transactions read the real persisted wait rows. Alert
+  transfer-only has the separate wait-ownership gate above; limited
+  transfer-only keeps its existing paused/active semantics. A new
   internal `reported-wait-open` reason maps to a precise refusal. A matching
   `clearsWaitID` + `clearEvidence` report clears the wait and a fresh review may
   proceed; no force or automatic external completion is assumed.
@@ -581,13 +626,16 @@ as an empty ask. The host `location.directory` is preserved, not filled from the
 plugin scope. A stable result includes the real directory and ordinal. Schema
 13 persists that ordinal into limited challenge/confirm terms and audits for
 all three branches; alert transfer-only still has no host fence and reads no
-evidence. The persisted ordinal is part of the resume fence but is still host
+evidence, but it is refused before prepare by the wait-ownership gate rather
+than treating the stable/empty result as proof. The persisted ordinal is part of the resume fence but is still host
 metadata, not an authority flag; without the production adapter it does not
 enable production resume.
 
 The service port exposes this via internal `evidence`, not the old
 `observe`/self-reported flags. Limited or resume-monitoring requires stable
-fresh evidence; alert transfer-only never opens the host handle or waits. The
+fresh evidence; alert transfer-only is refused before it opens the host handle
+or waits. A stable result or an empty permission list is never accepted as
+wait-ownership proof. The
 service still compares fresh scope location to the evidence directory, retains
 the scope version two-read check, rechecks owner/generation/task/source/child
 sets and closing after awaits, and keeps the nonce private to prepare. Without a
@@ -656,16 +704,18 @@ historical checkpoint.
 
 Bun 1.4.4, real SQLite:
 
-- `test/watch-recovery-policy.test.ts`: 17 pass — ordinary allowed; paused
-  transfer-only stays paused; same-owner paused resume activates, same-owner
-  active resume and transfer refuse, cross-owner active/paused resume keeps the
-  baseline; ended/completed refused; old owner/gen/version; missing/stopping/
-  misbound/unclosed stop; open attempt/session unresolved; new
-  owner/target/location/scope; limited deployment/host continuity/trust/gap/
-  strict-fence/exact-coverage; intent/host-fence/terms digest; strict
-  non-negative safe ordinal and the audit-only nullable legacy ordinal;
-  delegated/cascade terms bind the ordinal; an uncleared or expired reported
-  wait blocks resume while transfer-only stays unchanged; no force mode.
+- `test/watch-recovery-policy.test.ts`: 17 pass — alert transfer-only is
+  blocked even with a trusted/stable or missing host observation and with
+  empty, open or expired reported waits; limited transfer-only stays paused or
+  active; same-owner paused resume activates, same-owner active resume and
+  transfer refuse, cross-owner active/paused resume keeps the baseline;
+  ended/completed refused; old owner/gen/version; missing/stopping/misbound/
+  unclosed stop; open attempt/session unresolved; new owner/target/location/
+  scope; limited deployment/host continuity/trust/gap/strict-fence/
+  exact-coverage; intent/host-fence/terms digest; strict non-negative safe
+  ordinal and the audit-only nullable legacy ordinal; delegated/cascade terms
+  bind the ordinal; an uncleared or expired reported wait blocks resume; no
+  force mode.
 - `test/watch-recovery-evidence.test.ts`: 11 pass — two snapshots/two permission
   and ask reads, stable fence with cursor+ordinal+real location, permission/ask
   pending/unknown/state changes, malformed ask/reply identity, foreign asks,
@@ -677,12 +727,17 @@ Bun 1.4.4, real SQLite:
   inconsistent parent/child/expectedParentVersion rejection, paired derived
   grant fields, nullable stop closure/redacted goal, challenge branch
   consistency and reader round-trips.
-- `test/watch-recovery-entry.test.ts`: 3 pass — real plugin entry parent
-  cascade, explicit new parent source, original-child same-task rebind keeps
-  identity/budget and paused state; ambiguous branch fields and stale confirm
-  are refused; one-hop/source/closing changes during prepare refuse without a
-  returned challenge; no model calls or raw nonce leakage.
-- `test/watch-recovery-branch-service.test.ts`: 3 pass — stable null parent
+- `test/watch-recovery-entry.test.ts`: 3 pass — the real plugin entry refuses
+  alert transfer-only cascade and child-rebind prepare without a challenge; the
+  ledger-level fallback then keeps the explicit new parent source and
+  original-child same-task rebind identity/budget/paused state for downstream
+  coverage; ambiguous branch fields and stale confirm are refused;
+  one-hop/source/closing changes during prepare refuse without a returned
+  challenge; no model calls or raw nonce leakage.
+- `test/watch-recovery-branch-service.test.ts`: 7 pass — alert transfer-only
+  prepare is blocked on cascade and child-rebind with no challenge and no task
+  change; an already prepared alert challenge is refused on confirm with
+  `consumed_at` still null and parent/child unchanged; stable null parent
   facts and stable session/scope directory contradictions refuse both
   child-rebind and parent-cascade prepare/confirm without consuming or changing
   owner/grant; missing fresh permission/ask evidence refuses both limited
@@ -706,8 +761,9 @@ Bun 1.4.4, real SQLite:
   limited challenge is refused and re-reviewable; a schema-12 alert digest still
   confirms; 12→13 refuses a changed identity/future schema, rolls back a failed
   ALTER and never downgrades.
-- `test/watch-recovery-service.test.ts`: 19 pass — alert transfer-only never
-  opens fresh evidence; limited reports permission-pending and rejects a
+- `test/watch-recovery-service.test.ts`: 20 pass — alert transfer-only is
+  refused on prepare and on an existing-challenge confirm, without opening
+  fresh evidence or changing the task; limited reports permission-pending and rejects a
   location mismatch; same-activation paused resume has a ready view plus two
   fresh prepare/confirm evidence reads and writes the resume audit; cross-owner active resume works while
   same-owner active resume/transfer refuse; changed boot/scope/pending waits
@@ -717,7 +773,7 @@ Bun 1.4.4, real SQLite:
   stop/owner failure keeps precedence; view is read-only and shows
   missing evidence; prepare/confirm keep identity/budget, hide the nonce from
   view/audit and keep it only in the private challenge row; paused
-  transfer-only stays paused; a resume without a matching stop proof is
+  limited transfer-only stays paused; a resume without a matching stop proof is
   refused; limited is
   unavailable without an observation adapter, refuses live coverage, and with
   an exact test adapter signs an explicit new grant and sends its distinct
@@ -726,7 +782,8 @@ Bun 1.4.4, real SQLite:
   changes and task owner/version changes during an await are stale; closing
   during an await is refused with real settled tracking; the same activation
   cannot name itself for transfer-only (but may resume a paused task).
-- `test/watch-recovery-rpc.test.ts`: 4 pass — the narrow external fields; all
+- `test/watch-recovery-rpc.test.ts`: 5 pass — alert transfer-only is refused
+  at the RPC boundary without a challenge; the narrow external fields; all
   forbidden authority fields refused before a challenge; disabled/unknown
   session/resume refusal; a fresh scope recheck refuses a moved caller;
   view/confirm never carry the nonce; payload reader round-trips.

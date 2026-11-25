@@ -30,7 +30,7 @@ import {
 } from "./contract.ts"
 
 export const WATCH_RECOVERY_UNAVAILABLE_REASON =
-  "Responsibility recovery is a controlled transfer of the same task, not a resume and not a force takeover. It requires a persisted quiescence proof from the old executor, no unresolved attempt, the exact current task binding and an explicitly named new owner. Resume-monitoring needs a verified new observation baseline that this build does not have; limited correction needs a verified host observation runtime. The model-facing resume/transfer operations remain unavailable."
+  "Responsibility recovery is a controlled transfer of the same task, not a resume and not a force takeover. It requires a persisted quiescence proof from the old executor, no unresolved attempt, the exact current task binding and an explicitly named new owner. Resume-monitoring needs a verified new observation baseline that this build does not have; limited correction needs a verified host observation runtime; alert transfer-only needs a trusted wait-ownership proof that this build does not have. The model-facing resume/transfer operations remain unavailable."
 
 export type RecoveryBranch = "ordinary" | "child-rebind" | "parent-cascade"
 

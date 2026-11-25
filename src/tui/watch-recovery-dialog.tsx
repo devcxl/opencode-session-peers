@@ -389,7 +389,9 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
     lines.push(`Goal: ${freshGoal}`)
     lines.push(
       intent() === "transfer-only"
-        ? "Intent: transfer-only (preserves current watch state and 3 cumulative attempts budget)"
+        ? mode() === "alert"
+          ? "Intent: transfer-only (blocked in this build: no trusted wait-ownership proof)"
+          : "Intent: transfer-only (preserves current watch state and 3 cumulative attempts budget)"
         : "Intent: resume-monitoring (unsupported in this build: missing observation baseline)",
     )
     lines.push(`Mode: ${mode()}`)
@@ -407,6 +409,12 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
       lines.push("")
       lines.push(
         "WARNING: Resume-monitoring is unsupported in this build; prepare will be refused by the service.",
+      )
+    }
+    if (mode() === "alert" && intent() === "transfer-only") {
+      lines.push("")
+      lines.push(
+        "BLOCKED: Alert transfer-only cannot prove that no new pending wait exists. Prepare and confirm are refused; the watch state is unchanged.",
       )
     }
     lines.push("")
@@ -429,10 +437,17 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
       `Challenge prepared for task: ${prep.taskID} (${foldSessionID(prep.targetSessionID)})`,
       `Branch: ${prep.branch} · Mode: ${prep.mode} · Intent: ${prep.intent}`,
       `Owner transfer: ${prep.oldOwnerActivation} (gen ${prep.oldGeneration}) → ${prep.newOwnerActivation}`,
-      prep.resultingWatchState === "active"
-        ? "State: active (supervision continues; business work not resumed)"
-        : "State: paused (watch remains paused; business work not resumed)",
+      prep.mode === "alert" && prep.intent === "transfer-only"
+        ? "State: unchanged (this prepared challenge cannot be confirmed in this build)"
+        : prep.resultingWatchState === "active"
+          ? "State: active (supervision continues; business work not resumed)"
+          : "State: paused (watch remains paused; business work not resumed)",
     )
+    if (prep.mode === "alert" && prep.intent === "transfer-only") {
+      lines.push(
+        "BLOCKED: this prepared challenge cannot be confirmed in this build; confirm will be refused without consuming the challenge.",
+      )
+    }
     if (prep.branch === "parent-cascade") {
       lines.push(`Cascade children: ${prep.childrenCount} · Source grants: ${prep.sourceGrantsCount}`)
     }
@@ -527,7 +542,9 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
             Selected intent:{" "}
             <b>
               {intent() === "transfer-only"
-                ? "transfer-only (preserves current watch state and attempt budget)"
+                ? mode() === "alert"
+                  ? "transfer-only (blocked in this build: no trusted wait-ownership proof)"
+                  : "transfer-only (preserves current watch state and attempt budget)"
                 : "resume-monitoring (unsupported in this build: missing observation baseline)"}
             </b>{" "}
             (press i/space to toggle)
@@ -535,6 +552,11 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
           {intent() === "resume-monitoring" && (
             <text fg={colour("error")}>
               Notice: Resume-monitoring requires verified observation baseline; this build does not support it.
+            </text>
+          )}
+          {mode() === "alert" && intent() === "transfer-only" && (
+            <text fg={colour("error")}>
+              Notice: Alert transfer-only is blocked because this build has no trusted wait-ownership proof. Prepare and confirm are refused; review is read-only.
             </text>
           )}
           <text fg={colour("muted")}>

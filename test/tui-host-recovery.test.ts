@@ -207,10 +207,12 @@ describe("TuiPort watchRecovery with real SQLite bridge", () => {
       expect(rpcCalls[0]?.options).toMatchObject({ location: "loc_bridge_01" })
       expect(viewAnswer["ok"]).toBe(true)
       expect(viewAnswer["challenge"]).toBeNull()
-      expect(viewAnswer["missingEvidence"]).toBeNull()
+      expect(viewAnswer["missingEvidence"]).toBe(
+        "requires a trusted wait-ownership proof that excludes a new pending wait",
+      )
       const viewReview = viewAnswer["review"] as Record<string, unknown>
       expect(viewReview["newOwnerActivation"]).toBe(NEW_OWNER)
-      expect(viewReview["resultingWatchState"]).toBe("active")
+      expect(viewReview["resultingWatchState"]).toBeNull()
 
       // 2. Prepare operation through port.watchRecovery
       const prepReq: WatchRecoveryCallRequest = {
@@ -225,12 +227,9 @@ describe("TuiPort watchRecovery with real SQLite bridge", () => {
       const prepAnswer = (await port.watchRecovery!.call(prepReq)) as Record<string, unknown>
 
       expect(rpcCalls).toHaveLength(2)
-      expect(prepAnswer["ok"]).toBe(true)
-      const prepChallenge = prepAnswer["challenge"] as Record<string, unknown>
-      expect(prepChallenge).toBeDefined()
-      expect(prepChallenge["challenge"]).toBeDefined()
-      expect(prepChallenge["newOwnerActivation"]).toBe(NEW_OWNER)
-      expect(prepChallenge["termsDigest"]).toBeDefined()
+      expect(prepAnswer["ok"]).toBe(false)
+      expect(prepAnswer["challenge"]).toBeNull()
+      expect(prepAnswer["failure"]).toMatchObject({ code: "E_WATCH_UNSUPPORTED" })
 
       // 3. Confirm operation through port.watchRecovery
       const confirmReq: WatchRecoveryCallRequest = {
@@ -241,18 +240,19 @@ describe("TuiPort watchRecovery with real SQLite bridge", () => {
         expectedVersion: task.version,
         mode: "alert",
         intent: "transfer-only",
-        challenge: prepChallenge["challenge"] as string,
-        termsDigest: prepChallenge["termsDigest"] as string,
+        challenge: "not-a-real-challenge",
+        termsDigest: "not-a-real-digest",
       }
       const confirmAnswer = (await port.watchRecovery!.call(confirmReq)) as Record<string, unknown>
 
       expect(rpcCalls).toHaveLength(3)
-      expect(confirmAnswer["ok"]).toBe(true)
+      expect(confirmAnswer["ok"]).toBe(false)
       expect(confirmAnswer["challenge"]).toBeNull()
-      const confirmedTask = confirmAnswer["task"] as Record<string, unknown>
-      expect(confirmedTask["taskID"]).toBe(task.taskID)
-      expect(confirmedTask["generation"]).toBe(task.generation + 1)
-      expect(confirmedTask["ownership"]).toBe("this-instance")
+      expect(confirmAnswer["failure"]).toMatchObject({ code: "E_WATCH_UNSUPPORTED" })
+      expect(h.ledger.show({ sessionID: TARGET_SESSION, taskID: task.taskID })).toMatchObject({
+        ok: true,
+        value: { ownerActivation: OLD_OWNER, generation: task.generation, version: task.version },
+      })
     } finally {
       h.close()
     }

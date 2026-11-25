@@ -15,6 +15,7 @@ import { openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
 import { readWatchRecoveryPayload } from "../src/watch/recovery-contract.ts"
 import { watchRecoveryRpc } from "../src/watch/recovery-rpc.ts"
 import { createWatchApplication, type WatchApplication } from "../src/watch/service.ts"
+import type { RecoveryEvidence, RecoveryEvidenceStable } from "../src/watch/recovery-evidence.ts"
 
 const runtimeVersion = (() => {
   const db = new Database(":memory:")
@@ -45,6 +46,24 @@ const NEW_OWNER = "act-new"
 const DIRECTORY = "/tmp/opencode/recovery-rpc"
 const SCOPE = "project-a"
 
+function evidence(overrides: Partial<RecoveryEvidenceStable> = {}): RecoveryEvidence {
+  return {
+    kind: "stable",
+    sessionID: TARGET,
+    observedAt: 999,
+    directory: DIRECTORY,
+    contractVersion: 1,
+    boot: "boot-1",
+    incarnation: "inc-1",
+    revision: 1,
+    inboxCursor: 1,
+    inboxOrdinal: 1,
+    coverage: { execution: "exact", forms: "exact", retry: "exact", inbox: "exact" },
+    execution: { state: "idle", claimed: false, lastBusyAt: 900, lastIdleAt: 950, outcome: "succeeded" },
+    ...overrides,
+  }
+}
+
 interface Harness {
   readonly ledger: WatchLedger
   readonly app: WatchApplication
@@ -53,7 +72,7 @@ interface Harness {
   readonly close: () => void
 }
 
-function harness(): Harness {
+function harness(options: { readonly evidence?: RecoveryEvidence } = {}): Harness {
   const directory = mkdtempSync(join(tmpdir(), "session-peers-recovery-rpc-"))
   scratch.push(directory)
   const path = join(directory, "watch-ledger.sqlite3")
@@ -81,6 +100,9 @@ function harness(): Harness {
       async scope(sessionID) {
         return sessionID === TARGET ? { directory: DIRECTORY, peerScope: SCOPE } : null
       },
+      ...(options.evidence === undefined
+        ? {}
+        : { async evidence() { return options.evidence! } }),
     }),
   })
   return {
@@ -148,7 +170,7 @@ function rpc(h: Harness, input: unknown) {
 
 describeRpc("recovery RPC", () => {
   test("view shows the review without a nonce; prepare/confirm keep the same task", async () => {
-    const h = harness()
+    const h = harness({ evidence: evidence() })
     try {
       const task = seed(h.ledger)
       quiesce(h.ledger, task, h.clock)
@@ -156,8 +178,9 @@ describeRpc("recovery RPC", () => {
         operation: "view",
         sessionID: TARGET,
         taskID: task.taskID,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       expect(view).toMatchObject({
         ok: true,
@@ -176,8 +199,9 @@ describeRpc("recovery RPC", () => {
         sessionID: TARGET,
         taskID: task.taskID,
         expectedVersion: task.version,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
       expect(prepared.challenge.newOwnerActivation).toBe(NEW_OWNER)
@@ -188,8 +212,9 @@ describeRpc("recovery RPC", () => {
         operation: "view",
         sessionID: TARGET,
         taskID: task.taskID,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       expect(viewAfter.challenge).toBeNull()
       expect(JSON.stringify(viewAfter)).not.toContain(prepared.challenge.challenge)
@@ -201,8 +226,9 @@ describeRpc("recovery RPC", () => {
         expectedVersion: task.version,
         challenge: prepared.challenge.challenge,
         termsDigest: prepared.challenge.termsDigest,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
       expect(confirmed.task).toMatchObject({
@@ -212,6 +238,50 @@ describeRpc("recovery RPC", () => {
       })
       expect(confirmed.challenge).toBeNull()
       expect(readWatchRecoveryPayload(confirmed)).toBeDefined()
+    } finally {
+      h.close()
+    }
+  })
+
+  test("alert transfer-only is refused at the RPC boundary without a challenge", async () => {
+    const h = harness()
+    try {
+      const task = seed(h.ledger)
+      quiesce(h.ledger, task, h.clock)
+      const view = await rpc(h, {
+        operation: "view",
+        sessionID: TARGET,
+        taskID: task.taskID,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(view).toMatchObject({
+        ok: true,
+        challenge: null,
+        missingEvidence: "requires a trusted wait-ownership proof that excludes a new pending wait",
+        review: { resultingWatchState: null },
+      })
+      const prepared = await rpc(h, {
+        operation: "prepare",
+        sessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_UNSUPPORTED" },
+      })
+      const raw = new Database(h.ledger.path)
+      const rows = raw.query("SELECT COUNT(*) AS n FROM watch_recovery_challenges").get() as { n: number }
+      raw.close()
+      expect(rows.n).toBe(0)
+      expect(h.ledger.show({ sessionID: TARGET, taskID: task.taskID })).toMatchObject({
+        ok: true,
+        value: { ownerActivation: OLD_OWNER, generation: task.generation, version: task.version },
+      })
     } finally {
       h.close()
     }

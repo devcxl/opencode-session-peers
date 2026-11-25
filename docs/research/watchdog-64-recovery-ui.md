@@ -31,7 +31,8 @@ The implementation adheres to the existing OpenTUI modular patterns (`src/tui/`)
 - Translates `RecoveryPaneState` (`loading`, `failed`, `payload`) into structured `WatchRecoveryContent`.
 - **Goal Redaction Invariant**: For cascade children or reviews where `goal === null` (unauthorized or not provided), the UI renders `(not available / hidden)`, never guessing empty strings or retrieving transcripts.
 - **Copy Distinction**: Explicitly differentiates between:
-  - `transfer-only`: "transfer-only (watch remains paused/active; 3 cumulative attempts preserved)".
+  - `transfer-only` with `mode=alert`: "transfer-only (blocked: no trusted wait-ownership proof; watch state unchanged)".
+  - `transfer-only` with `mode=limited-correction`: "transfer-only (watch remains paused/active; 3 cumulative attempts preserved)".
   - `resume-monitoring`: "resume-monitoring (unsupported in this build: missing observation baseline)".
 - **Collection Display**: Formats cascade children and source grants with complete counts and table rows (bounded at 64 per contract).
 - **Quiescence**: Correctly distinguishes `stopClosedAt === null` ("no closure proof") from `stopClosedAt >= 0` (real epoch timestamp formatted via `formatWatchTime`).
@@ -62,9 +63,9 @@ The implementation adheres to the existing OpenTUI modular patterns (`src/tui/`)
 - Solid/OpenTUI component rendered with `<box>`, `<text>`, and `<text_table>`.
 - Multi-stage navigation:
   - `inspect`: Read-only overview of current status, owner, missing facts, paginated cascade children and source grants.
-  - `configure`: Interactive parameter selection. Branch is locked to the targets opened with, preventing invalid branch switching without targets; displays slash command guidance.
-  - `review`: Full canonical terms review, quiescence reminders, 3 cumulative attempts budget warning, paginated collection tables. Includes `tab` key handler to toggle between Children and Source Grants tables. If `missingEvidence !== null` or gates closed, prepare action is disabled and view remains read-only.
-  - `confirm`: Final challenge review showing terms digest, target, resulting watch state, expiration, and frozen prepared collection tables (`prep.children` and `prep.sourceGrants`) before consumption.
+  - `configure`: Interactive parameter selection. Branch is locked to the targets opened with, preventing invalid branch switching without targets; displays slash command guidance. If `mode=alert` and `intent=transfer-only`, it shows the wait-ownership block notice.
+  - `review`: Full canonical terms review, quiescence reminders, 3 cumulative attempts budget warning, paginated collection tables. Includes `tab` key handler to toggle between Children and Source Grants tables. Alert transfer-only shows the blocked notice. If `missingEvidence !== null` or gates closed, prepare action is disabled and view remains read-only.
+  - `confirm`: Final challenge review showing terms digest, target, resulting watch state, expiration, and frozen prepared collection tables (`prep.children` and `prep.sourceGrants`) before consumption. A prepared alert transfer-only challenge shows that confirm will be refused without consuming it and that state is unchanged.
 - Reactive cancellation: feed revision change, task version advancement, or parent version change automatically resets active stages to `inspect` and clears pending challenges.
 - Small terminal layout: compact confirm metadata, table tabs and arrow pagination keep the prepare/confirm hints visible in the tested 140 × 35 fixture. The parent additionally checked the full canonical cascade terms and child/source item 64 **before prepare**, then the frozen source item and confirmation hint. Whitespace-only normalization accounts for terminal line wrapping; missing terms or clipped entries still fail the assertions. This does not establish visibility at every smaller terminal size.
 

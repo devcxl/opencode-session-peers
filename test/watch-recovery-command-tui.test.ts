@@ -31,8 +31,8 @@ function mockReview(overrides: Partial<RecoveryReviewView> = {}): RecoveryReview
     resultingWatchState: "paused",
     targetSessionID: SELF,
     goal: "Target business task",
-    mode: "alert",
-    deployment: null,
+    mode: "limited-correction",
+    deployment: "single-host-same-location",
     expectedTaskVersion: 3,
     expectedParentVersion: null,
     oldOwnerActivation: "act-old",
@@ -335,9 +335,9 @@ describe("watch command recovery integration", () => {
               targetSessionID: SELF,
               directory: "/work/alpha",
               peerScope: "project-a",
-              mode: "alert",
+              mode: "limited-correction",
               intent: "transfer-only",
-              deployment: null,
+              deployment: "single-host-same-location",
               parentTaskID: "task_parent_99",
               childTaskID: "task_child_88",
               sourceGrantID: "grant_src_rebind",
@@ -419,8 +419,12 @@ describe("watch command recovery integration", () => {
     const setup = await testRender(render, { width: 140, height: 50 })
     await setup.flush()
 
-    // 1. Enter review stage with 'r'
-    setup.mockInput.pressKey("r")
+    // 1. Configure the reviewed limited-correction mode, then enter review.
+    setup.mockInput.pressKey("c")
+    await setup.flush()
+    setup.mockInput.pressKey("m")
+    await setup.flush()
+    setup.mockInput.pressEnter()
     await setup.flush()
 
     let frame = setup.captureCharFrame().replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ").replace(/\s+/g, " ")
@@ -447,8 +451,9 @@ describe("watch command recovery integration", () => {
       childTaskID: "task_child_88",
       expectedVersion: 2,
       expectedParentVersion: 5,
-      mode: "alert",
+      mode: "limited-correction",
       intent: "transfer-only",
+      deployment: "single-host-same-location",
     })
     expect((prepareCall as unknown as Record<string, unknown>)["taskID"]).toBeUndefined()
 
@@ -478,8 +483,9 @@ describe("watch command recovery integration", () => {
       childTaskID: "task_child_88",
       expectedVersion: 2,
       expectedParentVersion: 5,
-      mode: "alert",
+      mode: "limited-correction",
       intent: "transfer-only",
+      deployment: "single-host-same-location",
       challenge: "nonce-child-rebind-9988",
       termsDigest: "terms-digest-rebind-9988",
     })
@@ -604,9 +610,9 @@ describe("watch command recovery integration", () => {
               targetSessionID: SELF,
               directory: "/work/alpha",
               peerScope: "project-a",
-              mode: "alert",
+              mode: "limited-correction",
               intent: "transfer-only",
-              deployment: null,
+              deployment: "single-host-same-location",
               parentTaskID: null,
               childTaskID: null,
               sourceGrantID: null,
@@ -638,8 +644,12 @@ describe("watch command recovery integration", () => {
     const setup = await testRender(fake.shown()!, { width: 140, height: 50 })
     await setup.flush()
 
-    // 1. Enter review stage
-    setup.mockInput.pressKey("r")
+    // 1. Configure the reviewed limited-correction mode, then enter review.
+    setup.mockInput.pressKey("c")
+    await setup.flush()
+    setup.mockInput.pressKey("m")
+    await setup.flush()
+    setup.mockInput.pressEnter()
     await setup.flush()
 
     // 2. Prepare challenge
@@ -705,9 +715,9 @@ describe("watch command recovery integration", () => {
               targetSessionID: SELF,
               directory: "/work/alpha",
               peerScope: "project-a",
-              mode: "alert",
+              mode: "limited-correction",
               intent: "transfer-only",
-              deployment: null,
+              deployment: "single-host-same-location",
               parentTaskID: "task_parent_01",
               childTaskID: null,
               sourceGrantID: null,
@@ -741,8 +751,12 @@ describe("watch command recovery integration", () => {
     const setup = await testRender(fake.shown()!, { width: 140, height: 50 })
     await setup.flush()
 
-    // 1. Enter review stage
-    setup.mockInput.pressKey("r")
+    // 1. Configure the reviewed limited-correction mode, then enter review.
+    setup.mockInput.pressKey("c")
+    await setup.flush()
+    setup.mockInput.pressKey("m")
+    await setup.flush()
+    setup.mockInput.pressEnter()
     await setup.flush()
 
     // 2. Prepare challenge

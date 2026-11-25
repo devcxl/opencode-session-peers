@@ -151,9 +151,11 @@ function payloadContent(payload: WatchRecoveryPayload, sessionID: string): Watch
 
   const intentText =
     review.intent === "transfer-only"
-      ? review.resultingWatchState === "active"
-        ? "transfer-only (watch remains active for supervision; 3 cumulative attempts preserved)"
-        : "transfer-only (watch remains paused; 3 cumulative attempts preserved)"
+      ? review.mode === "alert"
+        ? "transfer-only (blocked: no trusted wait-ownership proof; watch state unchanged)"
+        : review.resultingWatchState === "active"
+          ? "transfer-only (watch remains active for supervision; 3 cumulative attempts preserved)"
+          : "transfer-only (watch remains paused; 3 cumulative attempts preserved)"
       : "resume-monitoring (unsupported in this build: missing observation baseline)"
 
   const contextLines: string[] = [
@@ -186,8 +188,16 @@ function payloadContent(payload: WatchRecoveryPayload, sessionID: string): Watch
   if (payload.missingEvidence !== null) {
     notes.push(`Missing evidence: ${payload.missingEvidence}`)
   }
+  if (review.mode === "alert" && review.intent === "transfer-only") {
+    notes.push(
+      "Alert transfer-only is refused: this build cannot prove that no new pending wait exists. No owner, generation, task, grant or attempt budget was changed.",
+    )
+  }
 
-  if (review.resultingWatchState === "paused") {
+  const transferBlocked = review.mode === "alert" && review.intent === "transfer-only"
+  if (transferBlocked) {
+    notes.push("Resulting watch state: unchanged (no transfer was prepared or confirmed).")
+  } else if (review.resultingWatchState === "paused") {
     notes.push("Resulting watch state: paused. Watchdog responsibility transfers; business work remains in its current state.")
   } else if (review.resultingWatchState === "active") {
     notes.push("Resulting watch state: active. Watchdog supervision continues under the new owner; business work is not resumed.")

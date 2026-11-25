@@ -389,6 +389,44 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
     expect(prepareCalls).toBe(0)
   })
 
+  test("alert transfer-only shows the blocked notice and disables prepare", async () => {
+    let prepareCalls = 0
+    const payload = mockPayload({
+      review: mockReview({
+        intent: "transfer-only",
+        resultingWatchState: null,
+        mode: "alert",
+      }),
+      missingEvidence: "requires a trusted wait-ownership proof that excludes a new pending wait",
+    })
+    const { setup, text } = await renderRecoveryDialog(
+      { kind: "payload", payload },
+      {
+        onPrepare: async () => {
+          prepareCalls += 1
+          return undefined
+        },
+      },
+    )
+
+    setup.mockInput.pressKey("c")
+    await setup.flush()
+    let frame = text()
+    expect(frame).toContain("Notice: Alert transfer-only is blocked")
+    expect(frame).toContain("trusted wait-ownership proof")
+
+    setup.mockInput.pressEnter()
+    await setup.flush()
+    frame = text()
+    expect(frame).toContain("BLOCKED: Alert transfer-only cannot prove")
+    expect(frame).toContain("Prepare is unavailable")
+    expect(frame).toContain("trusted wait-ownership proof")
+
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+    expect(prepareCalls).toBe(0)
+  })
+
   test("loading state disables prepare in review stage", async () => {
     let prepareCalls = 0
     const { setup, text } = await renderRecoveryDialog(

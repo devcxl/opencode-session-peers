@@ -259,7 +259,7 @@ describeEntry("delegated recovery entry", () => {
       })
       expect(view.challenge).toBeNull()
 
-      const preparedRaw = await newInstance.rpc.call("watchRecovery", {
+      const refusedRaw = await newInstance.rpc.call("watchRecovery", {
         operation: "prepare",
         branch: "parent-cascade",
         sessionID: PARENT,
@@ -268,32 +268,56 @@ describeEntry("delegated recovery entry", () => {
         mode: "alert",
         intent: "transfer-only",
       })
-      const prepared = readWatchRecoveryPayload(preparedRaw)
-      if (prepared === undefined || prepared.challenge === null) throw new Error(`cascade prepare failed: ${JSON.stringify(preparedRaw)}`)
-      const nonce = prepared.challenge.challenge
-      expect(prepared.challenge.branch).toBe("parent-cascade")
-      expect(prepared.challenge.children[0]?.stopClosedAt).toBeTypeOf("number")
-      expect(JSON.stringify(view)).not.toContain(nonce)
+      const refused = readWatchRecoveryPayload(refusedRaw)
+      expect(refused).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+      })
+      expect(refused?.missingEvidence).toContain("trusted wait-ownership proof")
+      expect(show(ledger.ledger, parentTask.taskID).ownerActivation).toBe(parentTask.ownerActivation)
 
-      const confirmedRaw = await newInstance.rpc.call("watchRecovery", {
-        operation: "confirm",
-        branch: "parent-cascade",
-        sessionID: PARENT,
-        parentTaskID: parentTask.taskID,
+      // The service gate is closed. Continue through the ledger-only transfer so
+      // the downstream delegation-source and child-rebind coverage still runs.
+      const link = ledger.ledger.delegatedTaskLink(childTask.taskID)
+      if (!link.ok || link.value === null) throw new Error(`delegated link missing: ${!link.ok ? link.code : "null"}`)
+      const ledgerPrepared = ledger.ledger.prepareParentCascade({
+        parentTaskId: parentTask.taskID,
+        callerSessionId: PARENT,
+        oldOwnerActivation: parentTask.ownerActivation,
+        oldGeneration: parentTask.generation,
         expectedVersion: parentTask.version,
-        challenge: prepared.challenge.challenge,
-        termsDigest: prepared.challenge.termsDigest,
+        newOwnerActivation: view.review.newOwnerActivation,
+        targetSessionId: parentTask.targetSessionID,
+        directory: link.value.verifiedDirectory,
+        peerScope: link.value.verifiedScope,
         mode: "alert",
         intent: "transfer-only",
+        at: newInstance.host.now(),
       })
-      const confirmed = readWatchRecoveryPayload(confirmedRaw)
-      if (confirmed === undefined || confirmed.task === null) throw new Error("cascade confirm failed")
-      expect(confirmed.task).toMatchObject({
-        taskID: parentTask.taskID,
-        generation: parentTask.generation + 1,
-        ownership: "this-instance",
+      if (!ledgerPrepared.ok) throw new Error(`${ledgerPrepared.code}: ${ledgerPrepared.detail}`)
+      const nonce = ledgerPrepared.value.challenge
+      expect(ledgerPrepared.value.children[0]?.stopClosedAt).toBeTypeOf("number")
+      expect(JSON.stringify(view)).not.toContain(nonce)
+      const ledgerConfirmed = ledger.ledger.confirmParentCascade({
+        parentTaskId: parentTask.taskID,
+        callerSessionId: PARENT,
+        oldOwnerActivation: parentTask.ownerActivation,
+        oldGeneration: parentTask.generation,
+        expectedVersion: parentTask.version,
+        newOwnerActivation: view.review.newOwnerActivation,
+        targetSessionId: parentTask.targetSessionID,
+        directory: link.value.verifiedDirectory,
+        peerScope: link.value.verifiedScope,
+        mode: "alert",
+        intent: "transfer-only",
+        challenge: nonce,
+        termsDigest: ledgerPrepared.value.termsDigest,
+        at: newInstance.host.now() + 1,
       })
+      if (!ledgerConfirmed.ok) throw new Error(`${ledgerConfirmed.code}: ${ledgerConfirmed.detail}`)
       const newParentTask = show(ledger.ledger, parentTask.taskID)
+      expect(newParentTask.generation).toBe(parentTask.generation + 1)
       const newParentOwner = newParentTask.ownerActivation
       expect(newParentOwner).not.toBe(parentTask.ownerActivation)
 
@@ -347,7 +371,8 @@ describeEntry("delegated recovery entry", () => {
       })
       expect(childView?.challenge).toBeNull()
 
-      const childPreparedRaw = await newInstance.rpc.call("watchRecovery", {
+      expect(childView?.missingEvidence).toContain("trusted wait-ownership proof")
+      const childRefusedRaw = await newInstance.rpc.call("watchRecovery", {
         operation: "prepare",
         branch: "child-rebind",
         sessionID: PARENT,
@@ -358,40 +383,60 @@ describeEntry("delegated recovery entry", () => {
         mode: "alert",
         intent: "transfer-only",
       })
-      const childPrepared = readWatchRecoveryPayload(childPreparedRaw)
-      if (childPrepared === undefined || childPrepared.challenge === null) throw new Error(`child prepare failed: ${JSON.stringify(childPreparedRaw)}`)
-      expect(childPrepared.challenge).toMatchObject({
-        branch: "child-rebind",
-        parentTaskID: parentTask.taskID,
-        childTaskID: childTask.taskID,
+      const childRefused = readWatchRecoveryPayload(childRefusedRaw)
+      expect(childRefused).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
       })
-      expect(childPrepared.challenge.sourceGrants).toEqual(childView?.review?.sourceGrants ?? [])
-      expect(childPrepared.challenge.sourceGrants).toEqual([
-        expect.objectContaining({ targetSessionID: CHILD, mode: "limited-correction" }),
-      ])
-      const childConfirmedRaw = await newInstance.rpc.call("watchRecovery", {
-        operation: "confirm",
-        branch: "child-rebind",
-        sessionID: PARENT,
-        parentTaskID: parentTask.taskID,
-        childTaskID: childTask.taskID,
+      expect(childRefused?.missingEvidence).toContain("trusted wait-ownership proof")
+      expect(show(ledger.ledger, childTask.taskID).ownerActivation).toBe(pausedChild.ownerActivation)
+
+      const childLink = ledger.ledger.delegatedTaskLink(childTask.taskID)
+      if (!childLink.ok || childLink.value === null) {
+        throw new Error(`child delegated link missing: ${!childLink.ok ? childLink.code : "null"}`)
+      }
+      const childPrepared = ledger.ledger.prepareDelegatedRecovery({
+        taskId: childTask.taskID,
+        callerSessionId: PARENT,
+        oldOwnerActivation: pausedChild.ownerActivation,
+        oldGeneration: pausedChild.generation,
         expectedVersion: pausedChild.version,
         expectedParentVersion: newParentTask.version,
-        challenge: childPrepared.challenge.challenge,
-        termsDigest: childPrepared.challenge.termsDigest,
+        newOwnerActivation: newParentTask.ownerActivation,
+        targetSessionId: childTask.targetSessionID,
+        directory: childLink.value.verifiedDirectory,
+        peerScope: childLink.value.verifiedScope,
+        mode: "alert",
+        intent: "transfer-only",
+        at: newInstance.host.now(),
+      })
+      if (!childPrepared.ok) throw new Error(`${childPrepared.code}: ${childPrepared.detail}`)
+      expect(childPrepared.value).toMatchObject({
+        parentTaskID: parentTask.taskID,
+        taskID: childTask.taskID,
         mode: "alert",
         intent: "transfer-only",
       })
-      const childConfirmed = readWatchRecoveryPayload(childConfirmedRaw)
-      if (childConfirmed === undefined || childConfirmed.task === null) throw new Error("child confirm failed")
-      expect(childConfirmed.task).toMatchObject({
-        taskID: childTask.taskID,
-        goal: childTask.goal,
-        targetSessionID: CHILD,
-        generation: pausedChild.generation + 1,
-        watchState: "paused",
-        attempts: { used: 0, limit: 3 },
+      expect(childPrepared.value.sourceGrantMode).toBe("limited-correction")
+      const childConfirmed = ledger.ledger.confirmDelegatedRecovery({
+        taskId: childTask.taskID,
+        callerSessionId: PARENT,
+        oldOwnerActivation: pausedChild.ownerActivation,
+        oldGeneration: pausedChild.generation,
+        expectedVersion: pausedChild.version,
+        expectedParentVersion: newParentTask.version,
+        newOwnerActivation: newParentTask.ownerActivation,
+        targetSessionId: childTask.targetSessionID,
+        directory: childLink.value.verifiedDirectory,
+        peerScope: childLink.value.verifiedScope,
+        mode: "alert",
+        intent: "transfer-only",
+        challenge: childPrepared.value.challenge,
+        termsDigest: childPrepared.value.termsDigest,
+        at: newInstance.host.now() + 1,
       })
+      if (!childConfirmed.ok) throw new Error(`${childConfirmed.code}: ${childConfirmed.detail}`)
       expect(show(ledger.ledger, childTask.taskID)).toMatchObject({
         ownerActivation: newParentOwner,
         generation: pausedChild.generation + 1,

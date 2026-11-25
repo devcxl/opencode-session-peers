@@ -83,20 +83,63 @@ function input(overrides: Partial<RecoveryGateInput> = {}): RecoveryGateInput {
 }
 
 describe("recovery gate", () => {
-  test("allows an ordinary alert-only transfer from a real quiesced old owner", () => {
+  test("blocks alert transfer-only even with a trusted stable host snapshot", () => {
     const result = recoveryGate(input())
-    expect(result.allowed).toBe(true)
-    expect(result.stopReason).toBeNull()
-    expect(result.resultingWatchState).toBe("active")
-    expect(result.gates.every((gate) => gate.ok)).toBe(true)
+    expect(result.allowed).toBe(false)
+    expect(result.stopReason).toBe("wait-ownership-unverified")
+    expect(result.resultingWatchState).toBeNull()
+    expect(result.missingEvidence).toBe(
+      "requires a trusted wait-ownership proof that excludes a new pending wait",
+    )
+    expect(result.gates).toContainEqual({
+      gate: "wait-ownership",
+      ok: false,
+      reason: "requires a trusted wait-ownership proof that excludes a new pending wait",
+      observed: "unavailable",
+      required: "a trusted wait-ownership proof that excludes a new pending wait",
+    })
+    // The old collector's stable host read, a missing observation, or an empty
+    // or open reported-wait list is not a substitute for wait-ownership proof.
+    const wait = {
+      waitID: "wait-1",
+      waitKind: "human" as const,
+      waitFor: "a reply",
+      reason: "waiting for the user",
+      reference: "ref-1",
+      at: 1_000,
+    }
+    for (const variant of [
+      input({ task: task({ reportedWaits: [] }), host: host({ trusted: true }) }),
+      input({
+        task: task({ reportedWaits: [] }),
+        host: host({
+          contractVersion: null,
+          bootID: null,
+          incarnation: null,
+          revision: null,
+          inboxFrontier: null,
+          inboxOrdinal: null,
+          inboxCoverage: null,
+          trusted: false,
+        }),
+      }),
+      input({ task: task({ watchState: "paused", reportedWaits: [wait] }), host: host({ trusted: true }) }),
+      input({ task: task({ watchState: "paused", reportedWaits: [{ ...wait, waitUntil: 1_500 }] }) }),
+    ]) {
+      expect(recoveryGate(variant)).toMatchObject({
+        allowed: false,
+        stopReason: "wait-ownership-unverified",
+      })
+    }
   })
 
-  test("transfer-only preserves a paused watch and never silently resumes it", () => {
-    expect(recoveryGate(input({ task: task({ watchState: "paused" }) }))).toMatchObject({
+  test("limited-correction transfer-only preserves a paused or active watch", () => {
+    const limited = { mode: "limited-correction" as const, deployment: "single-host-same-location" as const }
+    expect(recoveryGate(input({ ...limited, task: task({ watchState: "paused" }) }))).toMatchObject({
       allowed: true,
       resultingWatchState: "paused",
     })
-    expect(recoveryGate(input({ task: task({ watchState: "active" }) }))).toMatchObject({
+    expect(recoveryGate(input({ ...limited, task: task({ watchState: "active" }) }))).toMatchObject({
       allowed: true,
       resultingWatchState: "active",
     })
@@ -150,7 +193,11 @@ describe("recovery gate", () => {
   })
 
   test("allows a paused task but never resurrects an ended or completed one", () => {
-    expect(recoveryGate(input({ task: task({ watchState: "paused" }) })).allowed).toBe(true)
+    expect(
+      recoveryGate(
+        input({ task: task({ watchState: "paused" }), intent: "resume-monitoring" }),
+      ).allowed,
+    ).toBe(true)
     expect(recoveryGate(input({ task: task({ watchState: "ended" }) }))).toMatchObject({
       allowed: false,
       stopReason: "task-ended",
@@ -210,7 +257,7 @@ describe("recovery gate", () => {
     })
   })
 
-  test("resume refuses an uncleared or expired reported wait, while transfer-only is unchanged", () => {
+  test("resume refuses an uncleared or expired reported wait, while alert transfer-only is separately blocked", () => {
     const wait = {
       waitID: "wait-1",
       waitKind: "human" as const,
@@ -239,7 +286,7 @@ describe("recovery gate", () => {
     ).toMatchObject({ allowed: true, resultingWatchState: "active" })
     expect(
       recoveryGate(input({ task: open, intent: "transfer-only" })),
-    ).toMatchObject({ allowed: true, resultingWatchState: "paused" })
+    ).toMatchObject({ allowed: false, stopReason: "wait-ownership-unverified" })
   })
 
   test("same-owner resume is paused-only, while cross-owner resume keeps the baseline rules", () => {
@@ -284,19 +331,20 @@ describe("recovery gate", () => {
       allowed: false,
       stopReason: "target-mismatch",
     })
-    expect(recoveryGate(input({ directory: null }))).toMatchObject({
+    const limited = { mode: "limited-correction" as const, deployment: "single-host-same-location" as const }
+    expect(recoveryGate(input({ ...limited, directory: null }))).toMatchObject({
       allowed: false,
       stopReason: "location-unknown",
     })
-    expect(recoveryGate(input({ host: host({ location: "/tmp/other" }) }))).toMatchObject({
+    expect(recoveryGate(input({ ...limited, host: host({ location: "/tmp/other" }) }))).toMatchObject({
       allowed: false,
       stopReason: "location-mismatch",
     })
-    expect(recoveryGate(input({ peerScope: null }))).toMatchObject({
+    expect(recoveryGate(input({ ...limited, peerScope: null }))).toMatchObject({
       allowed: false,
       stopReason: "scope-unknown",
     })
-    expect(recoveryGate(input({ host: host({ peerScope: "other" }) }))).toMatchObject({
+    expect(recoveryGate(input({ ...limited, host: host({ peerScope: "other" }) }))).toMatchObject({
       allowed: false,
       stopReason: "scope-mismatch",
     })
@@ -341,7 +389,9 @@ describe("recovery gate", () => {
 
   test("a changed/reused recovery terms digest is refused", () => {
     expect(
-      recoveryGate(input({ termsDigest: "old", expectedTermsDigest: "new" })),
+      recoveryGate(
+        input({ intent: "resume-monitoring", termsDigest: "old", expectedTermsDigest: "new" }),
+      ),
     ).toMatchObject({ allowed: false, stopReason: "terms-mismatch" })
   })
 

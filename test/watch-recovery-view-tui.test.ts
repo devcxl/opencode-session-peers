@@ -123,13 +123,14 @@ describe("watchRecoveryContent view generation", () => {
     expect(content.noteTone).toBe("error")
   })
 
-  test("ordinary branch view clearly distinguishes transfer-only and preserves paused state", () => {
+  test("limited transfer-only view preserves paused state", () => {
     const payload = mockPayload({
       review: mockReview({
         branch: "ordinary",
         intent: "transfer-only",
         resultingWatchState: "paused",
-        mode: "alert",
+        mode: "limited-correction",
+        deployment: "single-host-same-location",
       }),
     })
     const content = watchRecoveryContent({
@@ -139,18 +140,19 @@ describe("watchRecoveryContent view generation", () => {
     expect(content.title).toBe("Session watch — responsibility recovery")
     expect(content.contextLines.some((l) => l.includes("branch: ordinary transfer"))).toBe(true)
     expect(content.contextLines.some((l) => l.includes("transfer-only (watch remains paused"))).toBe(true)
-    expect(content.contextLines.some((l) => l.includes("mode: alert"))).toBe(true)
+    expect(content.contextLines.some((l) => l.includes("mode: limited-correction"))).toBe(true)
     expect(content.notes.some((n) => n.includes("3 cumulative attempts"))).toBe(true)
     expect(content.notes.some((n) => n.includes("Resulting watch state: paused"))).toBe(true)
   })
 
-  test("ordinary branch with active task clearly reflects watch remains active for supervision", () => {
+  test("limited transfer-only view with active task reflects active supervision", () => {
     const payload = mockPayload({
       review: mockReview({
         branch: "ordinary",
         intent: "transfer-only",
         resultingWatchState: "active",
-        mode: "alert",
+        mode: "limited-correction",
+        deployment: "single-host-same-location",
       }),
     })
     const content = watchRecoveryContent({
@@ -161,14 +163,15 @@ describe("watchRecoveryContent view generation", () => {
     expect(content.notes.some((n) => n.includes("Resulting watch state: active"))).toBe(true)
   })
 
-  test("alert transfer-only review discloses unchecked target waits and host inbox", () => {
+  test("alert transfer-only review discloses unchecked waits and refuses without claiming a pause", () => {
     const payload = mockPayload({
       review: mockReview({
         branch: "ordinary",
         intent: "transfer-only",
-        resultingWatchState: "paused",
+        resultingWatchState: null,
         mode: "alert",
       }),
+      missingEvidence: "requires a trusted wait-ownership proof that excludes a new pending wait",
     })
     const content = watchRecoveryContent({
       state: { kind: "payload", payload },
@@ -177,8 +180,16 @@ describe("watchRecoveryContent view generation", () => {
     const disclosure = content.notes.find((n) => n.includes("target waits and host inbox state"))
     expect(disclosure).toBe(ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING)
     expect(disclosure).not.toContain("Missing evidence")
-    expect(content.missingEvidence).toBeNull()
-    expect(content.unavailable).toBe(false)
+    expect(
+      content.contextLines.some((l) =>
+        l.includes("transfer-only (blocked: no trusted wait-ownership proof; watch state unchanged)"),
+      ),
+    ).toBe(true)
+    expect(content.notes.some((n) => n.includes("Alert transfer-only is refused"))).toBe(true)
+    expect(content.notes.some((n) => n.includes("Resulting watch state: unchanged"))).toBe(true)
+    expect(content.notes.some((n) => n.includes("Resulting watch state: paused"))).toBe(false)
+    expect(content.missingEvidence).toContain("trusted wait-ownership proof")
+    expect(content.unavailable).toBe(true)
   })
 
   test("wait and inbox disclosure does not apply to limited correction or resume-monitoring", () => {

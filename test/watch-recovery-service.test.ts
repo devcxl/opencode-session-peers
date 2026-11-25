@@ -215,8 +215,20 @@ describeService("recovery service", () => {
       expect(ready).toMatchObject({
         ok: true,
         challenge: null,
-        missingEvidence: null,
-        review: { resultingWatchState: "active" },
+        missingEvidence: "requires a trusted wait-ownership proof that excludes a new pending wait",
+        review: { resultingWatchState: null },
+      })
+      const refused = await h.app.prepareRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(refused).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_UNSUPPORTED" },
       })
       const raw = new Database(h.ledger.path)
       const challenges = raw.query("SELECT COUNT(*) AS n FROM watch_recovery_challenges").get() as { n: number }
@@ -228,7 +240,7 @@ describeService("recovery service", () => {
   })
 
   test("prepare/confirm keep identity and budget, revoke old grant and hide the nonce", async () => {
-    const h = harness()
+    const h = harness({ evidence: evidence() })
     try {
       const task = seed(h.ledger)
       quiesce(h.ledger, task, h.clock)
@@ -236,8 +248,9 @@ describeService("recovery service", () => {
         callerSessionID: TARGET,
         taskID: task.taskID,
         expectedVersion: task.version,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
       const nonce = prepared.challenge.challenge
@@ -251,8 +264,9 @@ describeService("recovery service", () => {
       const view = await h.app.viewRecovery({
         callerSessionID: TARGET,
         taskID: task.taskID,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       expect(view.challenge).toBeNull()
       expect(JSON.stringify(view)).not.toContain(nonce)
@@ -263,8 +277,9 @@ describeService("recovery service", () => {
         expectedVersion: task.version,
         challenge: nonce,
         termsDigest: "changed",
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       expect(wrong).toMatchObject({ ok: false, failure: { code: "E_WATCH_STALE" } })
 
@@ -275,8 +290,9 @@ describeService("recovery service", () => {
         expectedVersion: task.version,
         challenge: nonce,
         termsDigest: prepared.challenge.termsDigest,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
       expect(confirmed.task).toMatchObject({
@@ -310,7 +326,64 @@ describeService("recovery service", () => {
     }
   })
 
-  test("transfer-only preserves paused and resume-monitoring stays unavailable", async () => {
+  test("an already prepared alert transfer-only challenge is refused without consumption or mutation", async () => {
+    const h = harness({ evidence: evidence() })
+    try {
+      const task = seed(h.ledger)
+      quiesce(h.ledger, task, h.clock)
+      const prepared = h.ledger.prepareRecovery({
+        taskId: task.taskID,
+        callerSessionId: TARGET,
+        oldOwnerActivation: task.ownerActivation,
+        oldGeneration: task.generation,
+        expectedVersion: task.version,
+        newOwnerActivation: NEW_OWNER,
+        targetSessionId: task.targetSessionID,
+        directory: DIRECTORY,
+        peerScope: SCOPE,
+        mode: "alert",
+        intent: "transfer-only",
+        at: h.clock.value,
+      })
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      const before = h.ledger.show({ sessionID: TARGET, taskID: task.taskID })
+      const grantBefore = h.ledger.correction(task.taskID)
+      const auditBefore = h.ledger.recoveryAudit(task.taskID)
+      const factsBefore = h.ledger.recoveryFacts(task.taskID)
+      const refused = await h.app.confirmRecovery({
+        callerSessionID: TARGET,
+        taskID: task.taskID,
+        expectedVersion: task.version,
+        challenge: prepared.value.challenge,
+        termsDigest: prepared.value.termsDigest,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(refused).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_UNSUPPORTED" },
+      })
+      expect(refused.missingEvidence).toBe(
+        "requires a trusted wait-ownership proof that excludes a new pending wait",
+      )
+      const raw = new Database(h.ledger.path)
+      const row = raw
+        .query("SELECT consumed_at FROM watch_recovery_challenges WHERE challenge = ?")
+        .get(prepared.value.challenge) as { consumed_at: number | null }
+      raw.close()
+      expect(row.consumed_at).toBeNull()
+      expect(h.ledger.show({ sessionID: TARGET, taskID: task.taskID })).toEqual(before)
+      expect(h.ledger.correction(task.taskID)).toEqual(grantBefore)
+      expect(h.ledger.recoveryAudit(task.taskID)).toEqual(auditBefore)
+      expect(h.ledger.recoveryFacts(task.taskID)).toEqual(factsBefore)
+      expect(h.evidenceCalls.value).toBe(0)
+    } finally {
+      h.close()
+    }
+  })
+
+  test("limited transfer-only preserves paused and resume-monitoring stays unavailable", async () => {
     const h = harness({ evidence: evidence() })
     try {
       let task = seed(h.ledger)
@@ -327,8 +400,9 @@ describeService("recovery service", () => {
         callerSessionID: TARGET,
         taskID: task.taskID,
         expectedVersion: task.version,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
       const confirmed = await h.app.confirmRecovery({
@@ -337,8 +411,9 @@ describeService("recovery service", () => {
         expectedVersion: task.version,
         challenge: prepared.challenge.challenge,
         termsDigest: prepared.challenge.termsDigest,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
       expect(confirmed.task).toMatchObject({ watchState: "paused", ownership: "this-instance" })
@@ -685,7 +760,7 @@ describeService("recovery service", () => {
     }
   })
 
-  test("alert transfer-only never opens fresh evidence, while limited reports wait facts", async () => {
+  test("alert transfer-only is refused without opening fresh evidence, while limited reports wait facts", async () => {
     const alertHarness = harness({ evidence: evidence() })
     try {
       const task = seed(alertHarness.ledger)
@@ -697,7 +772,12 @@ describeService("recovery service", () => {
         mode: "alert",
         intent: "transfer-only",
       })
-      expect(prepared.ok).toBe(true)
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_UNSUPPORTED" },
+      })
+      expect(prepared.missingEvidence).toContain("trusted wait-ownership proof")
       expect(alertHarness.evidenceCalls.value).toBe(0)
     } finally {
       alertHarness.close()

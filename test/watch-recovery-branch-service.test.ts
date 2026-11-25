@@ -17,7 +17,7 @@ import {
   type WatchApplication,
   type WatchRecoveryPort,
 } from "../src/watch/service.ts"
-import type { RecoveryEvidence } from "../src/watch/recovery-evidence.ts"
+import type { RecoveryEvidence, RecoveryEvidenceStable } from "../src/watch/recovery-evidence.ts"
 
 const runtimeVersion = (() => {
   const db = new Database(":memory:")
@@ -48,6 +48,24 @@ const DIRECTORY = "/tmp/opencode/branch-service"
 const SCOPE = "project-a"
 const OLD_OWNER = "act-old"
 const NEW_OWNER = "act-new"
+
+function evidence(overrides: Partial<RecoveryEvidenceStable> = {}): RecoveryEvidence {
+  return {
+    kind: "stable",
+    sessionID: PARENT,
+    observedAt: 999,
+    directory: DIRECTORY,
+    contractVersion: 1,
+    boot: "boot-1",
+    incarnation: "inc-1",
+    revision: 1,
+    inboxCursor: 1,
+    inboxOrdinal: 1,
+    coverage: { execution: "exact", forms: "exact", retry: "exact", inbox: "exact" },
+    execution: { state: "idle", claimed: false, lastBusyAt: 900, lastIdleAt: 950, outcome: "succeeded" },
+    ...overrides,
+  }
+}
 
 interface Seed {
   readonly ledger: WatchLedger
@@ -303,7 +321,7 @@ function rebindSeed(ledger: WatchLedger, clock: { value: number }): { parent: Wa
 describeService("delegated recovery service evidence", () => {
   test("cascade refuses stable null/contradictory session facts without consuming", async () => {
     const clock = { value: 1_000 }
-    const seed = harness(cascadeSeedFn, clock)
+    const seed = harness(cascadeSeedFn, clock, { evidence: evidence() })
     try {
       seed.facts.parent = null
       const view = await seed.app.viewParentCascade({
@@ -352,8 +370,9 @@ describeService("delegated recovery service evidence", () => {
         callerSessionID: PARENT,
         parentTaskID: seed.parent.taskID,
         expectedVersion: seed.parent.version,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       expect(nestedParent.ok).toBe(true)
     } finally {
@@ -363,7 +382,7 @@ describeService("delegated recovery service evidence", () => {
 
   test("child-rebind refuses stable null/contradictory session facts and a later confirm", async () => {
     const clock = { value: 1_000 }
-    const seed = harness(rebindSeed, clock)
+    const seed = harness(rebindSeed, clock, { evidence: evidence() })
     try {
       seed.facts.parent = null
       const view = await seed.app.viewDelegatedRecovery({
@@ -408,8 +427,9 @@ describeService("delegated recovery service evidence", () => {
         childTaskID: seed.child.taskID,
         expectedVersion: seed.child.version,
         expectedParentVersion: seed.parent.version,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       if (!ready.ok || ready.challenge === null) throw new Error(JSON.stringify(ready.failure))
       seed.facts.parent = null
@@ -421,8 +441,9 @@ describeService("delegated recovery service evidence", () => {
         expectedParentVersion: seed.parent.version,
         challenge: ready.challenge.challenge,
         termsDigest: ready.challenge.termsDigest,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       expect(confirm).toMatchObject({ ok: false, challenge: null })
       expect(current(seed.ledger, seed.child).ownerActivation).toBe(OLD_OWNER)
@@ -435,8 +456,9 @@ describeService("delegated recovery service evidence", () => {
         childTaskID: seed.child.taskID,
         expectedVersion: seed.child.version,
         expectedParentVersion: seed.parent.version,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       expect(nestedParent.ok).toBe(true)
     } finally {
@@ -565,4 +587,202 @@ describeService("delegated recovery service evidence", () => {
     }
   })
 
+  test("alert transfer-only is blocked before prepare for cascade and child-rebind", async () => {
+    const clock = { value: 2_000 }
+    const cascadeSeed = harness(cascadeSeedFn, clock)
+    try {
+      const parentBefore = current(cascadeSeed.ledger, cascadeSeed.parent)
+      const childBefore = current(cascadeSeed.ledger, cascadeSeed.child)
+      const view = await cascadeSeed.app.viewParentCascade({
+        callerSessionID: PARENT,
+        parentTaskID: cascadeSeed.parent.taskID,
+        expectedParentVersion: cascadeSeed.parent.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(view.missingEvidence).toBe(
+        "requires a trusted wait-ownership proof that excludes a new pending wait",
+      )
+      expect(view.challenge).toBeNull()
+      const prepared = await cascadeSeed.app.prepareParentCascade({
+        callerSessionID: PARENT,
+        parentTaskID: cascadeSeed.parent.taskID,
+        expectedVersion: cascadeSeed.parent.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        missingEvidence: "requires a trusted wait-ownership proof that excludes a new pending wait",
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+      })
+      expect(current(cascadeSeed.ledger, cascadeSeed.parent)).toEqual(parentBefore)
+      expect(current(cascadeSeed.ledger, cascadeSeed.child)).toEqual(childBefore)
+      const raw = new Database(cascadeSeed.ledger.path)
+      const rows = raw.query("SELECT COUNT(*) AS n FROM watch_parent_cascade_challenges").get() as { n: number }
+      raw.close()
+      expect(rows.n).toBe(0)
+    } finally {
+      cascadeSeed.close()
+    }
+
+    const rebind = harness(rebindSeed, clock)
+    try {
+      const parentBefore = current(rebind.ledger, rebind.parent)
+      const childBefore = current(rebind.ledger, rebind.child)
+      const view = await rebind.app.viewDelegatedRecovery({
+        callerSessionID: PARENT,
+        parentTaskID: rebind.parent.taskID,
+        childTaskID: rebind.child.taskID,
+        expectedChildVersion: rebind.child.version,
+        expectedParentVersion: rebind.parent.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(view.missingEvidence).toBe(
+        "requires a trusted wait-ownership proof that excludes a new pending wait",
+      )
+      expect(view.challenge).toBeNull()
+      const prepared = await rebind.app.prepareDelegatedRecovery({
+        callerSessionID: PARENT,
+        parentTaskID: rebind.parent.taskID,
+        childTaskID: rebind.child.taskID,
+        expectedVersion: rebind.child.version,
+        expectedParentVersion: rebind.parent.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        missingEvidence: "requires a trusted wait-ownership proof that excludes a new pending wait",
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+      })
+      expect(current(rebind.ledger, rebind.parent)).toEqual(parentBefore)
+      expect(current(rebind.ledger, rebind.child)).toEqual(childBefore)
+      const raw = new Database(rebind.ledger.path)
+      const rows = raw.query("SELECT COUNT(*) AS n FROM watch_delegated_recovery_challenges").get() as { n: number }
+      raw.close()
+      expect(rows.n).toBe(0)
+    } finally {
+      rebind.close()
+    }
+  })
+
+  test("a prepared alert transfer-only challenge is not consumed by a refused confirm", async () => {
+    const clock = { value: 2_000 }
+    const cascadeSeed = harness(cascadeSeedFn, clock)
+    try {
+      const parentBefore = current(cascadeSeed.ledger, cascadeSeed.parent)
+      const childBefore = current(cascadeSeed.ledger, cascadeSeed.child)
+      const grantsBefore = cascadeSeed.ledger.delegationGrantsFor(cascadeSeed.parent.taskID)
+      const parentFactsBefore = cascadeSeed.ledger.recoveryFacts(cascadeSeed.parent.taskID)
+      const childFactsBefore = cascadeSeed.ledger.recoveryFacts(cascadeSeed.child.taskID)
+      const prepared = cascadeSeed.ledger.prepareParentCascade({
+        parentTaskId: cascadeSeed.parent.taskID,
+        callerSessionId: PARENT,
+        oldOwnerActivation: cascadeSeed.parent.ownerActivation,
+        oldGeneration: cascadeSeed.parent.generation,
+        expectedVersion: cascadeSeed.parent.version,
+        newOwnerActivation: NEW_OWNER,
+        targetSessionId: cascadeSeed.parent.targetSessionID,
+        directory: DIRECTORY,
+        peerScope: SCOPE,
+        mode: "alert",
+        intent: "transfer-only",
+        at: clock.value,
+      })
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      const refused = await cascadeSeed.app.confirmParentCascade({
+        callerSessionID: PARENT,
+        parentTaskID: cascadeSeed.parent.taskID,
+        expectedVersion: cascadeSeed.parent.version,
+        challenge: prepared.value.challenge,
+        termsDigest: prepared.value.termsDigest,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(refused).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+      })
+      const raw = new Database(cascadeSeed.ledger.path)
+      const row = raw
+        .query("SELECT consumed_at FROM watch_parent_cascade_challenges WHERE challenge = ?")
+        .get(prepared.value.challenge) as { consumed_at: number | null }
+      raw.close()
+      expect(row.consumed_at).toBeNull()
+      expect(current(cascadeSeed.ledger, cascadeSeed.parent)).toEqual(parentBefore)
+      expect(current(cascadeSeed.ledger, cascadeSeed.child)).toEqual(childBefore)
+      expect(cascadeSeed.ledger.delegationGrantsFor(cascadeSeed.parent.taskID)).toEqual(grantsBefore)
+      expect(cascadeSeed.ledger.recoveryFacts(cascadeSeed.parent.taskID)).toEqual(parentFactsBefore)
+      expect(cascadeSeed.ledger.recoveryFacts(cascadeSeed.child.taskID)).toEqual(childFactsBefore)
+      const audit = new Database(cascadeSeed.ledger.path)
+      const audits = audit.query("SELECT COUNT(*) AS n FROM watch_parent_cascade_audit").get() as { n: number }
+      audit.close()
+      expect(audits.n).toBe(0)
+    } finally {
+      cascadeSeed.close()
+    }
+
+    const rebind = harness(rebindSeed, clock)
+    try {
+      const parentBefore = current(rebind.ledger, rebind.parent)
+      const childBefore = current(rebind.ledger, rebind.child)
+      const grantsBefore = rebind.ledger.delegationGrantsFor(rebind.parent.taskID)
+      const parentFactsBefore = rebind.ledger.recoveryFacts(rebind.parent.taskID)
+      const childFactsBefore = rebind.ledger.recoveryFacts(rebind.child.taskID)
+      const prepared = rebind.ledger.prepareDelegatedRecovery({
+        taskId: rebind.child.taskID,
+        callerSessionId: PARENT,
+        oldOwnerActivation: rebind.child.ownerActivation,
+        oldGeneration: rebind.child.generation,
+        expectedVersion: rebind.child.version,
+        expectedParentVersion: rebind.parent.version,
+        newOwnerActivation: rebind.parent.ownerActivation,
+        targetSessionId: rebind.child.targetSessionID,
+        directory: DIRECTORY,
+        peerScope: SCOPE,
+        mode: "alert",
+        intent: "transfer-only",
+        at: clock.value,
+      })
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      const refused = await rebind.app.confirmDelegatedRecovery({
+        callerSessionID: PARENT,
+        parentTaskID: rebind.parent.taskID,
+        childTaskID: rebind.child.taskID,
+        expectedVersion: rebind.child.version,
+        expectedParentVersion: rebind.parent.version,
+        challenge: prepared.value.challenge,
+        termsDigest: prepared.value.termsDigest,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(refused).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+      })
+      const raw = new Database(rebind.ledger.path)
+      const row = raw
+        .query("SELECT consumed_at FROM watch_delegated_recovery_challenges WHERE challenge = ?")
+        .get(prepared.value.challenge) as { consumed_at: number | null }
+      raw.close()
+      expect(row.consumed_at).toBeNull()
+      expect(current(rebind.ledger, rebind.parent)).toEqual(parentBefore)
+      expect(current(rebind.ledger, rebind.child)).toEqual(childBefore)
+      expect(rebind.ledger.delegationGrantsFor(rebind.parent.taskID)).toEqual(grantsBefore)
+      expect(rebind.ledger.recoveryFacts(rebind.parent.taskID)).toEqual(parentFactsBefore)
+      expect(rebind.ledger.recoveryFacts(rebind.child.taskID)).toEqual(childFactsBefore)
+      const audit = new Database(rebind.ledger.path)
+      const audits = audit.query("SELECT COUNT(*) AS n FROM watch_delegated_recovery_audit").get() as { n: number }
+      audit.close()
+      expect(audits.n).toBe(0)
+    } finally {
+      rebind.close()
+    }
+  })
 })

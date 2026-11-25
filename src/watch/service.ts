@@ -4247,6 +4247,12 @@ function recoveryGateFailure(reason: RecoveryStopReason | null): WatchFailure {
         code: "E_WATCH_INVALID_TRANSITION",
         reason: "A same-activation resume requires an already paused task.",
       }
+    case "wait-ownership-unverified":
+      return {
+        code: "E_WATCH_UNSUPPORTED",
+        reason:
+          "Alert transfer-only recovery requires a trusted wait-ownership proof that excludes a new pending wait; this build cannot provide one, so the watch is unchanged.",
+      }
     case "reported-wait-open":
       return {
         code: "E_WATCH_INVALID_TRANSITION",

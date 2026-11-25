@@ -216,6 +216,7 @@ export type RecoveryGate =
   | "scope"
   | "mode"
   | "intent"
+  | "wait-ownership"
   | "reported-wait"
   | "deployment"
   | "host"
@@ -247,6 +248,7 @@ export type RecoveryStopReason =
   | "new-owner-invalid"
   | "new-owner-same"
   | "resume-active"
+  | "wait-ownership-unverified"
   | "reported-wait-open"
   | "target-mismatch"
   | "location-unknown"
@@ -520,6 +522,22 @@ export function recoveryGate(input: RecoveryGateInput): RecoveryGateResult {
     const termsOk = input.termsDigest === input.expectedTermsDigest
     push("terms", termsOk, termsOk ? "current" : "changed", "the reviewed recovery terms")
     if (!termsOk) return stop(gates, "terms-mismatch")
+  }
+
+  if (mode.value === "alert" && intent.value === "transfer-only") {
+    // W6 showed that the old double permission read can report stable while a
+    // new pending wait exists. An empty/stable read is therefore not proof that
+    // no wait remains. This build has no trusted wait-ownership source, so the
+    // conservative gate refuses an otherwise ready transfer instead of
+    // inventing an optimistic exception. Resume-monitoring and
+    // limited-correction keep their own gates.
+    push(
+      "wait-ownership",
+      false,
+      "unavailable",
+      "a trusted wait-ownership proof that excludes a new pending wait",
+    )
+    return stop(gates, "wait-ownership-unverified")
   }
 
   return {
