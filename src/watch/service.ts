@@ -3915,7 +3915,7 @@ function protocolNotice(task: WatchTaskView): string {
     "Automatic policy: up to three permanent attempts for this task, with a fixed problem window and post-attempt observation; no quota reset.",
     correction.actual === "ready"
       ? "Each queue still requires every safety and time-policy gate; manual correction and direct/model-facing transfer or resume actions remain unavailable. A human may review a separate controlled recovery path for an eligible alert-mode task; that grants no model authority, and resume/limited recovery still require a verified fresh observation baseline."
-      : "The automatic gate is closed, so no queue is sent; this is a verified-runtime/protocol gate, not a missing code path.",
+      : "The automatic gate is closed right now, so no queue is sent at this time; the automatic correction path exists and still requires both its runtime gates and the task's safety gates (grant, attempts, task state, waits/observation). The correction reason above and any stop detail carry the specific cause.",
     "The task goal is not repeated in this system notice; read it with",
     `peers({ action: "watch", watch: { operation: "show", taskID: ${JSON.stringify(task.taskID)} } }) when needed.`,
     "This notice is not a request to start a new turn. Report only a real state change or new result:",

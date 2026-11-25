@@ -248,7 +248,7 @@ function closedReasonAsStop(reason: string | undefined): "normal-wait" | "task-c
 }
 
 export function watchAlertView(alert: WatchAlertRecord): WatchAlertView {
-  const nextStep = "Inspect the task and its evidence; acknowledge the alert after reading it. This build cannot correct or resume the task for you."
+  const nextStep = "Inspect the task and its evidence, then acknowledge the alert after reading it. This alert itself is inspection and acknowledgement only; it does not correct or resume the task. Automatic correction and the controlled recovery review are separate gated paths: correction applies only when its runtime and task gates allow, and an eligible recovery review transfers watch ownership without resuming business work."
   return {
     alertID: alert.alertID,
     taskID: alert.taskID,

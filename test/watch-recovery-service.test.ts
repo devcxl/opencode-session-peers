@@ -1380,4 +1380,54 @@ describeService("recovery service", () => {
     }
   })
 
+  test("a non-ready protocol notice names the actual closed gate instead of blaming the runtime alone", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "session-peers-notice-closed-"))
+    scratch.push(directory)
+    const path = join(directory, "watch-ledger.sqlite3")
+    const clock = { value: 1_000 }
+    const opened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
+    if (!opened.ok) throw new Error(`${opened.code}: ${opened.detail}`)
+    const ledger = opened.ledger
+    const goal = "closed notice goal stays private"
+    let app: WatchApplication | undefined
+    try {
+      const enrolled = ledger.enroll({
+        requestId: "notice-closed",
+        initiatorSessionId: TARGET,
+        targetSessionId: TARGET,
+        goal,
+        mode: "alert",
+        ownerActivation: NOTICE_OWNER,
+      })
+      if (!enrolled.ok) throw new Error(`${enrolled.code}: ${enrolled.detail}`)
+
+      app = createWatchApplication({
+        ledgerPath: path,
+        activationID: NOTICE_OWNER,
+        now: () => clock.value,
+        runtime: {
+          appName: "opencode",
+          appVersion: "2.3.0-watchdog-location.1",
+          platform: "linux",
+          arch: "x64",
+        },
+        sessionAtLocation: async (sessionID) => sessionID === TARGET,
+      })
+      const notice = await app.notificationFor(TARGET)
+      if (notice === undefined) throw new Error("the closed task produced no protocol notice")
+      // The first closed gate here is the missing grant, not the runtime; the
+      // notice must keep that concrete cause instead of naming runtime alone.
+      expect(notice).toContain("Automatic correction: unavailable; no active limited-correction grant")
+      expect(notice).toContain("Stop: grant-missing (no active limited-correction grant)")
+      expect(notice).toContain("no queue is sent at this time")
+      expect(notice).toContain("runtime gates and the task's safety gates (grant, attempts, task state, waits/observation)")
+      expect(notice).toContain("The correction reason above and any stop detail carry the specific cause")
+      expect(notice).not.toContain("this is a verified-runtime/protocol gate")
+      expect(notice).not.toContain("missing code path")
+      expect(notice).not.toContain(goal)
+    } finally {
+      app?.dispose()
+      ledger.close()
+    }
+  })
 })

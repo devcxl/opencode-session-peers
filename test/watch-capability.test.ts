@@ -6,9 +6,10 @@ import {
   RECOVERY_UNAVAILABLE_REASON,
   SAFETY_PAUSE_UNAVAILABLE_REASON,
   TRANSFER_UNAVAILABLE_REASON,
+  type WatchAlertRecord,
 } from "../src/domain/watch.ts"
 import type { WatchPayload } from "../src/rpc.ts"
-import { watchCapability, watchControls } from "../src/watch/view.ts"
+import { watchAlertView, watchCapability, watchControls } from "../src/watch/view.ts"
 import { readWatchCapabilityView } from "../src/watch/contract.ts"
 import { capabilityNotes } from "../src/tui/watch-capability.ts"
 
@@ -133,5 +134,27 @@ describe("watch capability text", () => {
     expect(notes).toContain("Direct/model-facing ownership transfer: unavailable")
     expect(notes).toContain("separate controlled recovery")
     expect(notes).not.toContain("transfer remain unavailable")
+  })
+
+  test("an alert next step limits the restriction to the alert control itself", () => {
+    const alert: WatchAlertRecord = {
+      alertID: "alert_notice",
+      taskID: "task_notice",
+      dedupeKey: "idle:task_notice",
+      kind: "idle",
+      state: "unread",
+      summary: "The target has looked idle.",
+      reason: "Sustained idle past the configured window.",
+      firstAt: 1_000,
+      updatedAt: 2_000,
+    }
+    const view = watchAlertView(alert)
+    expect(view.nextStep).toContain("inspection and acknowledgement only")
+    expect(view.nextStep).toContain("it does not correct or resume the task")
+    expect(view.nextStep).toContain("runtime and task gates")
+    expect(view.nextStep).toContain("eligible recovery review transfers watch ownership")
+    expect(view.nextStep).not.toContain("this build cannot correct or resume")
+    expect(view.nextStep).not.toContain("manual correction")
+    expect(view.nextStep).not.toContain("will correct")
   })
 })

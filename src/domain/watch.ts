@@ -469,7 +469,11 @@ export interface WatchAlertView {
   /** Short, redacted diagnostic; never the goal, raw output or credentials. */
   readonly summary: string
   readonly reason: string
-  /** A safe user action; this build only offers inspection/ack, never correction. */
+  /**
+   * A safe user action for this alert control: inspection and acknowledgement
+   * only. It does not correct or resume the task, and it does not promise the
+   * separate, gated automatic correction or controlled recovery transfer.
+   */
   readonly nextStep: string
   readonly plainText: string
   readonly firstAt: number
