@@ -523,10 +523,11 @@ JSON report/probe/server logs do not contain it.
 
 The scenario creates isolated scratch sessions A and B; A is the ordinary alert
 task target/initiator and B is a bystander. It enrolls A but never begins a
-business/report turn: the task is `not-started`, execution is idle and there is
-zero in-flight work. It pauses through the actual `watch.control`, awaits the
-actual `TaskStopReport` and requires `quiesced=true`, then prepares/confirms a
-same-activation `resume-monitoring` recovery with the fresh candidate collector.
+business/report turn: the task is `not-started`, execution is idle and no
+correction delivery was sent. It pauses through the actual `watch.control`,
+awaits the actual `TaskStopReport` and requires `quiesced=true`, then
+prepares/confirms a same-activation `resume-monitoring` recovery with the fresh
+candidate collector.
 It captures the actual new generation (exactly old + 1), exact version (paused +
 1), unchanged task/target/ownership/attempts, review old/new owner equal to the
 private activation, the actual old-generation finalizer refusal,
@@ -991,6 +992,149 @@ not-started, zero-attempt tasks. W4 does not claim the real held stop race
 cross-owner transfer, grandchild recursion or broader sibling matrices,
 running-session stop, child permission/form pending, production-entry/tuple
 support or full #64 recovery. Production observation tuples remain empty.
+
+## W5 real-turn running probe
+
+`scripts/research/watchdog-64/run-running-probe.ts` is the fifth opt-in runner.
+It uses the same frozen artifact, the same private actual-host/actual-modules
+watch composition, and the committed scripted stub provider
+(`scripts/harness/stub`) as a deterministic local model: no remote endpoint, no
+provider account and no credential. The harness starts every business turn; the
+watchdog never prompts, generates, interrupts or steers, and delivery stays
+`queue` only.
+
+The probe needs a Bun whose embedded SQLite is at least 3.51.3 for the ledger.
+The system Bun 1.3.13 ships SQLite 3.51.2 and is not sufficient; this run used
+Bun 1.4.4 with SQLite 3.53.4, downloaded into `/tmp/opencode` (outside the repo
+and `node_modules`). The runner revalidated the artifact path, SHA-256
+`2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203` and
+`opencode v2.3.0-watchdog-lifecycle.1` before boot.
+
+```sh
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
+  /tmp/opencode/bun-1.4.4/bun-linux-x64/bun \
+  scripts/research/watchdog-64/run-running-probe.ts
+```
+
+### What the probe proves with real turns
+
+- **A held business turn survives supervision pause.** A real stub turn is held
+  in flight; the watchdog observation reports the target running. A real pause
+  writes a stored/drained/not-timed-out/quiesced TaskStopReport and a ledger
+  stop record bound to task, generation and this activation. The business turn
+  is still held after the pause, the session has no terminal outcome, no
+  watchdog prompt was added, and `deliverySends` is zero. A resume-monitoring
+  prepare is then refused with the actual host evidence
+  `execution-not-idle`, with no challenge and no generation change. Releasing
+  the stub response lets the same turn finish normally; the pause and its proof
+  remain. This proves the watcher pause does not interrupt or wait for the
+  target business turn.
+- **A timeout is not a quiescence proof.** A fault-controlled private wrapper
+  parks a real `CorrectionDeliveryPort.send` *before* its real host port call
+  (the report labels this injected). The pause's bounded drain times out:
+  `drained=false`, `timedOut=true`, `quiesced=false`, the ledger stop record
+  stays `stopping`, the attempt stays `sending`, and recovery prepare gets no
+  challenge. Releasing the wrapper records the real accepted admission; because
+  acceptance is not a receipt the attempt remains open. The target's real
+  correction turn then receives a receipt refusal (`task-paused`), and only a
+  paused retry writes `quiesced`. The same task sends no second correction.
+- **Real bounded correction reaches the cap.** A fresh task with a real `begin`
+  report and a real `limited-correction` grant runs three real scripted
+  correction turns (receipt, permit, progress). `attempts.used` reaches 3/3,
+  exactly three correction prompts and sends occur, no fourth attempt appears
+  after the observation and idle windows, and the view reports
+  `attempt-limit`. Nothing is replayed.
+- **States are observed, not assumed.** The ledger/view phases, the injected
+  send's `sending`/timeout/`accepted`/`receipted` sequence, the host execution
+  state, the watcher stop state and the view's 3/3 limit are recorded as facts.
+  `retryPresent` is observed as false; no provider failure was induced.
+- **A real child permission and form pending block unsafe resume, not the
+  pause.** A real child session runs a `shell` turn that raises a configured
+  `ask` permission, and another child session runs a `question` turn that opens
+  a real form. Pausing each task leaves the watch paused while the business turn
+  is still running and the request still pending. Fresh recovery prepare is
+  refused with `permission-pending` for the permission case and with
+  `execution-not-idle` (the real running turn precedes the form check) for the
+  form case, with no challenge and no generation change. Clearing the
+  permission/form does not clear the pause. The watcher's quiescence proof is
+  the executor's own; it is not presented as a claim that the business wait
+  ended.
+- **Isolation.** The live registry digest stayed
+  `c77ba51db432c013876a97194ad2b8f9` before and after; the scratch instance
+  stopped after SIGTERM (pid 1935096, port 37313) with its port closed; the
+  stub stopped.
+
+### What is still synthetic, injected or a fixture
+
+- The model is the repository's scripted local stub, not a real provider.
+- The private research entry exposes a minimal `peers` tool for `report` and
+  `receipt` only; it is not the production entry and does not expose grant,
+  manual correction, transfer or resume.
+- Scenario B's delay is injected in a private wrapper around the real
+  `CorrectionDeliveryPort.send`. It is not a slow host adapter, and the held
+  provider response in A is never treated as an executor in-flight call.
+- The correction observation/window policy uses a private research timing
+  fixture (1.2 s/60 s) because the production config enforces a five-minute
+  minimum. The three-attempt cap and every safety gate are unchanged; production
+  defaults are untouched.
+- `W5_CORRECTION_TUPLE` is passed only to the source-level candidate gate in the
+  private entry. Production `VERIFIED_APP_TUPLES` and
+  `VERIFIED_OBSERVATION_TUPLES` remain unchanged.
+
+### Blocked: post-resume correction cannot re-baseline
+
+The run is **blocked, not green**. The real recovery prepare/confirm succeeded:
+generation advanced 1→2, the new limited-correction grant is `granted` for
+generation 2, the task is active and cumulative attempts stayed at 1. The
+observer nevertheless reports, for the same existing session, forever:
+
+```
+state=unknown, trusted=false, waitsPartial=true,
+reason="session predates continuous observation; event-only wait sources incomplete"
+```
+
+No second correction is sent and no second correction prompt appears after
+15 s. The cause is in the observer, not the correction gate:
+
+- `src/watch/observe.ts:194` — `clearSessionFacts` sets `lifecycleCovered=false`.
+- `src/watch/observe.ts:209-219` — `resetTargetFacts`, called on an
+  owner/generation change, clears it again.
+- `src/watch/observe.ts:1396-1414` — `fenceTask` (pause) also calls it.
+- `src/watch/observe.ts:260-275` — `session.created` restores coverage only for
+  a session ID absent from `everSeenSessions`; the recovered session's ID was
+  already seen and the host emits no second creation.
+- `src/watch/observe.ts:926-930` — with coverage false, `observe()` always
+  returns untrusted `unknown`.
+- `src/watch/observe.ts:112-127` — the observer deps carry no session
+  observation port, so the typed recovery evidence is not fed back to restore a
+  baseline.
+
+Both cases are blocked: the same observer that had covered the session before
+the generation change, and a new observer that starts afterwards, because the
+session already exists and has no `session.created` event after that observer
+starts. The only covered case is a session created after the observer started
+and never regenerated; that is the fresh-task correction lane above. The report
+records these conditions and that typed recovery evidence is not fed back to the
+observer. The probe
+does not synthesize coverage, whitelist the gate or mark the post-resume claim
+passed. Report: `/tmp/opencode/opencode/watch64-W5-report.3aebe0.json`
+(`ok=false`, `blocked=true`, 149 checks / 148 green / 1 deliberately blocked;
+7 of 8 claims verified).
+
+### Not covered by W5
+
+- The real held-stop race, limited derived-grant revoke, cross-owner host paths,
+  grandchild/sibling matrices and restart/迁移 transfers remain unproven here.
+- Provider retry and execution `starting`/`suspended` states: no provider
+  failure or stream retry was induced.
+- A genuinely slow host adapter call held across pause; B's hold is injected.
+- A stale-generation receipt crossing a real recovery: the recovery gate
+  requires no open attempt, so an unreceipted attempt cannot legitimately cross
+  a generation change.
+- `transfer-only` owner-change semantics: W5 uses only same-activation
+  `resume-monitoring`; the current active/paused preservation is under
+  independent spec review and is not claimed either way.
+- Production entry, production tuple/whitelist support and full #64 recovery.
 
 ## Known limits
 

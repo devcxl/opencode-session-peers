@@ -56,6 +56,8 @@ export interface SessionCreateInput {
   readonly title: string
   /** Creates a linked one-hop child at the parent's location. */
   readonly parentID?: string
+  /** The harness stub model, so a probe-created child can start a real turn. */
+  readonly model?: { readonly providerID: string; readonly id: string }
 }
 
 /**
@@ -65,6 +67,7 @@ export interface SessionCreateInput {
 export function sessionCreatePayload(input: SessionCreateInput): Record<string, unknown> {
   return {
     title: input.title,
+    ...(input.model === undefined ? {} : { model: { providerID: input.model.providerID, id: input.model.id } }),
     ...(input.parentID === undefined
       ? { location: { directory: input.directory } }
       : { parentID: input.parentID }),
@@ -121,6 +124,16 @@ export interface FormRef {
 export interface FormDetail {
   readonly id: string
   readonly status: "pending" | "answered" | "cancelled"
+}
+
+export interface FormFieldDetail {
+  readonly key: string
+  readonly type: string
+  readonly title: string | null
+}
+
+export interface FormDetailWithFields extends FormDetail {
+  readonly fields: readonly FormFieldDetail[]
 }
 
 /** Pure payloads, exported so tests pin the public shape without HTTP. */
@@ -219,6 +232,8 @@ export interface HostApi {
   createForm(sessionID: string, input: FormCreateInput, directory: string): Promise<FormRef>
   listForms(sessionID: string, directory: string): Promise<readonly FormRef[]>
   getForm(sessionID: string, formID: string, directory: string): Promise<FormDetail>
+  /** The same detail plus field keys/types, needed to answer a real question form. */
+  getFormDetail(sessionID: string, formID: string, directory: string): Promise<FormDetailWithFields>
   replyForm(sessionID: string, formID: string, answer: Readonly<Record<string, string>>, directory: string): Promise<void>
   cancelForm(sessionID: string, formID: string, directory: string): Promise<void>
 }
@@ -445,6 +460,31 @@ export function createHostApi(baseUrl: string, password: string, fetchImpl: type
       return {
         id: stringAt(data["id"], "form.id"),
         status,
+      }
+    },
+
+    async getFormDetail(sessionID, formID, directory) {
+      const data = recordAt(
+        dataAt(await request("GET", formItemPath(sessionID, formID), { directory })),
+        "form",
+      )
+      const state = recordAt(data["state"], "form.state")
+      const status = state["status"]
+      if (status !== "pending" && status !== "answered" && status !== "cancelled")
+        throw new Error("form.state.status has an unknown value")
+      const fields = Array.isArray(data["fields"]) ? data["fields"] : []
+      return {
+        id: stringAt(data["id"], "form.id"),
+        status,
+        fields: fields.map((field, index) => {
+          const source = recordAt(field, `form.fields[${index}]`)
+          return {
+            key: stringAt(source["key"], `form.fields[${index}].key`),
+            type: stringAt(source["type"], `form.fields[${index}].type`),
+            title:
+              typeof source["title"] === "string" && source["title"].length > 0 ? source["title"] : null,
+          }
+        }),
       }
     },
 

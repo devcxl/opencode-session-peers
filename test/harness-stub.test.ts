@@ -29,9 +29,14 @@ import { CROSSING_TOKEN, REPLY_HINT, driveStubPass } from "../scripts/harness/st
 import {
   LIST_PROMPT,
   STUB_ANSWER_TEXT,
+  STUB_CORRECTION_PROGRESS,
+  STUB_CORRECTION_TEXT,
+  STUB_HELD_TEXT,
+  STUB_HOLD_DIRECTIVE,
   STUB_IDLE_TEXT,
   STUB_REPLY_DIRECTIVE,
   STUB_SENT_TEXT,
+  STUB_TOOL_DIRECTIVE,
   askPrompt,
   planReply,
   sendPrompt,
@@ -172,6 +177,202 @@ describe("the stub's HTTP shape", () => {
     } finally {
       await stub.stop()
     }
+  })
+})
+
+describe("the stub's hold, tool and correction script", () => {
+  const CORRECTION_PROMPT = [
+    "[session-peers correction]",
+    "Watched task task-w5; ledger generation 1; permanent attempt 1; attemptID attempt-w5; correlation corr-w5.",
+    'Original authorization goal: "W5".',
+    "Target session: ses-w5; task state version after reservation: 7.",
+    `Before any business step, call exactly: peers(${JSON.stringify({
+      action: "watch",
+      watch: {
+        operation: "receipt",
+        taskID: "task-w5",
+        attemptID: "attempt-w5",
+        correlation: "corr-w5",
+      },
+    })})`,
+  ].join("\n")
+
+  test("a hold directive parks the reply instead of answering it", () => {
+    expect(planReply({ messages: [{ role: "user", content: STUB_HOLD_DIRECTIVE }] })).toEqual({
+      kind: "hold",
+      reply: { kind: "text", text: STUB_HELD_TEXT },
+    })
+  })
+
+  test("a tool directive emits exactly the named tool with its decoded arguments", () => {
+    const args = { questions: [{ question: "Which?", header: "W5", options: [] }] }
+    const prompt = `${STUB_TOOL_DIRECTIVE} name=question args=${Buffer.from(JSON.stringify(args)).toString("base64url")}`
+    expect(planReply({ messages: [{ role: "user", content: prompt }] })).toEqual({
+      kind: "tool-call",
+      name: "question",
+      arguments: JSON.stringify(args),
+    })
+  })
+
+  test("a malformed tool directive is idle, not a guessed call", () => {
+    expect(
+      planReply({ messages: [{ role: "user", content: `${STUB_TOOL_DIRECTIVE} name=question args=%%%` }] }),
+    ).toEqual({ kind: "text", text: STUB_IDLE_TEXT })
+  })
+
+  test("a correction prompt earns its own receipt, then a progress report, then text", () => {
+    const receipt = planReply({ messages: [{ role: "user", content: CORRECTION_PROMPT }] })
+    expect(receipt).toMatchObject({ kind: "tool-call", name: "peers" })
+    expect(JSON.parse((receipt as { arguments: string }).arguments)).toEqual({
+      action: "watch",
+      watch: {
+        operation: "receipt",
+        taskID: "task-w5",
+        attemptID: "attempt-w5",
+        correlation: "corr-w5",
+      },
+    })
+
+    const progress = planReply({
+      messages: [
+        { role: "user", content: CORRECTION_PROMPT },
+        { role: "assistant", content: null },
+        { role: "tool", content: "**Correction receipt recorded.** One continue permit was issued for this attempt." },
+      ],
+    })
+    const report = JSON.parse((progress as { arguments: string }).arguments) as {
+      watch: { operation: string; expectedVersion: number; kind: string; evidence: { summary: string; reference: string } }
+    }
+    expect(report.watch.operation).toBe("report")
+    expect(report.watch.expectedVersion).toBe(7)
+    expect(report.watch.kind).toBe("progress")
+    expect(report.watch.evidence.summary).toContain(STUB_CORRECTION_PROGRESS)
+    expect(report.watch.evidence.reference).toContain("attempt-w5")
+
+    expect(
+      planReply({
+        messages: [
+          { role: "user", content: CORRECTION_PROMPT },
+          { role: "assistant", content: null },
+          { role: "tool", content: "One continue permit was issued." },
+          { role: "assistant", content: null },
+          { role: "tool", content: "Report recorded." },
+        ],
+      }),
+    ).toEqual({ kind: "text", text: STUB_CORRECTION_TEXT })
+
+    expect(
+      planReply({
+        messages: [
+          { role: "user", content: CORRECTION_PROMPT },
+          { role: "assistant", content: null },
+          { role: "tool", content: "no continue permit was issued" },
+        ],
+      }),
+    ).toEqual({ kind: "text", text: STUB_CORRECTION_TEXT })
+  })
+
+  test("holdCorrections wraps only the receipt, not the progress report", () => {
+    const held = planReply(
+      { messages: [{ role: "user", content: CORRECTION_PROMPT }] },
+      { holdCorrections: true },
+    )
+    expect(held).toMatchObject({ kind: "hold", reply: { kind: "tool-call", name: "peers" } })
+    const progress = planReply(
+      {
+        messages: [
+          { role: "user", content: CORRECTION_PROMPT },
+          { role: "assistant", content: null },
+          { role: "tool", content: "One continue permit was issued." },
+        ],
+      },
+      { holdCorrections: true },
+    )
+    expect(progress).toMatchObject({ kind: "tool-call", name: "peers" })
+  })
+})
+
+describe("the stub's hold and release transport", () => {
+  test("a held response stays open until POST /release, and release is idempotent", async () => {
+    const stub = await startStubModel()
+    try {
+      const pending = fetch(`${stub.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", content: STUB_HOLD_DIRECTIVE }] }),
+      })
+      await stub.waitForHeld(2_000)
+      expect(stub.held()).toBe(1)
+      const early = await Promise.race([
+        pending.then(() => "answered"),
+        new Promise<string>((resolve) => setTimeout(() => resolve("held"), 150)),
+      ])
+      expect(early).toBe("held")
+
+      const release = await fetch(`${stub.url}/release`, { method: "POST" })
+      expect(release.status).toBe(200)
+      expect(await release.json()).toEqual({ released: 1 })
+      const response = await pending
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as {
+        choices: Array<{ message: { content: string } }>
+      }
+      expect(body.choices[0]!.message.content).toBe(STUB_HELD_TEXT)
+      expect(stub.release()).toBe(0)
+      expect(stub.held()).toBe(0)
+    } finally {
+      await stub.stop()
+    }
+  })
+
+  test("POST /control holds a real correction receipt until released", async () => {
+    const stub = await startStubModel()
+    try {
+      const control = await fetch(`${stub.url}/control`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ holdCorrections: true }),
+      })
+      expect(control.status).toBe(200)
+      const correction = [
+        "[session-peers correction]",
+        "Watched task task-w5; ledger generation 1; permanent attempt 1; attemptID attempt-w5; correlation corr-w5.",
+        "Target session: ses-w5; task state version after reservation: 7.",
+        `peers(${JSON.stringify({ action: "watch", watch: { operation: "receipt", taskID: "task-w5", attemptID: "attempt-w5", correlation: "corr-w5" } })})`,
+      ].join("\n")
+      const pending = fetch(`${stub.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", content: correction }] }),
+      })
+      await stub.waitForHeld(2_000)
+      expect(stub.held()).toBe(1)
+      stub.release()
+      const response = await pending
+      const body = (await response.json()) as {
+        choices: Array<{ message: { tool_calls: Array<{ function: { name: string; arguments: string } }> } }>
+      }
+      expect(body.choices[0]!.message.tool_calls[0]!.function.name).toBe("peers")
+      expect(JSON.parse(body.choices[0]!.message.tool_calls[0]!.function.arguments).watch.operation).toBe("receipt")
+    } finally {
+      await stub.stop()
+    }
+  })
+
+  test("stop() during a hold does not hang", async () => {
+    const stub = await startStubModel()
+    const pending = fetch(`${stub.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: [{ role: "user", content: STUB_HOLD_DIRECTIVE }] }),
+    }).catch(() => "rejected" as const)
+    await stub.waitForHeld(2_000)
+    const outcome = await Promise.race([
+      stub.stop().then(() => "stopped"),
+      new Promise<string>((resolve) => setTimeout(() => resolve("hung"), 2_000)),
+    ])
+    expect(outcome).toBe("stopped")
+    await pending
   })
 })
 

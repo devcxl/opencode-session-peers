@@ -31,12 +31,14 @@ import type {
   WatchDelegationViewPayload,
 } from "../../../../src/watch/delegation-contract.ts"
 import { createDelegationAuthority, createScopeFactReader } from "../../../../src/watch/delegation-authority.ts"
+import { correctionGateWithVerifiedTuples } from "../../../../src/watch/correction.ts"
 import { createCorrectionExecutor } from "../../../../src/watch/executor.ts"
 import { createWatchObserver } from "../../../../src/watch/observe.ts"
 import type { WatchRecoveryPayload } from "../../../../src/watch/recovery-contract.ts"
 import { recoveryEvidencePortWithVerifiedTuples } from "../../../../src/watch/recovery-evidence-port.ts"
 import type { RecoveryEvidence } from "../../../../src/watch/recovery-evidence.ts"
 import { watchRecoveryRpc } from "../../../../src/watch/recovery-rpc.ts"
+import { watchGrantRpc } from "../../../../src/actions/watch-grant-rpc.ts"
 import { createWatchApplication, type WatchOutcome } from "../../../../src/watch/service.ts"
 import {
   coordinateWatchShutdown,
@@ -47,7 +49,7 @@ import {
   type TaskStopReport,
 } from "../../../../src/watch/task-stop.ts"
 import type { SafeSnapshotSummary } from "../safe-facts.ts"
-import { W1_CANDIDATE_TUPLE, WATCH_RPC_ID } from "./protocol.ts"
+import { W1_CANDIDATE_TUPLE, W5_CORRECTION_TUPLE, WATCH_RPC_ID } from "./protocol.ts"
 
 type WatchModeValue = "alert" | "limited-correction"
 type RecoveryIntentValue = "transfer-only" | "resume-monitoring"
@@ -411,6 +413,106 @@ function readPendingReview(path: string, taskID: string): PendingReviewRead {
       // Inspection evidence must never fail the host action.
     }
   }
+}
+
+interface ExecutorStopRead {
+  readonly available: boolean
+  readonly state: string | null
+  readonly ownerActivation: string | null
+  readonly startedAt: number | null
+  readonly closedAt: number | null
+  readonly inFlightAtStop: number | null
+  readonly evidenceVersion: number | null
+  readonly openAttemptCount: number | null
+}
+
+/**
+ * Read-only view of one task generation's executor stop record. Only the
+ * binding facts and counters leave the query; open attempt ids stay inside.
+ */
+function readExecutorStop(
+  path: string,
+  taskID: string,
+  generation: number,
+  ownerActivation: string,
+): ExecutorStopRead {
+  let database: Database | undefined
+  try {
+    database = new Database(path, { readonly: true })
+    database.run("PRAGMA busy_timeout = 500")
+    const row = database
+      .query(
+        `SELECT state, owner_activation, started_at, closed_at, in_flight_at_stop, evidence_version, open_attempt_ids
+         FROM watch_executor_stops
+         WHERE task_id = ? AND generation = ? AND owner_activation = ?`,
+      )
+      .get(taskID, generation, ownerActivation) as Record<string, unknown> | null
+    if (row === null) {
+      return {
+        available: true,
+        state: null,
+        ownerActivation: null,
+        startedAt: null,
+        closedAt: null,
+        inFlightAtStop: null,
+        evidenceVersion: null,
+        openAttemptCount: null,
+      }
+    }
+    let openAttemptCount: number | null = null
+    const raw = row["open_attempt_ids"]
+    if (typeof raw === "string") {
+      try {
+        const parsed = JSON.parse(raw) as unknown
+        if (Array.isArray(parsed)) openAttemptCount = parsed.length
+      } catch {
+        openAttemptCount = null
+      }
+    }
+    return {
+      available: true,
+      state: safeString(row["state"]),
+      ownerActivation: safeString(row["owner_activation"]),
+      startedAt: safeInteger(row["started_at"]),
+      closedAt: safeInteger(row["closed_at"]),
+      inFlightAtStop: safeInteger(row["in_flight_at_stop"]),
+      evidenceVersion: safeInteger(row["evidence_version"]),
+      openAttemptCount,
+    }
+  } catch {
+    return {
+      available: false,
+      state: null,
+      ownerActivation: null,
+      startedAt: null,
+      closedAt: null,
+      inFlightAtStop: null,
+      evidenceVersion: null,
+      openAttemptCount: null,
+    }
+  } finally {
+    try {
+      database?.close()
+    } catch {
+      // Inspection evidence must never fail the host action.
+    }
+  }
+}
+
+interface SafeCorrectionAttempt {
+  readonly ordinal: number
+  readonly phase: string
+  readonly reservedAt: number
+  readonly claimedAt: number | null
+  readonly claimedGeneration: number | null
+  readonly acceptedAt: number | null
+  readonly receiptAt: number | null
+  readonly receiptPermitAt: number | null
+  readonly receiptRefusalReason: string | null
+  readonly lastSeenReason: string | null
+  readonly recoveredAt: number | null
+  readonly closedAt: number | null
+  readonly stopReason: string | null
 }
 
 interface SafeDelegationGrant {
@@ -859,6 +961,9 @@ const WATCH_DEFINITION = {
     inspect: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     inspectChild: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     inspectCascade: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    grant: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    turnState: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    deliveryControl: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     diagnostics: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
   },
   events: {},
@@ -890,9 +995,25 @@ export async function setupWatchProbe(
       sessions: host.sessions,
       peers: host.storage.peers,
     })
+    /**
+     * W5 research timing fixture. The production config enforces a five-minute
+     * minimum observation window, which would make a multi-attempt real-turn
+     * probe take tens of minutes. This private entry lets the probe opt into a
+     * shorter observation/window; the three-attempt cap and every safety gate
+     * are unchanged, and no production config or default is modified.
+     */
+    const researchPolicyRaw = (host.options as { researchPolicy?: unknown } | undefined)?.researchPolicy
+    const researchPolicy =
+      typeof researchPolicyRaw === "object" && researchPolicyRaw !== null && !Array.isArray(researchPolicyRaw)
+        ? (researchPolicyRaw as { observationMs?: unknown; windowMs?: unknown })
+        : undefined
+    const fixtureMs = (value: unknown): number | undefined =>
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 60 * 60_000
+        ? value
+        : undefined
     const correctionPolicy = {
-      observationMs: config.watch.correctionObservationMs,
-      windowMs: config.watch.correctionWindowMs,
+      observationMs: fixtureMs(researchPolicy?.observationMs) ?? config.watch.correctionObservationMs,
+      windowMs: fixtureMs(researchPolicy?.windowMs) ?? config.watch.correctionWindowMs,
     }
     const recoveryScopeFor = async (sessionID: string) => {
       if (!(await sessionAtLocation(host.sessions, sessionID, host.location.directory))) return null
@@ -901,6 +1022,27 @@ export async function setupWatchProbe(
     }
 
     let deliverySends = 0
+    /**
+     * Fault-controlled research seam: when held, a real correction delivery
+     * awaits this promise before it calls the actual `CorrectionDeliveryPort`.
+     * The probe's report labels it injected; it is never presented as a slow
+     * host adapter or as a held model response.
+     */
+    let deliveryHold: Promise<void> | null = null
+    let releaseDeliveryHold: (() => void) | null = null
+    let deliveryHeldCalls = 0
+    const beginDeliveryHold = (): void => {
+      if (deliveryHold !== null) return
+      deliveryHold = new Promise<void>((resolve) => {
+        releaseDeliveryHold = resolve
+      })
+    }
+    const endDeliveryHold = (): void => {
+      const release = releaseDeliveryHold
+      deliveryHold = null
+      releaseDeliveryHold = null
+      release?.()
+    }
     let observationReads = 0
     let snapshotReads = 0
     let permissionReads = 0
@@ -1042,19 +1184,215 @@ export async function setupWatchProbe(
     })
     watchRef = watch
 
+    /**
+     * A minimal private `peers` tool for the probe's real business turn.
+     *
+     * Only the `watch.report` operation is exposed; there is no enroll, pause,
+     * grant, correct, transfer or resume here. It exists because this private
+     * research entry does not load the production `peers` tool, while the real
+     * correction gate needs the target's actual protocol participation. The
+     * model calls it through the host tool path exactly like a business turn.
+     */
+    await host.tools.register({
+      name: "peers",
+      description:
+        "W5 research probe: report a watched task's state or answer a correction receipt. No supervision control.",
+      input: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          action: { type: "string", enum: ["watch"] },
+          watch: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              operation: { type: "string", enum: ["report", "receipt"] },
+              taskID: { type: "string" },
+              expectedVersion: { type: "integer" },
+              reportId: { type: "string" },
+              kind: { type: "string", enum: ["begin", "progress", "waiting", "blocked", "completed"] },
+              evidence: { type: "object", additionalProperties: true },
+              attemptID: { type: "string" },
+              correlation: { type: "string" },
+            },
+            required: ["operation"],
+          },
+        },
+        required: ["action"],
+      },
+      async handle(input, call) {
+        const source = isRecord(input) ? input : {}
+        const request = isRecord(source["watch"]) ? source["watch"] : {}
+        const taskID = typeof request["taskID"] === "string" ? request["taskID"] : undefined
+        const expectedVersion =
+          typeof request["expectedVersion"] === "number" ? request["expectedVersion"] : undefined
+        const reportID = typeof request["reportId"] === "string" ? request["reportId"] : undefined
+        const kind = request["kind"]
+        const attemptID = typeof request["attemptID"] === "string" ? request["attemptID"] : undefined
+        const correlation = typeof request["correlation"] === "string" ? request["correlation"] : undefined
+        if (source["action"] !== "watch" || request["operation"] !== "report") {
+          if (
+            source["action"] === "watch" &&
+            request["operation"] === "receipt" &&
+            taskID !== undefined &&
+            attemptID !== undefined &&
+            correlation !== undefined
+          ) {
+            try {
+              const outcome = await watch.receipt({
+                callerSessionID: call.sessionID,
+                taskID,
+                attemptID,
+                correlation,
+              })
+              const text = !outcome.ok
+                ? `${outcome.failure?.reason ?? "The correction receipt was refused."} No continuation was authorized.`
+                : outcome.continuePermit
+                  ? "**Correction receipt recorded.** One continue permit was issued for this attempt."
+                  : outcome.duplicate
+                    ? "**Correction receipt already recorded.** No second continue permit was issued."
+                    : `**Correction receipt recorded as seen, but no continue permit was issued.** Reason: ${outcome.refusalReason ?? "not eligible"}.`
+              return {
+                text,
+                details: {
+                  watch: {
+                    ok: outcome.ok,
+                    continuePermit: outcome.continuePermit,
+                    duplicate: outcome.duplicate,
+                    seen: outcome.seen,
+                    refusalReason: outcome.refusalReason,
+                    task: outcome.task === null ? null : safeTask(outcome.task),
+                    failure:
+                      outcome.failure === null
+                        ? null
+                        : { code: outcome.failure.code, reason: outcome.failure.reason },
+                  },
+                },
+              }
+            } catch {
+              return {
+                text: "The correction receipt failed without a typed answer.",
+                details: { watch: { ok: false, failure: { code: "E_WATCH_UNAVAILABLE", reason: "receipt failed" } } },
+              }
+            }
+          }
+          return {
+            text: "W5 research watch action refused: only report and receipt are exposed.",
+            details: { watch: { ok: false, failure: { code: "E_WATCH_INVALID", reason: "unsupported watch action" } } },
+          }
+        }
+        if (
+          taskID === undefined ||
+          expectedVersion === undefined ||
+          reportID === undefined ||
+          (kind !== "begin" && kind !== "progress" && kind !== "waiting" && kind !== "blocked" && kind !== "completed")
+        ) {
+          return {
+            text: "W5 research report refused: report needs taskID, expectedVersion, reportId and kind.",
+            details: { watch: { ok: false, failure: { code: "E_WATCH_INVALID", reason: "report fields missing" } } },
+          }
+        }
+        try {
+          const outcome = watch.report({
+            callerSessionID: call.sessionID,
+            taskID,
+            expectedVersion,
+            reportID,
+            kind,
+            evidence: isRecord(request["evidence"]) ? (request["evidence"] as never) : ({} as never),
+          })
+          return {
+            text: outcome.ok ? "Report recorded." : `Report refused: ${outcome.failure?.reason ?? "unknown"}.`,
+            details: {
+              watch: {
+                ok: outcome.ok,
+                task: outcome.task === null ? null : safeTask(outcome.task),
+                failure:
+                  outcome.failure === null
+                    ? null
+                    : { code: outcome.failure.code, reason: outcome.failure.reason },
+              },
+            },
+          }
+        } catch {
+          return {
+            text: "Report failed without a typed answer.",
+            details: { watch: { ok: false, failure: { code: "E_WATCH_UNAVAILABLE", reason: "report failed" } } },
+          }
+        }
+      },
+    })
+
     const authority = watch.correctionAuthority()
     if (authority === undefined) {
       const status = watch.status()
       throw new Error(`the W1 watch probe has no correction authority: ${status.reason ?? "ledger unavailable"}`)
     }
+    const candidateGate = correctionGateWithVerifiedTuples([W5_CORRECTION_TUPLE])
+    const gateStateFor = async (taskID: string): Promise<Record<string, unknown> | null> => {
+      const task = watch.liveTasks().find((candidate) => candidate.taskID === taskID)
+      const snapshot = authority.snapshot(taskID)
+      if (task === undefined || snapshot === undefined) return null
+      const status = watch.status()
+      const sameLocation = await sessionAtLocation(host.sessions, task.targetSessionID, host.location.directory)
+      const result = candidateGate({
+        task,
+        snapshot,
+        observation: observer?.observationFor(taskID) ?? null,
+        runtime: {
+          appVersion: status.appVersion,
+          platform: status.platform,
+          arch: status.arch,
+          sqliteVersion: status.sqliteVersion,
+          journalMode: status.journalMode,
+          synchronous: status.synchronous,
+          busyTimeoutMs: status.busyTimeoutMs,
+          filesystem: status.filesystem,
+        },
+        ownerActivation: activationID,
+        sameLocation,
+        singleHostDeclared: snapshot.grant?.deployment === "single-host-same-location",
+        closing: false,
+        executorReady: true,
+        now: host.scheduler.now(),
+        policy: correctionPolicy,
+      })
+      return {
+        eligible: result.eligible,
+        stopReason: result.stopReason,
+        missingEvidence: result.missingEvidence,
+        gates: result.gates.map((gate) => ({
+          gate: gate.gate,
+          ok: gate.ok,
+          observed: gate.observed,
+          required: gate.required,
+        })),
+        policy: result.policy,
+      }
+    }
+
     const delivery: CorrectionDeliveryPort = {
       send: async (request) => {
         deliverySends += 1
+        // Injected research hold around the real port; the send is genuinely
+        // not in flight yet and its eventual result is the host's own.
+        const hold = deliveryHold
+        if (hold !== null) {
+          deliveryHeldCalls += 1
+          await hold
+        }
         return host.correctionDelivery.send(request)
       },
     }
     executor = createCorrectionExecutor({
       authority,
+      /**
+       * Source-level candidate evidence, like the evidence port above: the
+       * frozen artifact's actual runtime tuple is admitted only in this private
+       * research composition. Production `VERIFIED_APP_TUPLES` remains empty of
+       * this build and the gate still checks every other real runtime fact.
+       */
+      gate: correctionGateWithVerifiedTuples([W5_CORRECTION_TUPLE]),
       observationFor: (taskID) => observer?.observationFor(taskID) ?? null,
       refreshObservation: async (taskID) => (await observer?.refresh(taskID)) ?? null,
       markOwnReservation: (taskID, fromVersion, toVersion) =>
@@ -1898,11 +2236,190 @@ export async function setupWatchProbe(
         }
       },
 
+      async grant(input: unknown) {
+        try {
+          const source = inputRecord(input, [
+            "operation",
+            "sessionID",
+            "taskID",
+            "expectedVersion",
+            "deployment",
+            "challenge",
+            "generation",
+            "termsDigest",
+          ])
+          const payload = await watchGrantRpc(
+            {
+              enabled: true,
+              watch,
+              sessions: host.sessions,
+              directory: host.location.directory,
+            },
+            source,
+          )
+          log({
+            kind: "watch-op",
+            op: `grant-${String(source["operation"] ?? "?")}`,
+            ok: payload.ok,
+            failureCode: payload.failure?.code ?? null,
+          })
+          return {
+            ok: true,
+            grantOk: payload.ok,
+            challenge: payload.challenge === null ? null : payload.challenge.challenge,
+            termsDigest: payload.challenge === null ? null : payload.challenge.termsDigest,
+            expectedVersion: payload.challenge === null ? null : payload.challenge.expectedVersion,
+            challengeGeneration: payload.challenge === null ? null : payload.challenge.generation,
+            task: safeTask(payload.task),
+            failure:
+              payload.failure === null
+                ? null
+                : { code: payload.failure.code, reason: payload.failure.reason },
+          }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
+      /**
+       * Read-only probe observation: the watchdog's own sample, the executor's
+       * stop record for the current generation, the safe attempt phases and the
+       * S1 host execution/form fence. No goal, prompt, correlation, nonce or raw
+       * row leaves this method.
+       */
+      async turnState(input: unknown) {
+        try {
+          const source = inputRecord(input, ["sessionID", "taskID"])
+          const sessionID = requiredString(source, "sessionID")
+          const taskID = requiredString(source, "taskID")
+          const shown = watch.show({ sessionID, taskID })
+          if (!shown.ok || shown.task === null) {
+            return { ok: true, available: false, task: null, observation: null, stop: null, attempts: null, grant: null, host: null }
+          }
+          const task = shown.task
+          const rawObservation = observer === undefined ? null : observer.observationFor(taskID)
+          const observation =
+            rawObservation === null
+              ? null
+              : {
+                  ...safeObservation(rawObservation),
+                  waits: rawObservation.waits.map((wait) => ({
+                    source: wait.source,
+                    object: wait.object,
+                    status: wait.status,
+                  })),
+                }
+          const snapshot = authority.snapshot(taskID)
+          const attempts =
+            snapshot === undefined
+              ? null
+              : snapshot.attempts.map((attempt): SafeCorrectionAttempt => ({
+                  ordinal: attempt.ordinal,
+                  phase: attempt.phase,
+                  reservedAt: attempt.reservedAt,
+                  claimedAt: attempt.claimedAt ?? null,
+                  claimedGeneration: attempt.claimedGeneration ?? null,
+                  acceptedAt: attempt.acceptedAt ?? null,
+                  receiptAt: attempt.receiptAt ?? null,
+                  receiptPermitAt: attempt.receiptPermitAt ?? null,
+                  receiptRefusalReason: attempt.receiptRefusalReason ?? null,
+                  lastSeenReason: attempt.lastSeenReason ?? null,
+                  recoveredAt: attempt.recoveredAt ?? null,
+                  closedAt: attempt.closedAt ?? null,
+                  stopReason: attempt.stopReason ?? null,
+                }))
+          const grant =
+            snapshot === undefined || snapshot.grant === null
+              ? null
+              : {
+                  state: snapshot.grant.state,
+                  version: snapshot.grant.version,
+                  generation: snapshot.grant.generation,
+                  mode: snapshot.grant.mode,
+                  deployment: snapshot.grant.deployment,
+                }
+          const stop = readExecutorStop(ledgerPath, taskID, task.generation, activationID)
+          const gate = await gateStateFor(taskID)
+          let hostFacts: SafeSnapshotSummary | null = null
+          if (host.sessionObservation !== undefined) {
+            try {
+              hostFacts = safeSnapshot(
+                await host.sessionObservation.read(task.targetSessionID),
+                task.targetSessionID,
+              )
+            } catch {
+              hostFacts = null
+            }
+          }
+          log({
+            kind: "watch-op",
+            op: "turn-state",
+            taskID,
+            stopState: stop.state,
+            attemptCount: attempts === null ? null : attempts.length,
+            observationState: observation === null ? null : observation.state,
+            observationReason: observation === null ? null : observation.reason,
+            observationPartial: observation === null ? null : observation.waitsPartial,
+            gateStop: gate === null ? null : gate["stopReason"],
+          })
+          return {
+            ok: true,
+            available: true,
+            task: safeTask(task),
+            observation,
+            stop,
+            attempts,
+            grant,
+            gate,
+            view: {
+              attempts: task.attempts,
+              correction: {
+                actual: task.correction.actual,
+                phase: task.correction.phase,
+                attempts: task.correction.attempts,
+                stop:
+                  task.correction.stop === null
+                    ? null
+                    : {
+                        reason: task.correction.stop.reason,
+                        missingEvidence: task.correction.stop.missingEvidence,
+                      },
+                history: task.correction.history.map((attempt) => ({
+                  ordinal: attempt.ordinal,
+                  phase: attempt.phase,
+                })),
+              },
+            },
+            host: hostFacts,
+          }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
+      /** Injected research seam: park a real correction delivery before its real port call. */
+      async deliveryControl(input: unknown) {
+        try {
+          const source = inputRecord(input, ["operation"])
+          const operation = requiredLiteral(source, "operation", ["hold", "release"] as const)
+          if (operation === "hold") beginDeliveryHold()
+          else endDeliveryHold()
+          log({ kind: "watch-op", op: "delivery-control", held: deliveryHold !== null, calls: deliveryHeldCalls })
+          return { ok: true, held: deliveryHold !== null, calls: deliveryHeldCalls }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
       async diagnostics(input: unknown) {
         inputRecord(input, [])
         return {
           ok: true,
           deliverySends,
+          deliveryHeldCalls,
           observationReads,
           counts: {
             snapshots: snapshotReads,
@@ -1941,6 +2458,9 @@ export async function setupWatchProbe(
 
     return async () => {
       watch.beginClosing()
+      // An injected delivery hold must not outlive the activation or shutdown
+      // would wait for a probe that is already gone.
+      endDeliveryHold()
       executor?.beginStopping()
       observer?.dispose()
       await rpcRegistration?.dispose()
