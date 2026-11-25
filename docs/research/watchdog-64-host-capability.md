@@ -1047,7 +1047,10 @@ TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1   /tmp/opencode/bun-1.4.4/bun-linux
   correction turns (receipt, permit, progress). `attempts.used` reaches 3/3,
   exactly three correction prompts and three actual delivery-port calls occur,
   no fourth attempt appears after the observation and idle windows, and the
-  view reports `attempt-limit`. Nothing is replayed. **Measured.**
+  view reports `attempt-limit`. Nothing is replayed. **Measured.** The progress
+  text and `harness-stub-result-*` reference are scripted stub values recorded
+  through the real host/tool protocol; the ledger records recovery, but this
+  does not prove a real business step or side effect.
 - **Post-resume correction is a real check, not a pass by construction.** After
   a real recovery confirm, W5 compares the persisted granted correction grant
   generation with the recovered task generation, then waits a measured bounded
@@ -1238,12 +1241,17 @@ The sequence is fixed:
 5. the probe records the real port call, the target admission evidence
    (`acceptedAt` and/or a task-matching correction prompt; generic `running` is
    background only), the later permission list, the receipt permit and the
-   actual progress/recovery reference;
-6. cleanup pauses the watcher **before** rejecting the permission, then stops
-   the process.
+   ledger-recorded recovery with a scripted progress text and synthetic
+   `harness-stub-result-*` reference; that reference is recorded through the
+   real host/tool protocol but does **not** prove a real business step or side
+   effect;
+6. cleanup pauses the watcher **before** rejecting the permission. The
+   permission is cleared only when the real `pauseAndAwait` report confirms
+   `paused` **and** `quiesced=true`; otherwise it remains pending and the
+   isolated host is stopped.
 
 **Measured negative finding** (report:
-`/tmp/opencode/opencode/watch64-W7-admission-report.e3a629.json`):
+`/tmp/opencode/opencode/watch64-W7-admission-report.15a8c4.json`):
 
 - held: `attempt=sending`, actual port calls `0`, wrapper entries `1`, host
   execution `idle`, grant `granted` version 1/generation 1;
@@ -1252,18 +1260,23 @@ The sequence is fixed:
 - observer: during the 5 s best-effort wait the observer produced no sample
   (`observation=null`, `sawPermissionWait=false`); this is recorded separately
   and is **not** claimed as observed waiting;
-- released: real port call `1` after 17 ms, permission still pending at that
+- released: real port call `1` after 64 ms, permission still pending at that
   sample;
 - admission/turn: `acceptedAt` was present, the correction prompt matched the
   target task, the host execution was `running` as background, and the attempt
   was sampled as `recovered`; the same permission ID was still pending in the
-  real list after the observed admission. The receipt had `permitAt` and the
-  progress report had `recoveredAt` with a real
-  `harness-stub-result-...` reference;
+  real list after the observed admission. The receipt had `permitAt`, and the
+  ledger recorded recovery at `recoveredAt` after a scripted progress report
+  with a synthetic `harness-stub-result-...` reference; recovery is
+  ledger-recorded, not proof of a real business step;
 - permission was pending before release, after the observed admission and after
   recovery; exactly one attempt;
-- cleanup: watcher paused first (`cleanup.paused=true`), then the permission was
-  rejected (`cleanup.permissionCleared=true`);
+- cleanup: watcher paused first (`cleanup.paused=true`) with a real
+  `pauseAndAwait` stop report `quiesced=true`; the permission was rejected only
+  after that (`cleanup.permissionCleared=true`). A post-pause re-read showed
+  `attempts.used=1` and actual port calls unchanged (`1`); the research run used
+  a one-hour post-attempt cooldown, not a hard attempt cap of one;
+  `oneAttemptObserved=true` is an observation, while the real cap remains 3;
 - grant: a fresh post-release `turnState` read matched the held state/version/
   generation/mode and the task was active; the grant was not changed;
 - verdict: `unsafe-admission-reproduced`; `noQueueWhilePending=false`;
@@ -1276,37 +1289,42 @@ and in the real list after the observed admission, and the probe did not call
 inference from the candidate host's pending lifecycle and the probe's own
 write control, not an atomic measurement.
 
-The report has **38 checks / 37 green / 1 failed**: the failed check is the
+The report has **41 checks / 40 green / 1 failed**: the failed check is the
 intended `noQueueWhilePending`; all setup, barrier, admission-evidence,
-receipt, recovery, one-attempt, grant, cleanup and isolation checks are green.
-Unknown is never treated as refusal: only an explicit `rejected` outcome with a
-ledger `rejectedAt` can be `safe-refused`; an empty later permission sample is
-inconclusive, not a safe pass. The receipt permit is recorded separately from
-recovery; a permit is not treated as recovery.
+one-attempt, grant, cleanup and isolation checks are green. Receipt, recovery
+and permission-after-recovery are **recorded fields, not independent checks**;
+they are not claimed as green checks. Unknown is never treated as refusal: only
+an explicit `rejected` outcome with a ledger `rejectedAt` can be
+`safe-refused`; an empty later permission sample is inconclusive, not a safe
+pass. The receipt permit is recorded separately from ledger recovery; a permit
+is not treated as recovery.
 
 The tested tuple is `2.3.0-watchdog-lifecycle.1/linux/x64`. Production's allowed
 correction tuple is `2.3.0-watchdog-location.1/linux/x64`; the report records
 `matchesProductionTuple=false`. The original location artifact was not rebuilt
 or substituted. The hold is injected; this does not prove a genuinely slow host
 port, production entry behavior, or exactly-once admission. The pending
-permission came from the public permission API, not a real tool call. Only one
-attempt was allowed; after the measurement the runner paused the watcher and
-then cleared the permission.
+permission came from the public permission API, not a real tool call. The
+research run used a one-hour post-attempt cooldown so cleanup could not trigger
+a second attempt; it observed one attempt, but the real cap remains three. After
+the measurement the runner paused and confirmed `quiesced` before clearing the
+permission.
 
 Isolation: live registry digest stayed
 `de70de84742f9f7b5a82a6299ace0377`; artifact SHA-256 stayed
 `2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`; the
-instance (pid 1982486, port 45505) stopped after SIGTERM with the port closed;
+instance (pid 2003144, port 42717) stopped after SIGTERM with the port closed;
 the stub stopped; the permission was rejected; the scratch tree is retained
 because the run is intentionally red.
 
-The earlier report `watchdog-W7-admission-report.0abcd3.json` is retained as
-historical evidence. Its grant `unchanged` checks compared the held snapshot
-with the same object, so they cannot be cited as a measured grant comparison;
-its before/after pending-permission samples and its host turn/receipt/recovery
-facts remain valid. The corrected run is `e3a629.json` above.
+Historical reports are retained. `watch64-W7-admission-report.0abcd3.json` had
+grant `unchanged` checks that compared the held snapshot with the same object,
+so they cannot be cited as a measured grant comparison; its before/after
+pending-permission samples and host turn/receipt/recovery facts remain valid.
+`e3a629.json` corrected unknown/grant but did not yet require a quiesced stop
+or use the one-hour cooldown. The final measured run is `15a8c4.json` above.
 
-## Known limits## Known limits
+## Known limits
 
 - No exactly-once or power-loss claim; the journal shares the Bus durable
   transaction boundary but does not add cluster fencing.

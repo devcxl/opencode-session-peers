@@ -152,3 +152,40 @@ export function observedAdmission(input: {
   }
   return { admitted: false, evidence: "none", backgroundRunning }
 }
+
+/** Per-message evidence: the marker and the task ID must appear in the same text. */
+export function correctionPromptEvidence(
+  texts: readonly string[],
+  taskID: string,
+  marker = "[session-peers correction]",
+): { readonly seen: boolean; readonly matchesTask: boolean } {
+  let seen = false
+  let matchesTask = false
+  for (const text of texts) {
+    const hasMarker = text.includes(marker)
+    if (hasMarker) seen = true
+    if (hasMarker && taskID.length > 0 && text.includes(taskID)) matchesTask = true
+  }
+  return { seen, matchesTask }
+}
+
+/**
+ * Cleanup must not release a pending permission while an active watcher could
+ * still send. The permission is cleared only after a confirmed paused state;
+ * otherwise it stays pending and the isolated process is stopped.
+ */
+export function cleanupPermissionDecision(input: {
+  readonly pausedOk: boolean
+  readonly quiesced: boolean
+  readonly hostStopping: boolean
+}): { readonly clear: boolean; readonly reason: string } {
+  if (!input.pausedOk || !input.quiesced) {
+    return {
+      clear: false,
+      reason: input.hostStopping
+        ? "pause/quiescence was not confirmed; permission retained while the isolated host is stopped"
+        : "pause/quiescence was not confirmed; permission retained",
+    }
+  }
+  return { clear: true, reason: "the watcher is paused with a quiesced stop report; the permission can be rejected" }
+}

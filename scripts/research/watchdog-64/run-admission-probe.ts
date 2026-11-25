@@ -56,6 +56,8 @@ import { Checks } from "./checks.ts"
 import { InstanceLedger, stopOrThrow } from "./cleanup.ts"
 import {
   classifyAdmission,
+  cleanupPermissionDecision,
+  correctionPromptEvidence,
   noQueueWhilePendingCheck,
   observedAdmission,
   sameGrantSnapshot,
@@ -84,7 +86,13 @@ const W7_WATCH_OPTIONS = {
   waitOverdueMs: 60_000,
   tickMs: 200,
 } as const
-const W7_RESEARCH_POLICY = { observationMs: 1_200, windowMs: 60_000 } as const
+/**
+ * One-hour post-attempt research cooldown. The production cap stays three;
+ * this only keeps the single-attempt probe from attempting a second turn while
+ * cleanup runs. The private research policy accepts up to one hour.
+ */
+const W7_RESEARCH_POLICY = { observationMs: 60 * 60_000, windowMs: 60 * 60_000 } as const
+const PAUSE_CLEANUP_TIMEOUT_MS = 5_000
 const PERMISSION_ACTION = "watchdog64.admission-probe"
 const ASK_RULE: PermissionRule = { action: PERMISSION_ACTION, resource: "*", effect: "ask" }
 /** Production's allowed correction tuple; the tested artifact is NOT this tuple. */
@@ -448,6 +456,46 @@ async function pause(
   )
 }
 
+/** A bounded cleanup pause; null means no confirmed answer within the bound. */
+async function pauseBounded(
+  sessionIDValue: string,
+  taskID: string,
+  expectedVersion: number,
+  timeoutMs = PAUSE_CLEANUP_TIMEOUT_MS,
+): Promise<Record<string, unknown> | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs)
+  })
+  try {
+    return await Promise.race([pause(sessionIDValue, taskID, expectedVersion), timeout])
+  } catch {
+    return null
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+interface PauseFacts {
+  readonly pausedOk: boolean
+  readonly quiesced: boolean
+  readonly stop: Readonly<Record<string, unknown>> | null
+  readonly report: Readonly<Record<string, unknown>> | null
+}
+
+function pauseFacts(paused: Record<string, unknown> | null): PauseFacts {
+  if (paused === null) return { pausedOk: false, quiesced: false, stop: null, report: null }
+  const outcome = isRecord(paused["outcome"]) ? paused["outcome"] : null
+  const task = isRecord(outcome?.["task"]) ? outcome["task"] : null
+  const stop = isRecord(paused["stop"]) ? paused["stop"] : null
+  return {
+    pausedOk: outcome?.["ok"] === true && task?.["watchState"] === "paused",
+    quiesced: stop?.["quiesced"] === true,
+    stop,
+    report: paused,
+  }
+}
+
 async function outcomeOf(sessionIDValue: string, timeoutMs = TURN_TIMEOUT_MS): Promise<string> {
   if (client === undefined) throw new Error("the W7 harness is not started")
   const deadline = Date.now() + timeoutMs
@@ -459,17 +507,20 @@ async function outcomeOf(sessionIDValue: string, timeoutMs = TURN_TIMEOUT_MS): P
   throw new Error(`session ${sessionIDValue} reached no terminal outcome within ${timeoutMs} ms`)
 }
 
-async function transcript(sessionIDValue: string): Promise<string> {
+function messageTextOf(message: {
+  readonly text?: string
+  readonly content?: readonly unknown[]
+}): string {
+  if (message.text !== undefined) return message.text
+  return (message.content ?? [])
+    .map((part) => (typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
+    .join("")
+}
+
+async function userTexts(sessionIDValue: string): Promise<string[]> {
   if (client === undefined) throw new Error("the W7 harness is not started")
   const messages = await client.context(sessionIDValue)
-  return messages
-    .map((message) => {
-      if (message.text !== undefined) return message.text
-      return (message.content ?? [])
-        .map((part) => (typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
-        .join("")
-    })
-    .join("\n")
+  return messages.filter((message) => message.type === "user").map(messageTextOf)
 }
 
 function progressReferenceOf(messages: readonly { readonly content?: readonly unknown[] }[]): string | null {
@@ -652,9 +703,9 @@ try {
   // this task; a generic running execution state is only background.
   const admissionDeadline = Date.now() + 15_000
   let admissionState = await turnState(session.id, task.taskID)
-  let correctionText = await transcript(session.id)
-  let correctionPromptSeen = correctionText.includes("[session-peers correction]")
-  let correctionPromptMatchesTask = correctionPromptSeen && correctionText.includes(task.taskID)
+  let promptEvidence = correctionPromptEvidence(await userTexts(session.id), task.taskID)
+  let correctionPromptSeen = promptEvidence.seen
+  let correctionPromptMatchesTask = promptEvidence.matchesTask
   let admissionEvidence = observedAdmission({
     acceptedAt: lastAttempt(admissionState)?.acceptedAt ?? null,
     correctionPromptMatchesTask,
@@ -662,9 +713,9 @@ try {
   })
   while (Date.now() < admissionDeadline) {
     admissionState = await turnState(session.id, task.taskID)
-    correctionText = await transcript(session.id)
-    correctionPromptSeen = correctionText.includes("[session-peers correction]")
-    correctionPromptMatchesTask = correctionPromptSeen && correctionText.includes(task.taskID)
+    promptEvidence = correctionPromptEvidence(await userTexts(session.id), task.taskID)
+    correctionPromptSeen = promptEvidence.seen
+    correctionPromptMatchesTask = promptEvidence.matchesTask
     admissionEvidence = observedAdmission({
       acceptedAt: lastAttempt(admissionState)?.acceptedAt ?? null,
       correctionPromptMatchesTask,
@@ -780,33 +831,53 @@ try {
   })
   checks.equal("reliabilityClaim", result.reliabilityClaim, false)
 
-  // Cleanup order is pause first, then clear the permission: the pause closes
-  // new correction sends before the waiting request is released.
+  // Cleanup order is pause first, then clear the permission: the pause must be
+  // confirmed paused with a quiesced TaskStopReport before the waiting request
+  // is released. A failed/timeout pause keeps the permission pending and the
+  // isolated host is stopped instead.
   const pauseVersion = afterRecovery.task?.version ?? task.version
-  const paused = await pause(session.id, task.taskID, pauseVersion)
-  const pauseOutcome = isRecord(paused["outcome"]) ? paused["outcome"] : null
-  const pauseTask = isRecord(pauseOutcome?.["task"]) ? pauseOutcome["task"] : null
-  const pausedOk = pauseOutcome?.["ok"] === true && pauseTask?.["watchState"] === "paused"
-  watchPaused = pausedOk
+  const paused = await pauseBounded(session.id, task.taskID, pauseVersion)
+  const cleanupPause = pauseFacts(paused)
+  const cleanupDecision = cleanupPermissionDecision({
+    pausedOk: cleanupPause.pausedOk,
+    quiesced: cleanupPause.quiesced,
+    hostStopping: true,
+  })
+  watchPaused = cleanupDecision.clear
+  const afterPause = await turnState(session.id, task.taskID)
+  const finalSends = (await diagnostics()).deliverySends
+  checks.add("cleanup.oneAttemptAfterPause", afterPause.task?.attemptsUsed === 1, {
+    attemptsUsed: afterPause.task?.attemptsUsed ?? null,
+  })
+  checks.add("cleanup.noSecondPortCallAfterPause", finalSends === sendsBefore + 1, {
+    actualPortCalls: finalSends,
+    expected: sendsBefore + 1,
+  })
   mark("pause-cleanup", {
-    ok: pauseOutcome?.["ok"] ?? null,
-    watchState: pauseTask?.["watchState"] ?? null,
-    paused: pausedOk,
+    pausedOk: cleanupPause.pausedOk,
+    quiesced: cleanupPause.quiesced,
+    stop: cleanupPause.stop,
+    clearPermission: cleanupDecision.clear,
+    reason: cleanupDecision.reason,
   })
-  checks.add("cleanup.paused", pausedOk, {
-    ok: pauseOutcome?.["ok"] ?? null,
-    watchState: pauseTask?.["watchState"] ?? null,
-  })
-  if (permissionID !== null) {
+  checks.add("cleanup.paused", cleanupPause.pausedOk)
+  checks.add("cleanup.quiesced", cleanupPause.quiesced)
+  let permissionCleared: boolean | null = null
+  if (permissionID !== null && cleanupDecision.clear) {
     try {
       await api.replyPermission(session.id, permissionID, "reject", layout.projectA)
       const cleared = (await api.listPermissions(session.id, layout.projectA)).length === 0
+      permissionCleared = cleared
       mark("permission-cleared", { cleared })
       checks.add("cleanup.permissionCleared", cleared, cleared)
-      permissionID = null
+      if (cleared) permissionID = null
     } catch {
-      // The measurement is complete; clearing is cleanup, not evidence.
+      permissionCleared = false
+      checks.add("cleanup.permissionCleared", false, "reply threw")
     }
+  } else if (permissionID !== null) {
+    permissionCleared = false
+    checks.add("cleanup.permissionRetained", true, cleanupDecision.reason)
   }
 
   measured.sessionID = session.id
@@ -847,6 +918,17 @@ try {
   measured.receipt = receipt
   measured.recovery = recovery
   measured.finalAttempts = finalAttempts
+  measured.cleanup = {
+    pausedOk: cleanupPause.pausedOk,
+    quiesced: cleanupPause.quiesced,
+    stop: cleanupPause.stop,
+    clearPermission: cleanupDecision.clear,
+    reason: cleanupDecision.reason,
+    permissionCleared,
+    permissionRetained: permissionID !== null,
+    attemptsAfterPause: afterPause.task?.attemptsUsed ?? null,
+    actualPortCallsAfterPause: finalSends,
+  }
   measured.timeline = timeline
 
   await stopOrThrow(ledger, instance, "phase-1")
@@ -855,33 +937,40 @@ try {
   scenarioError = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
   checks.add("scenario.completed", false, scenarioError)
 } finally {
-  try {
-    await rpc?.call("deliveryControl", { operation: "release" })
-  } catch {
-    // The hold is released on the normal path; a failed release must not hide
-    // the scenario result.
-  }
+  // Abnormal path: best-effort pause/fence first, then release the held send;
+  // the permission is rejected only if paused and quiesced are confirmed.
   if (!watchPaused && rpc !== undefined && sessionID !== null && taskID !== null && instance !== undefined) {
     try {
       const state = await turnState(sessionID, taskID)
       const version = state.task?.version
       if (version !== undefined) {
-        const fence = await pause(sessionID, taskID, version)
-        const outcome = isRecord(fence["outcome"]) ? fence["outcome"] : null
-        const taskRaw = isRecord(outcome?.["task"]) ? outcome["task"] : null
-        watchPaused = outcome?.["ok"] === true && taskRaw?.["watchState"] === "paused"
+        const fence = await pauseBounded(sessionID, taskID, version)
+        const facts = pauseFacts(fence)
+        watchPaused = cleanupPermissionDecision({
+          pausedOk: facts.pausedOk,
+          quiesced: facts.quiesced,
+          hostStopping: true,
+        }).clear
       }
     } catch {
       // Best-effort fencing; the final process stop remains the hard cleanup.
     }
     checks.add("cleanup.bestEffortPaused", watchPaused, { watchState: watchPaused ? "paused" : "not-paused" })
   }
-  if (api !== undefined && sessionID !== null && permissionID !== null) {
+  try {
+    await rpc?.call("deliveryControl", { operation: "release" })
+  } catch {
+    // The hold is released on the normal path; a failed release must not hide
+    // the scenario result.
+  }
+  if (api !== undefined && sessionID !== null && permissionID !== null && watchPaused) {
     try {
       await api.replyPermission(sessionID, permissionID, "reject", layout.projectA)
     } catch {
       // The session may already be gone; cleanup is best effort and not evidence.
     }
+  } else if (permissionID !== null) {
+    checks.add("cleanup.permissionRetained", true, "pause/quiescence not confirmed; isolated host stopped with permission pending")
   }
   stubStop = await stopStubHandle(stub)
   stub = undefined
@@ -943,6 +1032,7 @@ const ok = failed.length === 0 && scenarioError === null
 const keepScratch = process.env["WATCH64_KEEP_SCRATCH"] === "1"
 const retained = keepScratch || !ok
 const reportPath = join(ensureScratchRoot(), `watch64-W7-admission-report.${randomUUID().slice(0, 6)}.json`)
+const observedFinalAttempts = typeof measured["finalAttempts"] === "number" ? measured["finalAttempts"] : null
 const reportFor = (reportOk: boolean, failure: string | null, failedNames: readonly string[]) => ({
   ok: reportOk,
   failure,
@@ -1000,7 +1090,9 @@ const reportFor = (reportOk: boolean, failure: string | null, failedNames: reado
     modelRequestMeasured: true,
     externalModelEndpointMeasured: false,
     injectedDeliveryHold: "private wrapper before the real CorrectionDeliveryPort.send",
-    oneAttempt: true,
+    attemptCap: 3,
+    researchCooldownMs: W7_RESEARCH_POLICY.observationMs,
+    oneAttemptObserved: observedFinalAttempts === 1,
   },
   checks: checks.entries,
   failed: failedNames,

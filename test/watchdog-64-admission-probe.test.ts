@@ -7,6 +7,8 @@ import { describe, expect, test } from "bun:test"
 
 import {
   classifyAdmission,
+  cleanupPermissionDecision,
+  correctionPromptEvidence,
   noQueueWhilePendingCheck,
   observedAdmission,
   sameGrantSnapshot,
@@ -123,6 +125,32 @@ describe("the W7 admission evidence", () => {
       evidence: "correction-prompt",
       backgroundRunning: true,
     })
+  })
+
+  test("correction prompt evidence must match marker and task in the same message", () => {
+    expect(
+      correctionPromptEvidence(["[session-peers correction] other text", "task-1 was mentioned elsewhere"], "task-1"),
+    ).toEqual({ seen: true, matchesTask: false })
+    expect(correctionPromptEvidence(["[session-peers correction] task-1"], "task-1")).toEqual({
+      seen: true,
+      matchesTask: true,
+    })
+    expect(correctionPromptEvidence([], "task-1")).toEqual({ seen: false, matchesTask: false })
+  })
+
+  test("cleanup clears the permission only after both paused and quiesced are confirmed", () => {
+    expect(
+      cleanupPermissionDecision({ pausedOk: true, quiesced: true, hostStopping: true }).clear,
+    ).toBe(true)
+    expect(
+      cleanupPermissionDecision({ pausedOk: true, quiesced: false, hostStopping: true }).clear,
+    ).toBe(false)
+    expect(
+      cleanupPermissionDecision({ pausedOk: false, quiesced: true, hostStopping: true }).clear,
+    ).toBe(false)
+    expect(
+      cleanupPermissionDecision({ pausedOk: false, quiesced: false, hostStopping: true }).clear,
+    ).toBe(false)
   })
 
   test("a missing or changed grant snapshot cannot pass", () => {
