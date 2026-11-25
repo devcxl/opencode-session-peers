@@ -1477,3 +1477,105 @@ release.
   be delayed by a listener, so bounded host-stop time is not claimed.
 - Existing Session history is preserved by the additive migration; it is not
   retroactively journaled.
+
+## W9 private participating permission-wait guard probe (.4 candidate)
+
+Status: an independent, opt-in W9 run against the separate `.4` candidate
+passed for the **participating permission-only** guard seam. It is not a
+production tuple, does not fix W6/W7, and does not establish a whole-host clear
+or a complete #64 recovery baseline. The W1–W8 artifact pins and historical
+reports were not changed.
+
+Pins and preflight (checked before and after; all unchanged):
+
+- candidate `.4`:
+  `.host-source-permission-w5/packages/cli/dist-watchdog-lifecycle-permission-v4-w5/cli-linux-x64/bin/opencode`
+  — `opencode v2.3.0-watchdog-lifecycle-permission.4`, channel
+  `watchdog-lifecycle-permission4`, SHA-256
+  `b9b107da5abb0981b12b63c9a593c685e984bc6b66561f67f125e4d674faf831`;
+- previous `.3` negative:
+  `.host-source-permission-w5/packages/cli/dist-watchdog-lifecycle-permission-v3-w5/cli-linux-x64/bin/opencode`
+  — `opencode v2.3.0-watchdog-lifecycle-permission.3`, SHA-256
+  `d32a1fd3f4958e164fdc2d7038b074c0f07482fc01108f2f378d7f0aefd85cb4`;
+- frozen lifecycle hash:
+  `2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`
+  (hash checked only; not started).
+
+Each instance used a fresh scratch root, fresh HOME/TMPDIR and all four XDG
+directories, the channel-specific database (`opencode-watchdog-lifecycle-permission4.db`
+or `...permission3.db`), a random loopback port and a throwaway password. No
+`.1`/`.2`/`.3` scratch database was reused.
+
+### Result
+
+Report: `/tmp/opencode/opencode/watch64-W9-guarded-admission-report.06a109.json`
+— `ok=true`, exit 0, **49 checks / 0 failed**, verdict
+`verified-participating-permission-guard`, `productionEligible=false`,
+`claimsWholeHostClear=false`, `participatingScope="permission-only"`,
+`formWaitCoverage="observed-uncovered"`.
+
+- `hello` reported `seamAvailable=true` with the exact capability
+  `{version:1, scope:"permission-only",
+  assumption:"participating-writers-assumption", productionEligible:false,
+  researchOnly:true}`.
+- The seam created a real same-location research Session; the public session
+  read reported the requested directory. Initial guard read:
+  `status="ok"`, `guard="valid"`, `guardVersion=1`,
+  `permission="none"`, `permissionOpenCount=0`, `inboxPending=0`,
+  `markers=0`.
+- A public ordinary Session at the same location read as
+  `status="unknown"`, `guard="missing"`, `permission="unsupported"`,
+  `reason="not-research-session"`; guarded admission for that Session was
+  `unknown`/`not-research-session`. It had no guard row.
+- Prepared real pending permission #1 (`effect="ask"`, listed). Guarded
+  admission was `blocked`/`permission-pending`; read stayed `permission="pending"`
+  with `inboxPending=0`, `markers=0`. Reject cleared #1 and the guard returned
+  to `permission="none"`.
+- Guarded admission then returned `status="admitted"` with a unique inbox ID;
+  read reported `permission="none"`, `inboxPending=1`, `markers=1`, and the
+  public inbox listed exactly one queued item.
+- Prepared real pending permission #2 (`effect="ask"`, listed). `promote`
+  while #2 was pending returned `blocked`/`delivery-blocked`; read retained
+  `permission="pending"`, `inboxPending=1`, `markers=1`; the public inbox still
+  had one queued item. A read-only scratch DB check showed
+  `session_message` rows for the admitted ID/text = 0, `session_inbox` rows = 1
+  and `session_inbox_guard` markers = 1. This is a sampled pending observation,
+  not an atomic admission-instant proof. Reject cleared #2.
+- After reject, `promote` returned `delivered` with **`promoted=1`**. Final
+  read: `permission="none"`, `inboxPending=0`, `markers=0`; public inbox 0.
+  The stopped scratch DB showed the admitted message ID once, the fixed text
+  once, no inbox rows, no guard markers, a valid guard row with
+  `permission_open_count=0`, no foreign guard row and no open permission-journal
+  row. The fixed probe text is not included in this document.
+- A second research Session created through the seam was given a real public
+  form wait. Its form was listed pending while the guard read
+  `permission="none"`, `inboxPending=0`, `markers=0`, `guard="valid"`. This is
+  recorded as **coverage limitation**: the permission-only seam does not cover
+  form waits, so the result is not a global clear.
+- The `.3` negative was started from a separate fresh scratch with the same
+  research plugin. Its `hello` had `seamAvailable=false` and a null capability;
+  `create` and `read` returned `blocked="unsupported"`. The `.3` pin was not
+  modified.
+
+Isolation: candidate PID 2168992 / port 44667 and previous PID 2169019 / port
+45701 both stopped after SIGTERM with their ports closed. The live
+`service.json` digest stayed
+`de70de84742f9f7b5a82a6299ace0377` before and after. The `.4`, `.3` and frozen
+SHA-256 values were unchanged. The successful run removed both scratch trees;
+an unconfirmed stop would retain the corresponding tree.
+
+### Scope and non-claims
+
+The tested seam is the `.4` research-only `permissionWaitGuard`, not the older
+`.1` or the current production artifact/tuple. It is a participating-writers
+assumption with `productionEligible=false`; `read.status="ok"` and
+`permission="none"` mean only that the participating permission journal has no
+open row. They are not a host-wide clear.
+
+No cross-process wake, multi-connection race, real runner/model delivery wait
+after the delivery commit and before model start, W6/W7 race repair, whole-host
+clear, trusted recovery, or production entry/tuple is claimed. No outer
+controlled hold was used; the host's internal commit barrier was not measured.
+The candidate's offline Deferred barrier remains offline single-connection
+evidence, not a W9 real-host barrier. The form wait is an explicit
+permission-only coverage limitation, not a green global clear.
