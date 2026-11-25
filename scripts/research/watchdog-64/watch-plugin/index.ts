@@ -37,7 +37,7 @@ import { createCorrectionExecutor } from "../../../../src/watch/executor.ts"
 import { createWatchObserver } from "../../../../src/watch/observe.ts"
 import type { WatchRecoveryPayload } from "../../../../src/watch/recovery-contract.ts"
 import { recoveryEvidencePortWithVerifiedTuples } from "../../../../src/watch/recovery-evidence-port.ts"
-import type { RecoveryEvidence } from "../../../../src/watch/recovery-evidence.ts"
+import { collectRecoveryEvidence, type RecoveryEvidence } from "../../../../src/watch/recovery-evidence.ts"
 import { watchRecoveryRpc } from "../../../../src/watch/recovery-rpc.ts"
 import { watchGrantRpc } from "../../../../src/actions/watch-grant-rpc.ts"
 import { createWatchApplication, type WatchOutcome } from "../../../../src/watch/service.ts"
@@ -50,6 +50,7 @@ import {
   type TaskStopReport,
 } from "../../../../src/watch/task-stop.ts"
 import type { SafeSnapshotSummary } from "../safe-facts.ts"
+import { shouldPausePermissionRound } from "../evidence-race-facts.ts"
 import { W1_CANDIDATE_TUPLE, W5_CORRECTION_TUPLE, WATCH_RPC_ID } from "./protocol.ts"
 
 type WatchModeValue = "alert" | "limited-correction"
@@ -965,6 +966,8 @@ const WATCH_DEFINITION = {
     grant: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     turnState: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     deliveryControl: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    evidenceBarrier: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
+    evidenceProbe: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
     diagnostics: { input: { type: "object", additionalProperties: true }, output: { type: "object", additionalProperties: true } },
   },
   events: {},
@@ -1060,6 +1063,46 @@ export async function setupWatchProbe(
     let currentSnapshots: SafeSnapshotSummary[] | null = null
     const pauseReports = new Map<string, Promise<TaskStopReport>>()
 
+    interface EvidenceBarrier {
+      readonly sessionID: string
+      active: boolean
+      reads: number
+      reached: boolean
+      secondEmpty: boolean | null
+      readonly release: Promise<void>
+      readonly releaseFn: () => void
+      readonly resolveReached: () => void
+    }
+    let evidenceBarrier: EvidenceBarrier | null = null
+    const armEvidenceBarrier = (sessionID: string): void => {
+      let releaseFn!: () => void
+      let resolveReached!: () => void
+      const release = new Promise<void>((resolve) => {
+        releaseFn = resolve
+      })
+      const reached = new Promise<void>((resolve) => {
+        resolveReached = resolve
+      })
+      // Keep the reached promise referenced for the handler's await.
+      void reached
+      evidenceBarrier = {
+        sessionID,
+        active: true,
+        reads: 0,
+        reached: false,
+        secondEmpty: null,
+        release,
+        releaseFn,
+        resolveReached,
+      }
+    }
+    const releaseEvidenceBarrier = (): void => {
+      const barrier = evidenceBarrier
+      if (barrier === null) return
+      barrier.active = false
+      barrier.releaseFn()
+    }
+
     const observation: SessionObservationPort | undefined =
       host.sessionObservation === undefined
         ? undefined
@@ -1077,9 +1120,35 @@ export async function setupWatchProbe(
       host.sessionObservation === undefined
         ? undefined
         : {
-            list: (sessionID) => {
+            list: async (sessionID) => {
               permissionReads += 1
-              return host.permissions.list(sessionID)
+              const requests = await host.permissions.list(sessionID)
+              const barrier = evidenceBarrier
+              if (barrier !== null && barrier.active && barrier.sessionID === sessionID) {
+                barrier.reads += 1
+                if (
+                  shouldPausePermissionRound({
+                    armed: barrier.active,
+                    sessionMatches: true,
+                    readIndex: barrier.reads,
+                    pending: requests.length,
+                  })
+                ) {
+                  barrier.reached = true
+                  barrier.secondEmpty = true
+                  barrier.resolveReached()
+                  await barrier.release
+                  barrier.active = false
+                } else if (barrier.reads === 2) {
+                  // A non-empty second read needs no pause: the collector will
+                  // already fail closed with permission-pending.
+                  barrier.reached = true
+                  barrier.secondEmpty = requests.length === 0
+                  barrier.resolveReached()
+                  barrier.active = false
+                }
+              }
+              return requests
             },
           }
     const asks: RecordStore<AskRecord> | undefined =
@@ -2419,6 +2488,89 @@ export async function setupWatchProbe(
         }
       },
 
+      async evidenceBarrier(input: unknown) {
+        try {
+          const request = inputRecord(input, ["operation", "sessionID"])
+          const operation = requiredLiteral(request, "operation", ["arm", "status", "release"] as const)
+          if (operation === "arm") {
+            armEvidenceBarrier(requiredString(request, "sessionID"))
+          } else if (operation === "release") {
+            releaseEvidenceBarrier()
+          }
+          const barrier = evidenceBarrier
+          return {
+            ok: true,
+            armed: barrier?.active === true,
+            sessionID: barrier?.sessionID ?? null,
+            reads: barrier?.reads ?? 0,
+            reached: barrier?.reached === true,
+            secondEmpty: barrier?.secondEmpty ?? null,
+            released: operation === "release" || barrier?.active === false,
+          }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
+      async evidenceProbe(input: unknown) {
+        try {
+          const request = inputRecord(input, ["sessionID"])
+          const sessionID = requiredString(request, "sessionID")
+          if (!(await sessionAtLocation(host.sessions, sessionID, host.location.directory))) {
+            return { ok: true, available: false, reason: "not-local", evidence: null, reads: null }
+          }
+          if (source === undefined) {
+            return { ok: true, available: false, reason: "no-source", evidence: null, reads: null }
+          }
+          const before = {
+            snapshots: snapshotReads,
+            permissions: permissionReads,
+            asks: askReads,
+            replies: replyReads,
+          }
+          let evidence: RecoveryEvidence
+          try {
+            evidence = await collectRecoveryEvidence(source, sessionID, { now: () => host.scheduler.now() })
+          } catch {
+            return { ok: true, available: false, reason: "collector-failed", evidence: null, reads: null }
+          }
+          const safe = safeEvidence(evidence)
+          const reads = {
+            snapshots: snapshotReads - before.snapshots,
+            permissions: permissionReads - before.permissions,
+            asks: askReads - before.asks,
+            replies: replyReads - before.replies,
+          }
+          log({
+            kind: "watch-op",
+            op: "evidence-probe",
+            sessionID,
+            evidenceKind: evidence.kind,
+            evidenceReason: evidence.kind === "missing" ? evidence.reason : null,
+            revision: evidence.kind === "stable" ? evidence.revision : null,
+            permissionReads: reads.permissions,
+            snapshotReads: reads.snapshots,
+          })
+          return {
+            ok: true,
+            available: true,
+            evidence: safe,
+            kind: evidence.kind,
+            reason: evidence.kind === "missing" ? evidence.reason : null,
+            detail: evidence.kind === "missing" ? evidence.detail : null,
+            observedAt: evidence.kind === "stable" ? evidence.observedAt : null,
+            revision: evidence.kind === "stable" ? evidence.revision : null,
+            executionState: safe?.executionState ?? null,
+            directory: safe?.directory ?? null,
+            reads,
+          }
+        } catch (error) {
+          if (error instanceof InputError) return { ok: false, reason: "invalid-input" }
+          throw error
+        }
+      },
+
       async diagnostics(input: unknown) {
         inputRecord(input, [])
         return {
@@ -2464,9 +2616,10 @@ export async function setupWatchProbe(
 
     return async () => {
       watch.beginClosing()
-      // An injected delivery hold must not outlive the activation or shutdown
-      // would wait for a probe that is already gone.
+      // An injected delivery hold or evidence barrier must not outlive the
+      // activation or shutdown would wait for a probe that is already gone.
       endDeliveryHold()
+      releaseEvidenceBarrier()
       executor?.beginStopping()
       observer?.dispose()
       await rpcRegistration?.dispose()

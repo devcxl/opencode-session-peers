@@ -1156,6 +1156,56 @@ earlier wording and these counts/path are not a new run.
   independent spec review and is not claimed either way.
 - Production entry, production tuple/whitelist support and full #64 recovery.
 
+## W6 evidence-race probe: permission after the second empty read
+
+`scripts/research/watchdog-64/run-evidence-race-probe.ts` is a separate opt-in
+security probe. It calls the real `collectRecoveryEvidence` through the private
+actual-host/actual-modules composition on an idle real session, with no model,
+no prompt, no grant, no correction and no credential. It adds one fault-
+controlled barrier to the private permission-read wrapper: after the real
+second empty `permissions.list` read returns and before the collector's asks B
+and snapshot B, the collector pauses.
+
+```sh
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 WATCH64_KEEP_SCRATCH=1   /tmp/opencode/bun-1.4.4/bun-linux-x64/bun   scripts/research/watchdog-64/run-evidence-race-probe.ts
+```
+
+While paused, the probe creates a real pending permission through the public
+session permission API: the session ruleset is set to `ask`, the creation
+returns `effect=ask`, and the public list shows the request. The barrier is
+then released and the collector finishes with its original two permission
+reads. The host permission list still contains the request afterwards.
+
+**Measured negative finding** (report:
+`/tmp/opencode/opencode/watch64-W6-evidence-race-report.cc8d30.json`):
+
+- baseline: `kind=stable`, `executionState=idle`, two permission reads, two
+  snapshot reads, no permission;
+- barrier: `reached=true`, `reads=2`, `secondEmpty=true`, still held before
+  release;
+- created permission: `effect=ask`, listed before and after release;
+- collector result after release: `kind=stable`, `reason=null`, `revision=0`,
+  `executionState=idle`, two permission reads, two snapshot reads;
+- permission still pending after the collector returned;
+- verdict: `stable-while-pending`; `securityGap=reproduced`;
+  `reliabilityClaim=false`.
+
+The report has **34 checks / 33 green / 1 failed**: the failed check is the
+intended `race.noFalseStable`; the setup checks are green. This is a negative
+security result, not a reliability pass: old observation contract v1 says
+“stable” based on the two permission rounds being empty, not on a permission
+snapshot at the final instant. The result does not by itself claim how often
+the interleaving occurs or anything about another process.
+
+Measured versus inferred: the barrier, public permission creation, final
+permission list, evidence kind/reason/revision and execution state are measured;
+the security implication is inferred from this one interleaving. A two-server
+shared-scratch-DB case and a permission created by a real tool call were not
+attempted. The live registry digest stayed
+`de70de84742f9f7b5a82a6299ace0377`; the artifact SHA-256 stayed
+`2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`; the
+instance (pid 1952816, port 36093) stopped after SIGTERM with the port closed.
+
 ## Known limits
 
 - No exactly-once or power-loss claim; the journal shares the Bus durable
