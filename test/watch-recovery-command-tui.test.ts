@@ -303,7 +303,7 @@ describe("watch command recovery integration", () => {
       grantID: "grant_src_rebind",
       version: 2,
       targetSessionID: SELF,
-      mode: "alert" as const,
+      mode: "limited-correction" as const,
     }
 
     const recoverySource: WatchRecoverySource = {
@@ -365,7 +365,7 @@ describe("watch command recovery integration", () => {
               initiatorSessionID: SELF,
               targetSessionID: SELF,
               goal: "Target goal",
-              mode: "alert",
+              mode: "limited-correction",
               watchState: "active",
               taskState: "in-progress",
               version: 3,
@@ -374,9 +374,9 @@ describe("watch command recovery integration", () => {
               participation: "seen",
               attempts: { used: 0, limit: 3 },
               correction: {
-                authorization: { mode: "alert", state: "not-granted", deployment: "unknown", version: 1, reviewSummary: null, grantedAt: null },
-                actual: "unavailable",
-                actualReason: "alert only",
+                authorization: { mode: "limited-correction", state: "granted", deployment: "single-host-same-location", version: 1, reviewSummary: null, grantedAt: 2000 },
+                actual: "ready",
+                actualReason: "ready",
                 attempts: { used: 0, limit: 3 },
                 executionPolicy: "bounded-three-attempt",
                 policy: { observationMs: 300000, windowMs: 1200000, windowStartedAt: null, windowEndsAt: null, nextAttemptAt: null },
@@ -432,8 +432,10 @@ describe("watch command recovery integration", () => {
     expect(frame).toContain("Child task (main): task_child_88")
     expect(frame).toContain("Parent task: task_parent_99")
     expect(frame).toContain("Goal: Target business task")
-    expect(frame).toContain(ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING)
-    expect(frame.indexOf("target waits and host inbox state")).toBeLessThan(frame.indexOf("Branch:"))
+    expect(frame).toContain("Mode: limited-correction")
+    expect(frame).toContain("Correction grant: 3 permanent auto attempts/task.")
+    expect(frame).not.toContain(ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING)
+    expect(frame).not.toContain("target waits and host inbox state")
 
     // 2. Prepare with 'y'
     setup.mockInput.pressKey("y")
@@ -461,10 +463,10 @@ describe("watch command recovery integration", () => {
     frame = setup.captureCharFrame().replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ").replace(/\s+/g, " ")
     expect(frame).toContain("recovery confirmation")
     expect(frame).toContain("terms-digest-rebind-9988")
-    expect(frame).toContain(ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING)
-    expect(frame.indexOf("target waits and host inbox state")).toBeLessThan(
-      frame.indexOf("Challenge prepared for task:"),
-    )
+    expect(frame).toContain("State: paused (watch remains paused; business work not resumed)")
+    expect(frame).not.toContain(ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING)
+    expect(frame).not.toContain("target waits and host inbox state")
+    expect(frame).not.toContain("BLOCKED")
     expect(frame).not.toContain("nonce-child-rebind-9988")
 
     // Confirm with 'y'
@@ -496,39 +498,20 @@ describe("watch command recovery integration", () => {
     stop()
   })
 
-  test("compact terminal shows the alert transfer-only wait/inbox warning in review and confirm", async () => {
+  test("compact terminal shows the alert transfer-only warning and keeps prepare unavailable", async () => {
+    const recoveryCalls: WatchRecoveryCallRequest[] = []
     const recoverySource: WatchRecoverySource = {
       call: async (req) => {
-        if (req.operation === "prepare") {
-          return mockRecoveryPayload({
-            challenge: {
-              challenge: "nonce-compact-1234",
-              branch: "ordinary",
-              taskID: "task_0001",
-              expectedTaskVersion: 3,
-              expectedParentVersion: null,
-              oldOwnerActivation: "act-old",
-              oldGeneration: 1,
-              newOwnerActivation: "act-new",
-              targetSessionID: SELF,
-              directory: "/work/alpha",
-              peerScope: "project-a",
-              mode: "alert",
-              intent: "transfer-only",
-              deployment: null,
-              parentTaskID: null,
-              childTaskID: null,
-              sourceGrantID: null,
-              sourceGrantVersion: null,
-              children: [],
-              sourceGrants: [],
-              termsDigest: "terms-digest-compact-1234",
-              reviewSummary: WATCH_RECOVERY_TERMS,
-              expiresAt: Date.now() + 60_000,
-            },
-          })
-        }
-        return mockRecoveryPayload()
+        recoveryCalls.push(req)
+        return mockRecoveryPayload({
+          review: mockReview({
+            branch: "ordinary",
+            intent: "transfer-only",
+            resultingWatchState: null,
+            mode: "alert",
+          }),
+          missingEvidence: "a trusted wait-ownership proof that excludes a new pending wait",
+        })
       },
     }
 
@@ -555,13 +538,16 @@ describe("watch command recovery integration", () => {
       .replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ")
       .replace(/\s+/g, " ")
     expect(frame).toContain("Branch: ordinary")
-    expect(frame).toContain("Intent: transfer-only")
+    expect(frame).toContain("Intent: transfer-only (blocked in this build: no trusted wait-ownership proof)")
     expect(frame).toContain("target wait")
     expect(frame).toContain("inbox state")
     expect(frame).toContain("not proven clear")
     expect(frame.indexOf("WARNING")).toBeLessThan(frame.indexOf("Branch:"))
+    expect(frame).toContain("View is read-only")
+    expect(frame).not.toContain("Challenge prepared for task:")
 
-    // Confirm stage: the prepared challenge's alert/transfer-only warning stays visible.
+    // The service refuses alert transfer-only prepare; pressing 'y' must not
+    // fabricate a challenge or advance to confirmation.
     setup.mockInput.pressKey("y")
     await setup.flush()
     await Promise.resolve()
@@ -570,12 +556,13 @@ describe("watch command recovery integration", () => {
       .captureCharFrame()
       .replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ")
       .replace(/\s+/g, " ")
-    expect(frame).toContain("Challenge prepared for task: task_0001")
-    expect(frame).toContain("target wait")
-    expect(frame).toContain("inbox state")
-    expect(frame).toContain("not proven clear")
-    expect(frame.indexOf("WARNING")).toBeLessThan(frame.indexOf("Challenge prepared for task:"))
+    expect(recoveryCalls.some((c) => c.operation === "prepare")).toBe(false)
+    expect(recoveryCalls.some((c) => c.operation === "confirm")).toBe(false)
+    expect(frame).not.toContain("recovery confirmation")
+    expect(frame).not.toContain("Challenge prepared for task:")
     expect(frame).not.toContain("nonce-compact-1234")
+    expect(frame).toContain("View is read-only")
+    expect(fake.toasts.some((t) => t.variant === "success")).toBe(false)
 
     stop()
   })
