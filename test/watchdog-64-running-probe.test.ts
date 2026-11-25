@@ -92,7 +92,7 @@ describe("the real correction-open predicate", () => {
 })
 
 describe("the post-resume verdict", () => {
-  test("a real recovered second attempt passes and verifies the claim in a fixture", () => {
+  test("a synthetic success fixture passes and verifies the claim", () => {
     const verdict = evaluateResumeAttempt(successFacts())
     expect(verdict.status).toBe("passed")
     expect(verdict.reason).toBeNull()
@@ -101,7 +101,7 @@ describe("the post-resume verdict", () => {
     expect(verifiedCoverage([RESUME_CLAIM], new Set(["watch"]), checks.entries)).toEqual([RESUME_CLAIM.name])
   })
 
-  test("no second attempt is blocked and cannot verify the claim", () => {
+  test("a consistent no-attempt wait is blocked and cannot verify the claim", () => {
     const verdict = evaluateResumeAttempt(
       successFacts({
         attemptsUsed: 1,
@@ -124,6 +124,43 @@ describe("the post-resume verdict", () => {
     const checks = new Checks()
     checks.add("correction.resume.attempt2", verdict.status === "passed")
     expect(verifiedCoverage([RESUME_CLAIM], new Set(["watch"]), checks.entries)).toEqual([])
+  })
+
+  test("a missing next attempt with an extra real send fails, not blocked", () => {
+    const verdict = evaluateResumeAttempt(successFacts({ sendsAfter: 2, attemptsUsed: 1, attempts: [successFacts().attempts[0]!] }))
+    expect(verdict.status).toBe("failed")
+    expect(verdict.reason).toContain("delivery count changed")
+  })
+
+  test("a missing next attempt with an extra correction prompt fails, not blocked", () => {
+    const verdict = evaluateResumeAttempt(successFacts({ promptsAfter: 2, sendsAfter: 1, attemptsUsed: 1, attempts: [successFacts().attempts[0]!] }))
+    expect(verdict.status).toBe("failed")
+    expect(verdict.reason).toContain("prompt count changed")
+  })
+
+  test("a budget regression or incoherent history fails, not blocked", () => {
+    const decrement = evaluateResumeAttempt(
+      successFacts({ attemptsUsed: 0, attempts: [], sendsAfter: 1, promptsAfter: 1 }),
+    )
+    expect(decrement.status).toBe("failed")
+    expect(decrement.reason).toContain("fell")
+
+    const missing = evaluateResumeAttempt(
+      successFacts({ attemptsUsed: 1, attempts: [], sendsAfter: 1, promptsAfter: 1 }),
+    )
+    expect(missing.status).toBe("failed")
+    expect(missing.reason).toContain("incoherent")
+
+    const duplicate = evaluateResumeAttempt(
+      successFacts({
+        attemptsUsed: 1,
+        attempts: [successFacts().attempts[0]!, successFacts().attempts[0]!],
+        sendsAfter: 1,
+        promptsAfter: 1,
+      }),
+    )
+    expect(duplicate.status).toBe("failed")
+    expect(duplicate.reason).toContain("incoherent")
   })
 
   test("a second attempt that is not recovered or has no permit fails", () => {
@@ -152,7 +189,7 @@ describe("the post-resume verdict", () => {
       }),
     )
     expect(duplicate.status).toBe("failed")
-    expect(duplicate.reason).toContain("duplicate")
+    expect(duplicate.reason).toContain("incoherent")
   })
 })
 

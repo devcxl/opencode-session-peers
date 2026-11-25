@@ -1362,8 +1362,9 @@ async function resumeCorrectionScenario(input: {
       code: "W5_OBSERVER_LIFECYCLE_COVERAGE",
       message:
         `Within the measured ${POST_RESUME_WAIT_MS} ms after a real recovery generation change, no second correction attempt appeared; ` +
-        `the observer stayed ${latest.observation?.state ?? "absent"} ` +
-        `(${latest.observation?.reason ?? "no reason"}), and the correction gate never reopened. ` +
+        `attempts.used stayed ${facts.attemptsUsed}, actual sends stayed ${facts.sendsAfter}, and correction prompts stayed ${facts.promptsAfter}. ` +
+        `The last observed sample was ${latest.observation?.state ?? "absent"} ` +
+        `(${latest.observation?.reason ?? "no reason"}). ` +
         "Source inspection indicates there is no path to restore lifecycle coverage for this existing session; " +
         "the longer-term and new-observer cases are inferred from source, not measured here.",
       sources: [
@@ -1381,7 +1382,7 @@ async function resumeCorrectionScenario(input: {
           oldGeneration: initialGeneration,
           newGeneration: facts.generation,
           boundedWaitMs: POST_RESUME_WAIT_MS,
-          observation: latest.observation,
+          lastObservedSample: latest.observation,
           attemptsUsedBefore: usedBefore,
           attemptsUsedAfterWait: facts.attemptsUsed,
           deliverySendsBefore: facts.sendsBefore,

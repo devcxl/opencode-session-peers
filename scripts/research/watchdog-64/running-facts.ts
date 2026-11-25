@@ -81,11 +81,47 @@ export function evaluateResumeAttempt(facts: ResumeFacts): ResumeVerdict {
   }
   const nextOrdinal = facts.initialAttempts + 1
   const next = facts.attempts.find((attempt) => attempt.ordinal === nextOrdinal)
+  const ordinals = facts.attempts.map((attempt) => attempt.ordinal).sort((left, right) => left - right)
+  const coherentHistory =
+    facts.attempts.length === facts.attemptsUsed &&
+    new Set(ordinals).size === ordinals.length &&
+    ordinals.every((ordinal, index) => ordinal === index + 1)
   if (next === undefined) {
+    // A missing next attempt may be an honest no-attempt wait only when every
+    // monotonic fact is unchanged and the history is still coherent. Extra
+    // sends/prompts or a budget regression are failures, not "blocked".
     if (facts.attemptsUsed > facts.initialAttempts) {
       return {
         status: "failed",
         reason: `attempts.used advanced to ${facts.attemptsUsed} but no attempt ${nextOrdinal} row exists`,
+        details: base,
+      }
+    }
+    if (facts.attemptsUsed < facts.initialAttempts) {
+      return {
+        status: "failed",
+        reason: `attempts.used fell from ${facts.initialAttempts} to ${facts.attemptsUsed}`,
+        details: base,
+      }
+    }
+    if (!coherentHistory) {
+      return {
+        status: "failed",
+        reason: `the attempt history is incoherent: ${facts.attempts.length} rows for attempts.used ${facts.attemptsUsed}`,
+        details: { ...base, ordinals },
+      }
+    }
+    if (facts.sendsAfter !== facts.sendsBefore) {
+      return {
+        status: "failed",
+        reason: `the real delivery count changed without an attempt (${facts.sendsBefore} -> ${facts.sendsAfter})`,
+        details: base,
+      }
+    }
+    if (facts.promptsAfter !== facts.promptsBefore) {
+      return {
+        status: "failed",
+        reason: `the correction prompt count changed without an attempt (${facts.promptsBefore} -> ${facts.promptsAfter})`,
         details: base,
       }
     }
@@ -130,19 +166,11 @@ export function evaluateResumeAttempt(facts: ResumeFacts): ResumeVerdict {
       details: { ...base, next },
     }
   }
-  const ordinals = facts.attempts.map((attempt) => attempt.ordinal)
-  if (new Set(ordinals).size !== ordinals.length) {
+  if (!coherentHistory) {
     return {
       status: "failed",
-      reason: "the ledger reports duplicate attempt ordinals",
+      reason: `the attempt history is incoherent: ${facts.attempts.length} rows / ordinals ${ordinals.join(",")} for attempts.used ${facts.attemptsUsed}`,
       details: { ...base, next, ordinals },
-    }
-  }
-  if (facts.attempts.length !== facts.attemptsUsed) {
-    return {
-      status: "failed",
-      reason: `the attempt history has ${facts.attempts.length} rows for attempts.used ${facts.attemptsUsed}`,
-      details: { ...base, next },
     }
   }
   const sendDelta = facts.sendsAfter - facts.sendsBefore

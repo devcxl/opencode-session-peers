@@ -1099,7 +1099,8 @@ The run is **blocked, not green**. The real recovery prepare/confirm succeeded:
 generation advanced 1→2, the persisted grant is `granted` with generation 2 and
 mode `limited-correction`, the task is active and cumulative attempts stayed at
 1. **Measured for 20 s:** no second correction attempt appeared, the delivery
-count stayed 1 and the correction prompt count stayed 1. The observer reported:
+count stayed 1 and the correction prompt count stayed 1. The last observed
+sample was:
 
 ```
 state=unknown, trusted=false, waitsPartial=true,
@@ -1133,7 +1134,10 @@ The probe does not synthesize coverage, whitelist the gate or mark the
 post-resume claim passed. Report:
 `/tmp/opencode/opencode/watch64-W5-report.5b65a0.json`
 (`ok=false`, `blocked=true`, 151 checks / 150 green / 1 blocked;
-7 of 8 claims verified, 1 blocked).
+7 of 8 claims verified, 1 blocked). That report is the measured run from before
+the final offline verdict-boundary and last-sample wording hardening; the real
+host was not rerun for those pure changes, so its historical JSON retains the
+earlier wording and these counts/path are not a new run.
 
 ### Not covered by W5
 
