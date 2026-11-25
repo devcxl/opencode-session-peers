@@ -31,6 +31,7 @@ import {
 import { colourFor, tableStyle } from "./table.ts"
 import { foldSessionID } from "./view.ts"
 import {
+  ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING,
   childRow,
   sourceGrantRow,
   watchRecoveryContent,
@@ -368,6 +369,10 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
     const rev = s.kind === "payload" ? s.payload.review : null
     const actualTarget = rev?.targetSessionID ?? props.sessionID
     const lines: string[] = []
+    if (mode() === "alert" && intent() === "transfer-only") {
+      lines.push(ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING)
+      lines.push("")
+    }
     lines.push(`Branch: ${branch()}`)
     lines.push(`Caller session: ${foldSessionID(props.sessionID)} (this session)`)
     lines.push(`Target session: ${foldSessionID(actualTarget)}`)
@@ -415,14 +420,19 @@ export function WatchRecoveryDialog(props: WatchRecoveryDialogProps): JSX.Elemen
     const prep = preparedView()
     if (prep === undefined) return ["Challenge prepared."]
     const isSmall = dimensions().height <= 38
-    const lines: string[] = [
+    const lines: string[] = []
+    if (prep.mode === "alert" && prep.intent === "transfer-only") {
+      lines.push(ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING)
+      lines.push("")
+    }
+    lines.push(
       `Challenge prepared for task: ${prep.taskID} (${foldSessionID(prep.targetSessionID)})`,
       `Branch: ${prep.branch} · Mode: ${prep.mode} · Intent: ${prep.intent}`,
       `Owner transfer: ${prep.oldOwnerActivation} (gen ${prep.oldGeneration}) → ${prep.newOwnerActivation}`,
       prep.resultingWatchState === "active"
         ? "State: active (supervision continues; business work not resumed)"
         : "State: paused (watch remains paused; business work not resumed)",
-    ]
+    )
     if (prep.branch === "parent-cascade") {
       lines.push(`Cascade children: ${prep.childrenCount} · Source grants: ${prep.sourceGrantsCount}`)
     }

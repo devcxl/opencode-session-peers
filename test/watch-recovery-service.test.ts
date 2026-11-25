@@ -10,7 +10,11 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import type { WatchTaskRecord } from "../src/domain/watch.ts"
+import {
+  WATCH_CORRECTION_TERMS,
+  type WatchObservationView,
+  type WatchTaskRecord,
+} from "../src/domain/watch.ts"
 import { openWatchLedger, type WatchLedger } from "../src/watch/ledger.ts"
 import {
   createWatchApplication,
@@ -45,6 +49,7 @@ afterEach(() => {
 const TARGET = "ses_target"
 const OLD_OWNER = "act-old"
 const NEW_OWNER = "act-new"
+const NOTICE_OWNER = "act-notice"
 const DIRECTORY = "/tmp/opencode/recovery-service"
 const SCOPE = "project-a"
 
@@ -1279,6 +1284,99 @@ describeService("recovery service", () => {
       expect(confirmed.ok).toBe(true)
     } finally {
       h.close()
+    }
+  })
+
+  test("protocol notice names direct/model-facing limits on a ready task (synthetic observation)", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "session-peers-notice-"))
+    scratch.push(directory)
+    const path = join(directory, "watch-ledger.sqlite3")
+    const clock = { value: 1_000 }
+    const opened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => clock.value })
+    if (!opened.ok) throw new Error(`${opened.code}: ${opened.detail}`)
+    const ledger = opened.ledger
+    const goal = "ready notice goal stays private"
+    const observation: WatchObservationView = {
+      state: "idle-candidate",
+      reason: null,
+      observedAt: 1_000,
+      baselineAt: 0,
+      idleSince: 0,
+      trusted: true,
+      waits: [],
+      waitsPartial: false,
+      waitsTruncated: false,
+      effective: { idleMs: 120_000, runningSilentMs: 600_000, waitOverdueMs: 1_800_000 },
+    }
+    let app: WatchApplication | undefined
+    try {
+      const enrolled = ledger.enroll({
+        requestId: "notice-ready",
+        initiatorSessionId: TARGET,
+        targetSessionId: TARGET,
+        goal,
+        mode: "alert",
+        ownerActivation: NOTICE_OWNER,
+      })
+      if (!enrolled.ok) throw new Error(`${enrolled.code}: ${enrolled.detail}`)
+      const began = ledger.report({
+        taskId: enrolled.value.task.taskID,
+        callerSessionId: TARGET,
+        expectedVersion: enrolled.value.task.version,
+        reportId: "notice-begin",
+        kind: "begin",
+        evidence: {},
+      })
+      if (!began.ok) throw new Error(`${began.code}: ${began.detail}`)
+      const prepared = ledger.prepareCorrectionGrant({
+        taskId: enrolled.value.task.taskID,
+        callerSessionId: TARGET,
+        ownerActivation: NOTICE_OWNER,
+        expectedVersion: began.value.task.version,
+        reviewSummary: WATCH_CORRECTION_TERMS,
+        deployment: "single-host-same-location",
+        at: clock.value,
+      })
+      if (!prepared.ok) throw new Error(`${prepared.code}: ${prepared.detail}`)
+      const nonce = prepared.value.challenge
+      const confirmed = ledger.confirmCorrectionGrant({
+        challenge: nonce,
+        taskId: enrolled.value.task.taskID,
+        callerSessionId: TARGET,
+        ownerActivation: NOTICE_OWNER,
+        expectedVersion: prepared.value.expectedVersion,
+        generation: prepared.value.generation,
+        termsDigest: prepared.value.termsDigest,
+        deployment: "single-host-same-location",
+        at: clock.value,
+      })
+      if (!confirmed.ok) throw new Error(`${confirmed.code}: ${confirmed.detail}`)
+
+      // Synthetic trusted idle observation through the existing injection; this
+      // is not a real-host probe and does not claim host support.
+      app = createWatchApplication({
+        ledgerPath: path,
+        activationID: NOTICE_OWNER,
+        now: () => clock.value,
+        runtime: {
+          appName: "opencode",
+          appVersion: "2.3.0-watchdog-location.1",
+          platform: "linux",
+          arch: "x64",
+        },
+        sessionAtLocation: async (sessionID) => sessionID === TARGET,
+        observationFor: () => observation,
+      })
+      const notice = await app.notificationFor(TARGET)
+      if (notice === undefined) throw new Error("the ready task produced no protocol notice")
+      expect(notice).toContain("Automatic correction: ready")
+      expect(notice).toContain("direct/model-facing transfer or resume actions remain unavailable")
+      expect(notice).toContain("A human may review a separate controlled recovery path")
+      expect(notice).not.toContain(goal)
+      expect(notice).not.toContain(nonce)
+    } finally {
+      app?.dispose()
+      ledger.close()
     }
   })
 

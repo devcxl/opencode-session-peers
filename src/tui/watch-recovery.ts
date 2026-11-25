@@ -59,6 +59,9 @@ export const RECOVERY_SOURCE_GRANT_COLUMNS: readonly TableCell[] = [
   cell("Mode", "muted"),
 ]
 
+export const ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING =
+  "WARNING: target waits and host inbox state were not checked for this alert transfer-only review and are not proven clear; this review does not establish that no target wait is pending or that the inbox is clear."
+
 export function watchRecoveryContent(input: WatchRecoveryInput): WatchRecoveryContent {
   switch (input.state.kind) {
     case "loading":
@@ -188,6 +191,10 @@ function payloadContent(payload: WatchRecoveryPayload, sessionID: string): Watch
     notes.push("Resulting watch state: paused. Watchdog responsibility transfers; business work remains in its current state.")
   } else if (review.resultingWatchState === "active") {
     notes.push("Resulting watch state: active. Watchdog supervision continues under the new owner; business work is not resumed.")
+  }
+
+  if (review.mode === "alert" && review.intent === "transfer-only") {
+    notes.push(ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING)
   }
 
   if (review.intent === "resume-monitoring") {

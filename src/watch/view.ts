@@ -279,7 +279,7 @@ export function watchCapability(
       "Observes local execution lifecycle, target activity and same-location waits; it does not prove goal progress or single-host uniqueness.",
     correction: bounded ? "bounded" : "unavailable",
     correctionReason: bounded
-      ? "The runtime/protocol tuple is verified; up to three permanent automatic attempts are available under the bounded policy. Manual correction, resume and transfer remain unavailable."
+      ? "The runtime/protocol tuple is verified; up to three permanent automatic attempts are available under the bounded policy. Manual correction and direct/model-facing transfer or resume actions remain unavailable. Eligible alert-mode tasks may be reviewed in a separate controlled recovery panel; resume and limited recovery still require a verified fresh observation baseline."
       : CORRECTION_UNAVAILABLE_REASON,
     delegation: "direct-child",
     delegationReason: DIRECT_CHILD_DELEGATION_REASON,

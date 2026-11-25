@@ -221,8 +221,9 @@ whose full protocol passed; it does not include stock `2.3.0` or imply support f
 The server never accepts model-reported consent, a config switch or a `forceCapability` value.
 Unsupported runtimes report automatic correction as unavailable. When that task's own gates are ready on a
 verified runtime, the capability payload says `correction: "bounded"`; it never opens manual
-`correct`. The `recovery` capability still means resume/ownership recovery, not the evidence-based
-recovery confirmation of an existing attempt, and a displayed safety pause is not a resume control.
+`correct`. The `recovery` capability describes direct/model-facing resume and ownership takeover,
+not the evidence-based recovery confirmation of an existing attempt, and a displayed safety pause is
+not a resume control.
 
 A grant is not a model tool action: `peers({ action: "watch", watch: { operation: "grant" } })` is
 refused. The user reviews the terms in the controlled TUI surface and the private `watchGrant` RPC
@@ -230,6 +231,16 @@ performs `prepare` then one `confirm` with the explicit
 `deployment: "single-host-same-location"` declaration. That declaration is a deployment statement,
 not proof that no other service exists, and the same-OS-user boundary is not authentication. The
 model can request that the user review a grant; it cannot confirm one.
+
+Ownership transfer is a separate controlled review. The model-facing/direct `transfer` and `resume`
+actions remain unavailable. The TUI recovery flow can prepare and confirm an alert-mode
+`transfer-only` for the same task; it requires the old executor's closed stop proof, no unresolved
+attempt or receipt, current scope/authorization and an explicit review. It preserves the current
+watch state (it is not an automatic resume), there is no force or clear-unknown control, and it
+never resets the cumulative three-attempt budget. The alert-mode transfer-only review does not check
+target waits or host inbox state and does not prove them clear; it does not establish that no target
+wait is pending or that the inbox is clear. `resume-monitoring` and limited recovery remain unavailable in
+production because no observation runtime tuple is verified.
 
 Each correction round persists its start, deadline and effective policy at the first reservation.
 `watch.correctionObservationMs` defaults to 300000 ms (5 minutes between attempts; range
@@ -281,8 +292,9 @@ instruction as seen/refused and starts no business. Queue admission is not a rea
 check and the host enqueue are not atomic, and an already admitted message cannot be retracted.
 
 Reload does not inherit correction authority: a new activation observes and shows a safety pause,
-an old receipt is recorded as seen but issues no permit, and no quiescence proof or ownership
-takeover is invented. Manual pause/end and safety pause never interrupt the business session.
+an old receipt is recorded as seen but issues no permit, and reload itself invents no quiescence
+proof or ownership takeover. A later controlled recovery review still needs the old executor's real
+closed stop proof. Manual pause/end and safety pause never interrupt the business session.
 A general `/peers-watch` command and the panel share the same application path.
 
 The plugin registers two skills, both loaded on demand. `session-peers` covers how to use the tool

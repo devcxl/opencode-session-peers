@@ -12,6 +12,12 @@
 import { describe, expect, test } from "bun:test"
 
 import type { WatchPayload } from "../src/rpc.ts"
+import {
+  MANUAL_CORRECTION_UNAVAILABLE_REASON,
+  RECOVERY_UNAVAILABLE_REASON,
+  TRANSFER_UNAVAILABLE_REASON,
+} from "../src/domain/watch.ts"
+import { watchCapability } from "../src/watch/view.ts"
 import { correction } from "./tui-watch-fake.ts"
 import { WATCH_COLUMNS, watchContent, type WatchContent, type WatchState } from "../src/tui/watch-view.ts"
 
@@ -31,26 +37,7 @@ function control(enabled = true, reason: string | null = null): Control {
 function capability(
   overrides: Partial<WatchPayload["capability"]> = {},
 ): WatchPayload["capability"] {
-  return {
-    mode: "alert",
-    monitoring: "observer-alerts",
-    automaticDetection: "partial",
-    automaticDetectionReason:
-      "Observes local execution lifecycle, target activity and same-location waits; it does not prove goal progress.",
-    correction: "unavailable",
-    correctionReason:
-      "Finite correction is not implemented in this build; this watch can only record reports.",
-    delegation: "unavailable",
-    delegationReason: "Child-task delegation is not open in this build; enroll the calling session itself.",
-    transfer: "unavailable",
-    transferReason: "Watch ownership transfer is not implemented in this build.",
-    recovery: "unavailable",
-    recoveryReason: "Resume and recovery confirmation are not implemented in this build.",
-    safetyPause: "unavailable",
-    safetyPauseReason:
-      "Watch safety pause is not implemented in this build; only a manual pause can occur.",
-    ...overrides,
-  }
+  return { ...watchCapability(), ...overrides }
 }
 
 function controls(overrides: Partial<WatchPayload["controls"]> = {}): WatchPayload["controls"] {
@@ -58,9 +45,9 @@ function controls(overrides: Partial<WatchPayload["controls"]> = {}): WatchPaylo
     pause: control(),
     end: control(),
     acknowledge: control(),
-    resume: control(false, "Resume and recovery confirmation are not implemented in this build."),
-    correction: control(false, "Finite correction is not implemented in this build."),
-    transfer: control(false, "Watch ownership transfer is not implemented in this build."),
+    resume: control(false, RECOVERY_UNAVAILABLE_REASON),
+    correction: control(false, MANUAL_CORRECTION_UNAVAILABLE_REASON),
+    transfer: control(false, TRANSFER_UNAVAILABLE_REASON),
     ...overrides,
   }
 }
@@ -406,26 +393,21 @@ describe("a watched task", () => {
     expect(valueOf(blocks, "Attempts")).toBe("2 of 3 used")
   })
 
-  test("uses the capability reasons rather than one generic unavailable line", () => {
-    const notes = content(state({ task: task() })).notes.join("\n")
+  test("uses the actual capability reasons, not one generic unavailable line", () => {
+    const notes = content(state({ task: task(), capability: watchCapability() })).notes.join("\n")
     expect(notes).toContain(
-      "Automatic detection: partial — Observes local execution lifecycle, target activity and same-location waits; it does not prove goal progress.",
+      "Automatic detection: partial — Observes local execution lifecycle, target activity and same-location waits; it does not prove goal progress or single-host uniqueness.",
     )
     expect(notes).toContain(
-      "Correction: unavailable — Finite correction is not implemented in this build; this watch can only record reports.",
+      "Correction: unavailable — The automatic correction code path exists, but its runtime/protocol tuple is not verified",
     )
-    expect(notes).toContain(
-      "Child-task enrollment: unavailable — Child-task delegation is not open in this build; enroll the calling session itself.",
-    )
-    expect(notes).toContain(
-      "Ownership transfer: unavailable — Watch ownership transfer is not implemented in this build.",
-    )
-    expect(notes).toContain(
-      "Supervision resume: unavailable — Resume and recovery confirmation are not implemented in this build.",
-    )
-    expect(notes).toContain(
-      "Safety-pause recovery controls: unavailable — Watch safety pause is not implemented in this build; only a manual pause can occur.",
-    )
+    expect(notes).toContain("Direct/model-facing ownership transfer: unavailable")
+    expect(notes).toContain("Direct/model-facing supervision resume: unavailable")
+    expect(notes).toContain("Automatic safety-pause takeover: unavailable")
+    expect(notes).toContain("separate controlled recovery")
+    expect(notes).not.toContain("ownership transfer is not implemented")
+    expect(notes).not.toContain("quiescence proof are not implemented")
+    expect(notes).not.toContain("safety pause is not implemented")
   })
 
   test("shortens a long goal and says so", () => {

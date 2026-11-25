@@ -5,9 +5,44 @@ import {
   MANUAL_CORRECTION_UNAVAILABLE_REASON,
   RECOVERY_UNAVAILABLE_REASON,
   SAFETY_PAUSE_UNAVAILABLE_REASON,
+  TRANSFER_UNAVAILABLE_REASON,
 } from "../src/domain/watch.ts"
+import type { WatchPayload } from "../src/rpc.ts"
 import { watchCapability, watchControls } from "../src/watch/view.ts"
 import { readWatchCapabilityView } from "../src/watch/contract.ts"
+import { capabilityNotes } from "../src/tui/watch-capability.ts"
+
+function payload(capability: WatchPayload["capability"]): WatchPayload {
+  return {
+    enabled: true,
+    ledger: {
+      available: true,
+      reason: null,
+      sqliteVersion: "3.51.3",
+      journalMode: "wal",
+      synchronous: 2,
+      busyTimeoutMs: 1_000,
+      appVersion: "2.3.0",
+      platform: "linux",
+      arch: "x64",
+    },
+    task: null,
+    capability,
+    controls: watchControls(null),
+    observation: null,
+    activity: null,
+    alerts: {
+      items: [],
+      unread: 0,
+      total: 0,
+      active: 0,
+      truncated: false,
+      available: true,
+      reason: null,
+    },
+    failure: null,
+  }
+}
 
 describe("watch capability text", () => {
   test("direct-child support is not a grant or a verified correction runtime", () => {
@@ -39,10 +74,64 @@ describe("watch capability text", () => {
     })
   })
 
-  test("recovery and safety pause reasons separate evidence from resume and takeover", () => {
+  test("recovery, transfer and safety pause reasons qualify direct denial and the controlled review", () => {
     expect(RECOVERY_UNAVAILABLE_REASON).toContain("new result reference")
     expect(RECOVERY_UNAVAILABLE_REASON).toContain("does not resume")
+    expect(RECOVERY_UNAVAILABLE_REASON).toContain("separate controlled recovery")
+    expect(TRANSFER_UNAVAILABLE_REASON).toContain("Direct/model-facing")
+    expect(TRANSFER_UNAVAILABLE_REASON).toContain("controlled recovery review")
+    expect(TRANSFER_UNAVAILABLE_REASON).toContain("closed stop proof")
+    expect(TRANSFER_UNAVAILABLE_REASON).toContain("no unresolved attempt")
+    expect(TRANSFER_UNAVAILABLE_REASON).toContain("does not check target waits or host inbox state")
+    expect(TRANSFER_UNAVAILABLE_REASON).toContain("does not prove them clear")
+    expect(TRANSFER_UNAVAILABLE_REASON).toContain("there is no force or clear-unknown control")
+    expect(TRANSFER_UNAVAILABLE_REASON).not.toContain("does not force takeover")
+    expect(TRANSFER_UNAVAILABLE_REASON).not.toContain("not implemented")
+    expect(RECOVERY_UNAVAILABLE_REASON).toContain("does not check target waits or host inbox state")
+    expect(RECOVERY_UNAVAILABLE_REASON).toContain("there is no force or clear-unknown control")
+    expect(RECOVERY_UNAVAILABLE_REASON).not.toContain("not implemented")
+    expect(CORRECTION_UNAVAILABLE_REASON).not.toContain("transfer remain unavailable")
     expect(SAFETY_PAUSE_UNAVAILABLE_REASON).toContain("displayed")
     expect(SAFETY_PAUSE_UNAVAILABLE_REASON).toContain("ownership takeover")
+    expect(SAFETY_PAUSE_UNAVAILABLE_REASON).not.toContain("not implemented")
+  })
+
+  test("actual capability notes distinguish direct denial from the controlled recovery review", () => {
+    const capability = watchCapability()
+    expect(capability.transfer).toBe("unavailable")
+    expect(capability.recovery).toBe("unavailable")
+    expect(capability.safetyPause).toBe("unavailable")
+    expect(watchControls(null).transfer).toMatchObject({
+      enabled: false,
+      reason: TRANSFER_UNAVAILABLE_REASON,
+    })
+    expect(watchControls(null).resume).toMatchObject({
+      enabled: false,
+      reason: RECOVERY_UNAVAILABLE_REASON,
+    })
+    const notes = capabilityNotes(payload(capability), false).join("\n")
+    expect(notes).toContain("Direct/model-facing ownership transfer: unavailable")
+    expect(notes).toContain("Direct/model-facing supervision resume: unavailable")
+    expect(notes).toContain("Automatic safety-pause takeover: unavailable")
+    expect(notes).toContain("separate controlled recovery")
+    expect(notes).toContain("closed stop proof")
+    expect(notes).toContain("no unresolved attempt")
+    expect(notes).toContain("does not check target waits or host inbox state")
+    expect(notes).toContain("does not prove them clear")
+    expect(notes).toContain("there is no force or clear-unknown control")
+    expect(notes).not.toContain("does not force takeover")
+    expect(notes).toContain("verified fresh observation baseline")
+    expect(notes).not.toContain("ownership transfer is not implemented")
+    expect(notes).not.toContain("quiescence proof are not implemented")
+    expect(notes).not.toContain("safety pause is not implemented")
+  })
+
+  test("bounded correction keeps direct transfer unavailable without claiming it does not exist", () => {
+    const capability = watchCapability("limited-correction", "ready")
+    expect(capability.correctionReason).toContain("up to three permanent automatic attempts")
+    const notes = capabilityNotes(payload(capability), false).join("\n")
+    expect(notes).toContain("Direct/model-facing ownership transfer: unavailable")
+    expect(notes).toContain("separate controlled recovery")
+    expect(notes).not.toContain("transfer remain unavailable")
   })
 })

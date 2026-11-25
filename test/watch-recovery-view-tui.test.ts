@@ -15,6 +15,7 @@ import {
 } from "../src/watch/recovery-contract.ts"
 import { WATCH_RECOVERY_TERMS } from "../src/watch/recovery.ts"
 import {
+  ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING,
   watchRecoveryContent,
   RECOVERY_CASCADE_COLUMNS,
 } from "../src/tui/watch-recovery.ts"
@@ -158,6 +159,52 @@ describe("watchRecoveryContent view generation", () => {
     })
     expect(content.contextLines.some((l) => l.includes("transfer-only (watch remains active for supervision"))).toBe(true)
     expect(content.notes.some((n) => n.includes("Resulting watch state: active"))).toBe(true)
+  })
+
+  test("alert transfer-only review discloses unchecked target waits and host inbox", () => {
+    const payload = mockPayload({
+      review: mockReview({
+        branch: "ordinary",
+        intent: "transfer-only",
+        resultingWatchState: "paused",
+        mode: "alert",
+      }),
+    })
+    const content = watchRecoveryContent({
+      state: { kind: "payload", payload },
+      sessionID: SELF,
+    })
+    const disclosure = content.notes.find((n) => n.includes("target waits and host inbox state"))
+    expect(disclosure).toBe(ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING)
+    expect(disclosure).not.toContain("Missing evidence")
+    expect(content.missingEvidence).toBeNull()
+    expect(content.unavailable).toBe(false)
+  })
+
+  test("wait and inbox disclosure does not apply to limited correction or resume-monitoring", () => {
+    const limited = watchRecoveryContent({
+      state: {
+        kind: "payload",
+        payload: mockPayload({
+          review: mockReview({ mode: "limited-correction", intent: "transfer-only" }),
+        }),
+      },
+      sessionID: SELF,
+    })
+    expect(limited.notes.join("\n")).not.toContain("target waits and host inbox state")
+    expect(limited.notes.join("\n")).toContain("Limited correction requires single-host-same-location")
+
+    const resume = watchRecoveryContent({
+      state: {
+        kind: "payload",
+        payload: mockPayload({
+          review: mockReview({ mode: "alert", intent: "resume-monitoring" }),
+        }),
+      },
+      sessionID: SELF,
+    })
+    expect(resume.notes.join("\n")).not.toContain("target waits and host inbox state")
+    expect(resume.notes.join("\n")).toContain("Resume-monitoring requires a verified new observation baseline")
   })
 
   test("resume-monitoring shows clear notice that it is unsupported due to missing baseline", () => {

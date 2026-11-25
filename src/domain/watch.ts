@@ -558,9 +558,11 @@ export interface WatchAlertsView {
  * Observation and alerts are always available. Automatic correction is
  * `bounded` only when the task's own gate is ready on a verified runtime;
  * it is not inferred from the selected mode. Direct-child enrollment requires
- * its own controlled grant. Manual correction, transfer and resume remain
- * unavailable, and safety pause is a displayed state rather than a
- * resume/takeover capability.
+ * its own controlled grant. Direct/model-facing correction, ownership
+ * transfer and resume remain unavailable; a separate controlled recovery
+ * review can transfer alert-mode watch ownership through its own stop-proof,
+ * scope, authorization, explicit-review and confirmation gates. Safety pause
+ * is a displayed state rather than a resume/takeover capability.
  */
 export interface WatchCapability {
   readonly mode: WatchMode
@@ -646,7 +648,7 @@ export const WATCH_ALERT_SUMMARY_LIMIT = 300
 export const WATCH_ALERT_REASON_LIMIT = 500
 
 export const CORRECTION_UNAVAILABLE_REASON =
-  "The automatic correction code path exists, but its runtime/protocol tuple is not verified (or the task gate is closed); no queue is sent. Manual correction, resume and transfer remain unavailable."
+  "The automatic correction code path exists, but its runtime/protocol tuple is not verified (or the task gate is closed); no queue is sent. Manual correction and direct/model-facing transfer or resume actions remain unavailable. Eligible alert-mode tasks may be reviewed in a separate controlled recovery panel; resume and limited recovery still require a verified fresh observation baseline."
 export const MANUAL_CORRECTION_UNAVAILABLE_REASON =
   "Manual correction is not implemented in this build; only the gated automatic attempts, when the runtime is verified, can queue a correction."
 export const DELEGATION_UNAVAILABLE_REASON =
@@ -654,11 +656,11 @@ export const DELEGATION_UNAVAILABLE_REASON =
 export const DIRECT_CHILD_DELEGATION_REASON =
   "Direct-child enrollment requires a controlled delegation grant, verified one-hop host parentID, same location and known matching plugin scope. This capability does not grant authority or bypass correction gates."
 export const TRANSFER_UNAVAILABLE_REASON =
-  "Watch ownership transfer is not implemented in this build."
+  "Direct/model-facing watch ownership transfer is unavailable; the transfer action is refused. An eligible alert-mode task may be reviewed through the controlled recovery review as a transfer-only. It requires the old executor's closed stop proof (quiescence record), no unresolved attempt, current scope/authorization, explicit review and confirmation; that review does not check target waits or host inbox state and does not prove them clear; there is no force or clear-unknown control, and it does not reset the cumulative attempt budget."
 export const RECOVERY_UNAVAILABLE_REASON =
-  "Automatic resume and ownership recovery are not implemented in this build. A correction receipt followed by new progress and a new result reference can confirm recovery evidence for an existing attempt, but it does not resume a session or transfer ownership."
+  "Direct/model-facing supervision resume and ownership takeover are unavailable. Production has no verified fresh observation baseline, so resume-monitoring and limited recovery remain unsupported. A correction receipt followed by new progress and a new result reference can confirm recovery evidence for an existing attempt, but it does not resume a session or transfer ownership. A separate controlled recovery review can transfer alert-mode watch ownership (transfer-only) after its own stop-proof and authorization gates; that review does not check target waits or host inbox state and does not prove them clear, and there is no force or clear-unknown control or cumulative attempt reset."
 export const SAFETY_PAUSE_UNAVAILABLE_REASON =
-  "A safety pause can be displayed when another activation owns the task, but resume, ownership takeover and a quiescence proof are not implemented in this build; manual pause/end remain the only controls."
+  "A safety pause is a displayed state, not a resume control; automatic resume and automatic ownership takeover remain unavailable. The separate controlled recovery review can transfer alert-mode watch ownership only after the old executor's closed stop proof (quiescence record), with no unresolved attempt, current scope/authorization, explicit review and confirmation; that review does not check target waits or host inbox state and does not prove them clear. Manual pause/end remain the direct controls."
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
 const WAIT_KINDS: readonly WatchWaitKind[] = ["human", "peer", "permission", "form", "child", "other"]

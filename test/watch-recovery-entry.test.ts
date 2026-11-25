@@ -416,6 +416,177 @@ describeEntry("delegated recovery entry", () => {
     }
   })
 
+  test("ordinary recovery keeps a delegated child goal hidden in view, prepare and confirm", async () => {
+    const state = stateDirectory()
+    const instance = await loaded(state)
+    const path = join(state, "watch-ledger.sqlite3")
+    const opened = openWatchLedger({ path, busyTimeoutMs: 2_000, openAttempts: 20, now: () => instance.host.now() })
+    if (!opened.ok) throw new Error(`${opened.code}: ${opened.detail}`)
+    const ledger = opened.ledger
+    const countRows = (table: string): number => {
+      const raw = new Database(path, { readonly: true })
+      try {
+        return (raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n
+      } finally {
+        raw.close()
+      }
+    }
+    try {
+      const parent = await enrollParent(instance.host)
+      const selfView = readWatchRecoveryPayload(
+        await instance.rpc.call("watchRecovery", {
+          operation: "view",
+          branch: "ordinary",
+          sessionID: PARENT,
+          taskID: parent.taskID,
+          mode: "alert",
+          intent: "transfer-only",
+        }),
+      )
+      expect(selfView?.task?.goal).toBe("Ship the parent")
+      expect(selfView?.review?.goal).toBe("Ship the parent")
+
+      const { childTaskID } = await delegate(instance, parent.taskID, parent.version)
+      const parentTask = show(ledger, parent.taskID)
+      const childBefore = show(ledger, childTaskID)
+      const parentView = readWatchRecoveryPayload(
+        await instance.rpc.call("watchRecovery", {
+          operation: "view",
+          branch: "ordinary",
+          sessionID: PARENT,
+          taskID: parent.taskID,
+          mode: "alert",
+          intent: "transfer-only",
+        }),
+      )
+      expect(parentView?.task).toBeNull()
+      expect(parentView?.review?.goal).toBe("Ship the parent")
+
+      const unreadyView = readWatchRecoveryPayload(
+        await instance.rpc.call("watchRecovery", {
+          operation: "view",
+          branch: "ordinary",
+          sessionID: PARENT,
+          taskID: childTaskID,
+          mode: "alert",
+          intent: "transfer-only",
+        }),
+      )
+      expect(unreadyView).toMatchObject({ ok: true, task: null, challenge: null, failure: null })
+      expect(unreadyView?.review?.goal).toBeNull()
+      expect(unreadyView?.review?.targetSessionID).toBe(CHILD)
+      expect(unreadyView?.review?.expectedTaskVersion).toBe(childBefore.version)
+      expect(unreadyView?.missingEvidence).toContain("delegated child")
+
+      const unreadyPrepare = readWatchRecoveryPayload(
+        await instance.rpc.call("watchRecovery", {
+          operation: "prepare",
+          branch: "ordinary",
+          sessionID: PARENT,
+          taskID: childTaskID,
+          expectedVersion: childBefore.version,
+          mode: "alert",
+          intent: "transfer-only",
+        }),
+      )
+      expect(unreadyPrepare).toMatchObject({
+        ok: false,
+        task: null,
+        challenge: null,
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+      })
+      expect(unreadyPrepare?.review?.goal).toBeNull()
+      expect(unreadyPrepare?.missingEvidence).toContain("delegated child")
+      expect(countRows("watch_recovery_challenges")).toBe(0)
+
+      const revokedRaw = await instance.rpc.call("watchDelegation", {
+        operation: "revoke",
+        sessionID: PARENT,
+        parentTaskID: parentTask.taskID,
+        targetSessionID: CHILD,
+        expectedVersion: parentTask.version,
+      })
+      const revoked = readWatchDelegationGrantPayload(revokedRaw)
+      expect(revoked?.ok).toBe(true)
+
+      const staleView = readWatchRecoveryPayload(
+        await instance.rpc.call("watchRecovery", {
+          operation: "view",
+          branch: "ordinary",
+          sessionID: PARENT,
+          taskID: childTaskID,
+          mode: "alert",
+          intent: "transfer-only",
+        }),
+      )
+      expect(staleView).toMatchObject({ ok: true, task: null, challenge: null, failure: null })
+      expect(staleView?.review?.goal).toBeNull()
+      expect(staleView?.missingEvidence).toContain("delegated child")
+
+      const stalePrepare = readWatchRecoveryPayload(
+        await instance.rpc.call("watchRecovery", {
+          operation: "prepare",
+          branch: "ordinary",
+          sessionID: PARENT,
+          taskID: childTaskID,
+          expectedVersion: childBefore.version,
+          mode: "alert",
+          intent: "transfer-only",
+        }),
+      )
+      expect(stalePrepare).toMatchObject({
+        ok: false,
+        task: null,
+        challenge: null,
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+      })
+      expect(stalePrepare?.review?.goal).toBeNull()
+
+      // A dummy challenge proves the ordinary refusal does not consume or
+      // mutate anything; it is not a real delegated token.
+      const dummyConfirm = readWatchRecoveryPayload(
+        await instance.rpc.call("watchRecovery", {
+          operation: "confirm",
+          branch: "ordinary",
+          sessionID: PARENT,
+          taskID: childTaskID,
+          expectedVersion: childBefore.version,
+          challenge: "ordinary-delegated-child-dummy-challenge",
+          termsDigest: "ordinary-delegated-child-dummy-digest",
+          mode: "alert",
+          intent: "transfer-only",
+        }),
+      )
+      expect(dummyConfirm).toMatchObject({
+        ok: false,
+        task: null,
+        challenge: null,
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+      })
+      expect(dummyConfirm?.review?.goal).toBeNull()
+      expect(dummyConfirm?.missingEvidence).toContain("delegated child")
+      expect(countRows("watch_recovery_challenges")).toBe(0)
+      expect(countRows("watch_recovery_audit")).toBe(0)
+      expect(countRows("watch_delegated_recovery_challenges")).toBe(0)
+      expect(countRows("watch_delegated_recovery_audit")).toBe(0)
+      expect(show(ledger, childTaskID)).toMatchObject({
+        taskID: childTaskID,
+        version: childBefore.version,
+        generation: childBefore.generation,
+        ownerActivation: childBefore.ownerActivation,
+        watchState: childBefore.watchState,
+        taskState: childBefore.taskState,
+        attemptsUsed: childBefore.attemptsUsed,
+      })
+      expect(instance.host.prompts).toEqual([])
+      expect(instance.host.generations).toEqual([])
+      expect(instance.host.interrupts).toEqual([])
+    } finally {
+      await instance.unload()
+      ledger.close()
+    }
+  })
+
   test("ambiguous branch fields and stale UI confirm are refused before mutation", async () => {
     const state = stateDirectory()
     const instance = await loaded(state)

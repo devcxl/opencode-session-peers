@@ -1021,6 +1021,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     intent: RecoveryIntent,
     deployment: "single-host-same-location" | undefined,
     resultingWatchState: "active" | "paused" | null,
+    delegatedChild: boolean,
   ): RecoveryReviewView => ({
     terms: WATCH_RECOVERY_TERMS,
     branch: "ordinary",
@@ -1029,7 +1030,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     intent,
     resultingWatchState,
     targetSessionID: task.targetSessionID,
-    goal: task.goal,
+    goal: delegatedChild ? null : task.goal,
     mode,
     deployment: deployment ?? null,
     expectedTaskVersion: task.version,
@@ -2824,6 +2825,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         input.intent,
         input.deployment,
         gate.resultingWatchState,
+        facts.delegatedChild,
       )
       const built = taskView(task, read.value.ledger)
       const delegated = delegatedRecoveryRefusal(facts)
@@ -2883,6 +2885,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         input.intent,
         input.deployment,
         gate.resultingWatchState,
+        facts.delegatedChild,
       )
       const delegated = delegatedRecoveryRefusal(facts)
       if (delegated !== null) {
@@ -2994,6 +2997,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         input.intent,
         input.deployment,
         gate.resultingWatchState,
+        facts.delegatedChild,
       )
       const delegated = delegatedRecoveryRefusal(facts)
       if (delegated !== null) {
@@ -3910,7 +3914,7 @@ function protocolNotice(task: WatchTaskView): string {
     `Automatic correction: ${correction.actual}; ${correction.actualReason}${stop}`,
     "Automatic policy: up to three permanent attempts for this task, with a fixed problem window and post-attempt observation; no quota reset.",
     correction.actual === "ready"
-      ? "Each queue still requires every safety and time-policy gate; manual correction, resume and transfer remain unavailable."
+      ? "Each queue still requires every safety and time-policy gate; manual correction and direct/model-facing transfer or resume actions remain unavailable. A human may review a separate controlled recovery path for an eligible alert-mode task; that grants no model authority, and resume/limited recovery still require a verified fresh observation baseline."
       : "The automatic gate is closed, so no queue is sent; this is a verified-runtime/protocol gate, not a missing code path.",
     "The task goal is not repeated in this system notice; read it with",
     `peers({ action: "watch", watch: { operation: "show", taskID: ${JSON.stringify(task.taskID)} } }) when needed.`,

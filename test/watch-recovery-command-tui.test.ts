@@ -18,6 +18,7 @@ import {
 } from "../src/watch/recovery-contract.ts"
 import { WATCH_RECOVERY_TERMS } from "../src/watch/recovery.ts"
 import { watchCapability, watchControls } from "../src/watch/view.ts"
+import { ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING } from "../src/tui/watch-recovery.ts"
 import { fakePort, payload, SELF } from "./tui-watch-fake.ts"
 
 function mockReview(overrides: Partial<RecoveryReviewView> = {}): RecoveryReviewView {
@@ -427,6 +428,8 @@ describe("watch command recovery integration", () => {
     expect(frame).toContain("Child task (main): task_child_88")
     expect(frame).toContain("Parent task: task_parent_99")
     expect(frame).toContain("Goal: Target business task")
+    expect(frame).toContain(ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING)
+    expect(frame.indexOf("target waits and host inbox state")).toBeLessThan(frame.indexOf("Branch:"))
 
     // 2. Prepare with 'y'
     setup.mockInput.pressKey("y")
@@ -453,6 +456,11 @@ describe("watch command recovery integration", () => {
     frame = setup.captureCharFrame().replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ").replace(/\s+/g, " ")
     expect(frame).toContain("recovery confirmation")
     expect(frame).toContain("terms-digest-rebind-9988")
+    expect(frame).toContain(ALERT_TRANSFER_ONLY_WAITS_INBOX_WARNING)
+    expect(frame.indexOf("target waits and host inbox state")).toBeLessThan(
+      frame.indexOf("Challenge prepared for task:"),
+    )
+    expect(frame).not.toContain("nonce-child-rebind-9988")
 
     // Confirm with 'y'
     setup.mockInput.pressKey("y")
@@ -478,6 +486,90 @@ describe("watch command recovery integration", () => {
     expect((confirmCall as unknown as Record<string, unknown>)["taskID"]).toBeUndefined()
 
     expect(fake.toasts.some((t) => t.variant === "success")).toBe(true)
+
+    stop()
+  })
+
+  test("compact terminal shows the alert transfer-only wait/inbox warning in review and confirm", async () => {
+    const recoverySource: WatchRecoverySource = {
+      call: async (req) => {
+        if (req.operation === "prepare") {
+          return mockRecoveryPayload({
+            challenge: {
+              challenge: "nonce-compact-1234",
+              branch: "ordinary",
+              taskID: "task_0001",
+              expectedTaskVersion: 3,
+              expectedParentVersion: null,
+              oldOwnerActivation: "act-old",
+              oldGeneration: 1,
+              newOwnerActivation: "act-new",
+              targetSessionID: SELF,
+              directory: "/work/alpha",
+              peerScope: "project-a",
+              mode: "alert",
+              intent: "transfer-only",
+              deployment: null,
+              parentTaskID: null,
+              childTaskID: null,
+              sourceGrantID: null,
+              sourceGrantVersion: null,
+              children: [],
+              sourceGrants: [],
+              termsDigest: "terms-digest-compact-1234",
+              reviewSummary: WATCH_RECOVERY_TERMS,
+              expiresAt: Date.now() + 60_000,
+            },
+          })
+        }
+        return mockRecoveryPayload()
+      },
+    }
+
+    const fake = fakePort({
+      read: async () => payload({ task: { ...payload().task!, taskID: "task_0001", targetSessionID: SELF } }),
+    })
+
+    const stop = installWatch(fake.port, { recovery: recoverySource })
+    const command = fake.commands.find((c) => c.slash === "peers-watch")
+
+    command?.run("recovery ordinary task_0001")
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(fake.dialogShows()).toBe(1)
+    const setup = await testRender(fake.shown()!, { width: 80, height: 30 })
+    await setup.flush()
+
+    // Review stage: warning is the first visible line, before the terms.
+    setup.mockInput.pressKey("r")
+    await setup.flush()
+    let frame = setup
+      .captureCharFrame()
+      .replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ")
+      .replace(/\s+/g, " ")
+    expect(frame).toContain("Branch: ordinary")
+    expect(frame).toContain("Intent: transfer-only")
+    expect(frame).toContain("target wait")
+    expect(frame).toContain("inbox state")
+    expect(frame).toContain("not proven clear")
+    expect(frame.indexOf("WARNING")).toBeLessThan(frame.indexOf("Branch:"))
+
+    // Confirm stage: the prepared challenge's alert/transfer-only warning stays visible.
+    setup.mockInput.pressKey("y")
+    await setup.flush()
+    await Promise.resolve()
+    await Promise.resolve()
+    frame = setup
+      .captureCharFrame()
+      .replace(/[│─┌┐└┘├┤┬┴┼]+/g, " ")
+      .replace(/\s+/g, " ")
+    expect(frame).toContain("Challenge prepared for task: task_0001")
+    expect(frame).toContain("target wait")
+    expect(frame).toContain("inbox state")
+    expect(frame).toContain("not proven clear")
+    expect(frame.indexOf("WARNING")).toBeLessThan(frame.indexOf("Challenge prepared for task:"))
+    expect(frame).not.toContain("nonce-compact-1234")
 
     stop()
   })

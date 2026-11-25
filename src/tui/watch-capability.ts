@@ -47,13 +47,13 @@ export function capabilityNotes(payload: WatchPayload, compact: boolean): string
     notes.push(`Child-task enrollment: unavailable — ${ensurePeriod(capability.delegationReason)}`)
   }
   if (capability.transfer === "unavailable") {
-    notes.push(`Ownership transfer: unavailable — ${ensurePeriod(capability.transferReason)}`)
+    notes.push(`Direct/model-facing ownership transfer: unavailable — ${ensurePeriod(capability.transferReason)}`)
   }
   if (capability.recovery === "unavailable") {
-    notes.push(`Supervision resume: unavailable — ${ensurePeriod(capability.recoveryReason)}`)
+    notes.push(`Direct/model-facing supervision resume: unavailable — ${ensurePeriod(capability.recoveryReason)}`)
   }
   if (capability.safetyPause === "unavailable") {
-    notes.push(`Safety-pause recovery controls: unavailable — ${ensurePeriod(capability.safetyPauseReason)}`)
+    notes.push(`Automatic safety-pause takeover: unavailable — ${ensurePeriod(capability.safetyPauseReason)}`)
   }
   return notes
 }
