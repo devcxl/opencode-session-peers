@@ -41,7 +41,7 @@ import {
   permissionVersionIssue,
 } from "./permission-read-artifact.ts"
 import type { SafeEvent, SafeSnapshot } from "./permission-read-contract.ts"
-import { foldPermissionEvents } from "./permission-read-facts.ts"
+import { decideLegacyScratchRemoval } from "./permission-read-cleanup.ts"
 import { createPermissionReadRpc, type PermissionReadRpc } from "./permission-read-rpc.ts"
 import {
   classifyPermissionReadExperiment,
@@ -53,6 +53,10 @@ const PLUGIN_DIR = join(import.meta.dir, "permission-read-plugin")
 const BOOT_TIMEOUT_MS = 30_000
 const POLL_MS = 100
 const EVENT_TIMEOUT_MS = 10_000
+/** After the close event, keep draining until this quiet period with no new event. */
+const FINAL_QUIET_MS = 300
+/** Bound the final quiet window so a misbehaving stream cannot hang the runner. */
+const FINAL_MAX_MS = 2_000
 const PERMISSION_ACTION = "watchdog64.permission-read"
 const ASK_RULE: PermissionRule = { action: PERMISSION_ACTION, resource: "*", effect: "ask" }
 
@@ -125,42 +129,90 @@ const string = (value: unknown, label: string): string => {
 }
 
 interface DrainResult {
-  readonly events: readonly SafeEvent[]
+  /** The complete accumulated stream since the snapshot, including this call. */
+  readonly all: readonly SafeEvent[]
   readonly status: string
   readonly failure: unknown
   readonly closeConfirmed: boolean | null
 }
 
+interface QuietDrainResult {
+  readonly all: readonly SafeEvent[]
+  readonly status: string
+  readonly failure: unknown
+  readonly capped: boolean
+  readonly quietMs: number
+}
+
+const TERMINAL_BAD_STATUS = new Set(["ended", "overflow", "error", "aborted", "timed-out"])
+
 async function drainUntil(
   rpc: PermissionReadRpc,
   handleID: string,
-  match: (events: readonly SafeEvent[], status: string) => boolean,
+  observed: SafeEvent[],
+  match: (events: readonly SafeEvent[]) => boolean,
   timeoutMs: number,
 ): Promise<DrainResult> {
   const deadline = Date.now() + timeoutMs
-  const events: SafeEvent[] = []
   let status = "watching"
   let failure: unknown = null
   let closeConfirmed: boolean | null = null
   for (;;) {
     const drained = record(await rpc.call("drain", { handleID }), "drain")
     if (drained["ok"] !== true) throw new Error(`drain failed: ${String(drained["reason"] ?? "unknown")}`)
-    if (Array.isArray(drained["events"])) events.push(...(drained["events"] as SafeEvent[]))
+    if (Array.isArray(drained["events"])) observed.push(...(drained["events"] as SafeEvent[]))
     status = string(drained["status"], "drain.status")
     failure = drained["failure"] ?? null
     closeConfirmed =
       typeof drained["closeConfirmed"] === "boolean" ? drained["closeConfirmed"] : null
-    if (match(events, status)) return { events, status, failure, closeConfirmed }
-    if (
-      status === "ended" ||
-      status === "overflow" ||
-      status === "error" ||
-      status === "aborted" ||
-      status === "timed-out"
-    ) {
-      return { events, status, failure, closeConfirmed }
+    if (match(observed)) return { all: observed, status, failure, closeConfirmed }
+    if (TERMINAL_BAD_STATUS.has(status)) {
+      return { all: observed, status, failure, closeConfirmed }
     }
-    if (Date.now() >= deadline) return { events, status: "timed-out", failure, closeConfirmed }
+    if (Date.now() >= deadline) return { all: observed, status: "timed-out", failure, closeConfirmed }
+    await sleep(POLL_MS)
+  }
+}
+
+/**
+ * Drain until the stream has produced no new event for `quietMs`, or the
+ * bounded window expires. Status `watching` is normal here: the handle is still
+ * open and is closed immediately afterwards. Any other status is returned for
+ * the caller to treat as red.
+ */
+async function drainQuietWindow(
+  rpc: PermissionReadRpc,
+  handleID: string,
+  observed: SafeEvent[],
+  quietMs: number,
+  maxMs: number,
+): Promise<QuietDrainResult> {
+  const started = Date.now()
+  const deadline = started + maxMs
+  let lastEventAt = started
+  let status = "watching"
+  let failure: unknown = null
+  for (;;) {
+    const drained = record(await rpc.call("drain", { handleID }), "drain-final")
+    if (drained["ok"] !== true) throw new Error(`final drain failed: ${String(drained["reason"] ?? "unknown")}`)
+    if (Array.isArray(drained["events"])) {
+      const batch = drained["events"] as SafeEvent[]
+      if (batch.length > 0) {
+        observed.push(...batch)
+        lastEventAt = Date.now()
+      }
+    }
+    status = string(drained["status"], "drain-final.status")
+    failure = drained["failure"] ?? null
+    if (status !== "watching") {
+      return { all: observed, status, failure, capped: false, quietMs: Date.now() - lastEventAt }
+    }
+    if (Date.now() >= deadline) {
+      return { all: observed, status, failure, capped: true, quietMs: Date.now() - lastEventAt }
+    }
+    if (Date.now() - lastEventAt >= quietMs) {
+      return { all: observed, status, failure, capped: false, quietMs: Date.now() - lastEventAt }
+    }
     await sleep(POLL_MS)
   }
 }
@@ -273,6 +325,14 @@ let pendingSnapshot: SafeSnapshot | null = null
 let finalSnapshot: SafeSnapshot | null = null
 let openEvent: SafeEvent | null = null
 let closeEvent: SafeEvent | null = null
+let observedEvents: SafeEvent[] = []
+let openDrainStatus: string | null = null
+let closeDrainStatus: string | null = null
+let finalDrainStatus: string | null = null
+let finalDrainCapped = false
+let finalDrainQuietMs = 0
+let legacyStartAttempted = false
+let legacyStopError: string | null = null
 let streamBadStatus: W8ExperimentFacts["streamStatus"] | null = null
 let streamStatus: W8ExperimentFacts["streamStatus"] = "timed-out"
 let scenarioError: string | null = null
@@ -369,14 +429,16 @@ try {
   const openDrain = await drainUntil(
     rpc,
     handleID,
+    observedEvents,
     (events) => openEventOf(events, initial.permission.cursor, session.id) !== null,
     EVENT_TIMEOUT_MS,
   )
+  openDrainStatus = openDrain.status
   if (openDrain.status !== "watching" && openDrain.status !== "closed") {
     streamBadStatus = openDrain.status as W8ExperimentFacts["streamStatus"]
     streamStatus = streamBadStatus
   }
-  openEvent = openEventOf(openDrain.events, initial.permission.cursor, session.id)
+  openEvent = openEventOf(observedEvents, initial.permission.cursor, session.id)
   checks.add("open.event", openEvent !== null, openEvent)
   if (openEvent === null) throw new Error("the real open journal event did not arrive")
   const open = openEvent
@@ -396,7 +458,8 @@ try {
     )
     checks.add(
       "pending.cursor",
-      open.kind === "journal" ? pendingSnapshot.permission.cursor > open.ordinal : false,
+      open.kind === "journal" ? pendingSnapshot.permission.cursor === open.ordinal + 1 : false,
+      pendingSnapshot.permission.cursor,
     )
   } else {
     checks.add("pending.state", false, pendingSnapshot)
@@ -421,17 +484,36 @@ try {
     const closeDrain = await drainUntil(
       rpc,
       handleID,
+      observedEvents,
       (events) => closeEventOf(events, open.ordinal + 1, session.id, open.waitKey) !== null,
       EVENT_TIMEOUT_MS,
     )
+    closeDrainStatus = closeDrain.status
     if (closeDrain.status !== "watching" && closeDrain.status !== "closed") {
       streamBadStatus = closeDrain.status as W8ExperimentFacts["streamStatus"]
       streamStatus = streamBadStatus
     }
-    closeEvent = closeEventOf(closeDrain.events, open.ordinal + 1, session.id, open.waitKey)
+    closeEvent = closeEventOf(observedEvents, open.ordinal + 1, session.id, open.waitKey)
   }
   checks.add("close.event", closeEvent !== null, closeEvent)
   if (closeEvent === null) throw new Error("the real close journal event did not arrive")
+
+  // Last bounded drain before closing the handle: any event that arrived after
+  // the close event is kept, not silently dropped. A non-watching status or a
+  // window that kept producing events is red.
+  const finalDrain = await drainQuietWindow(rpc, handleID, observedEvents, FINAL_QUIET_MS, FINAL_MAX_MS)
+  finalDrainStatus = finalDrain.status
+  finalDrainCapped = finalDrain.capped
+  finalDrainQuietMs = finalDrain.quietMs
+  checks.add("events.finalDrainStatus", finalDrain.status === "watching", finalDrain.status)
+  checks.add("events.finalDrainQuiet", !finalDrain.capped, {
+    capped: finalDrain.capped,
+    quietMs: finalDrain.quietMs,
+  })
+  if (finalDrain.status !== "watching") {
+    streamBadStatus = finalDrain.status as W8ExperimentFacts["streamStatus"]
+    streamStatus = streamBadStatus
+  }
 
   const final = record(await rpc.call("open", { sessionID: session.id }), "open-final")
   if (final["ok"] !== true) throw new Error(`final snapshot open was blocked: ${String(final["blocked"] ?? "unknown")}`)
@@ -466,10 +548,9 @@ try {
     requestedSessionID: session.id,
     locationDirectory: layout.projectA,
     initialSnapshot,
-    openEvent,
     pendingSnapshot,
-    closeEvent,
     finalSnapshot,
+    events: observedEvents,
     streamStatus,
     failure: null,
   }
@@ -478,6 +559,18 @@ try {
     verdict: result.verdict,
     reason: result.reason,
   })
+  checks.add("events.observedCount", observedEvents.length === 2, {
+    count: observedEvents.length,
+    kinds: observedEvents.map((event) => (event.kind === "journal" ? `${event.op}:${event.ordinal}` : event.kind)),
+  })
+  checks.equal("fold.verdict", result.fold?.verdict ?? null, "unknown")
+  checks.equal("fold.issues", result.fold?.issues ?? null, [])
+  checks.equal("fold.openKeys", result.fold?.openKeys ?? null, [])
+  checks.equal(
+    "fold.nextOrdinal",
+    result.fold?.nextOrdinal ?? null,
+    finalSnapshot !== null && finalSnapshot.kind === "available" ? finalSnapshot.permission.cursor : null,
+  )
   checks.equal("recordedOnly", result.recordedOnly, true)
   checks.equal("claimsClear", result.claimsClear, false)
 
@@ -540,6 +633,7 @@ if (sessionID !== null) {
 // Optional old-artifact negative: the frozen lifecycle .1 does not expose the
 // API. If it cannot load, report blocked and do not downgrade the main result.
 let legacyScratchRoot: string | null = null
+let legacyScratchDecision: ReturnType<typeof decideLegacyScratchRemoval> | null = null
 if (!blockedSetup) {
   try {
     legacyScratchRoot = mkdtempSync(join(ensureScratchRoot(), "watchdog-64-permission-read-legacy-"))
@@ -548,6 +642,7 @@ if (!blockedSetup) {
     mkdirSync(join(legacyLayout.root, "tmp"), { recursive: true, mode: 0o700 })
     prepareScratch(legacyLayout, { plugins: [{ package: PLUGIN_DIR, options: {} }] })
     const legacyPassword = `watch64-${randomUUID()}`
+    legacyStartAttempted = true
     legacyInstance = await startInstance({
       layout: legacyLayout,
       password: legacyPassword,
@@ -585,21 +680,10 @@ if (!blockedSetup) {
     if (legacyInstance !== undefined) {
       try {
         await stopOrThrow(ledger, legacyInstance, "legacy")
-        checks.add("negative.legacyStopped", true)
       } catch (error) {
-        checks.add(
-          "negative.legacyStopped",
-          false,
-          error instanceof Error ? error.message : String(error),
-        )
+        legacyStopError = error instanceof Error ? error.message : String(error)
       }
       legacyInstance = undefined
-    }
-    // Keep the legacy scratch only when it unexpectedly exposed the capability:
-    // that would need a closer look. A blocked/unsupported run leaves no evidence.
-    if (legacyScratchRoot !== null && negativeLegacy?.["status"] !== "unexpected-capability") {
-      rmSync(legacyScratchRoot, { recursive: true, force: true })
-      legacyScratchRoot = null
     }
   }
 }
@@ -610,6 +694,48 @@ const finalCleanupRetry = await ledger.stopUnconfirmed()
 checks.add("isolation.finalCleanup", finalCleanupRetry.confirmed, {
   unconfirmed: ledger.unconfirmed.map((entry) => entry.phase),
 })
+
+// The legacy scratch is evidence. Remove it only after both the process is gone
+// and its port is closed, as observed after the final retry. An unconfirmed or
+// unexpected run keeps the tree and reports why.
+{
+  const legacyRecord = ledger.records.find((entry) => entry.phase === "legacy")
+  const legacyProcessStopped =
+    legacyRecord === undefined ? !legacyStartAttempted : legacyRecord.last?.stopped === true
+  const legacyPortClosed =
+    legacyRecord === undefined ? !legacyStartAttempted : legacyRecord.last?.portClosed === true
+  legacyScratchDecision = decideLegacyScratchRemoval({
+    hasScratch: legacyScratchRoot !== null,
+    unexpectedCapability: negativeLegacy?.["status"] === "unexpected-capability",
+    processStopped: legacyProcessStopped,
+    portClosed: legacyPortClosed,
+  })
+  // "Removed" is true only when the tree is gone (or there was none). Retaining
+  // a tree for an unexpected capability is reported by the negative check, not
+  // by passing this cleanup check.
+  checks.add(
+    "isolation.legacyScratchRemoved",
+    legacyScratchDecision.remove || legacyScratchDecision.reason === "no-scratch",
+    legacyScratchDecision,
+  )
+  if (!blockedSetup) {
+    const legacyStopConfirmed =
+      legacyRecord === undefined
+        ? !legacyStartAttempted
+        : legacyRecord.state === "stopped" &&
+          legacyRecord.last?.stopped === true &&
+          legacyRecord.last?.portClosed === true
+    checks.add("negative.legacyStopped", legacyStopConfirmed, {
+      attempts: legacyRecord?.attempts ?? 0,
+      initialError: legacyStopError,
+      last: legacyRecord?.last ?? null,
+    })
+  }
+  if (legacyScratchDecision.remove && legacyScratchRoot !== null) {
+    rmSync(legacyScratchRoot, { recursive: true, force: true })
+    legacyScratchRoot = null
+  }
+}
 
 const serverRecords = ledger.records.map((entry) => ({
   phase: entry.phase,
@@ -649,10 +775,9 @@ const finalFacts: W8ExperimentFacts = {
   requestedSessionID: sessionID ?? "",
   locationDirectory: layout.projectA,
   initialSnapshot,
-  openEvent,
   pendingSnapshot,
-  closeEvent,
   finalSnapshot,
+  events: observedEvents,
   streamStatus,
   failure: blockedSetup ? null : scenarioError,
 }
@@ -696,6 +821,10 @@ const report = {
     liveServiceUntouched: liveUntouched,
     serviceJsonState: liveBefore.digest === MISSING ? "missing" : "present",
     servers: serverRecords,
+    legacyScratch: {
+      decision: legacyScratchDecision,
+      retainedPath: legacyScratchRoot,
+    },
   },
   resources: {
     scratchRoot,
@@ -717,10 +846,24 @@ const report = {
     finalSnapshot,
     handleLimit,
     reply: replyFacts,
-    fold:
-      initialSnapshot !== null && openEvent !== null && closeEvent !== null
-        ? foldPermissionEvents({ snapshot: initialSnapshot, events: [openEvent, closeEvent], stream: "closed" })
-        : null,
+    observationWindow: {
+      fromCursor:
+        initialSnapshot !== null && initialSnapshot.kind === "available"
+          ? initialSnapshot.permission.cursor
+          : null,
+      openDrainStatus,
+      closeDrainStatus,
+      finalDrainStatus,
+      finalDrainCapped,
+      finalDrainQuietMs,
+      finalDrainQuietBudgetMs: FINAL_QUIET_MS,
+      finalDrainMaxMs: FINAL_MAX_MS,
+      eventCount: observedEvents.length,
+      closedStatus: streamStatus,
+      note: "every event drained from the snapshot through the final quiet window before close; no claim after close or across processes",
+    },
+    events: observedEvents,
+    fold: finalResult.fold,
     journal: journalFacts,
     negativeLegacy,
     streamStatus,

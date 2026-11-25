@@ -1377,10 +1377,17 @@ request.
 
 ### Result
 
-Report: `/tmp/opencode/opencode/watch64-W8-permission-read-report.bf7426.json`
-— `ok=true`, exit 0, **50 checks / 0 failed**, verdict
+Report: `/tmp/opencode/opencode/watch64-W8-permission-read-report.a44122.json`
+— `ok=true`, exit 0, **58 checks / 0 failed**, verdict
 `verified-recorded-permission-metadata`, `green=true`, `recordedOnly=true`,
 `claimsClear=false`.
+
+The earlier report `bf7426` did observe the selected open/close events and the
+three snapshots, but its fold was rebuilt from those two selected events. It did
+not prove that no other stream events had been drained and discarded. The run
+below records every drained event and folds that complete array; an extra
+malformed, duplicate, barrier, gap, wrong-incarnation or extra valid event makes
+it red. `bf7426` is retained as history, not as the complete-sequence evidence.
 
 - Initial snapshot for a new idle Session at the requested directory:
   `state="unknown"`, `open=[]`, `cursor=1`,
@@ -1389,17 +1396,28 @@ Report: `/tmp/opencode/opencode/watch64-W8-permission-read-report.bf7426.json`
 - With an `ask` rule in the Session, the public permission API created a real
   pending request (`effect="ask"`), and the host list showed the same request
   pending.
-- The real observation stream delivered `open` ordinal 1 with the same Session,
-  boot and incarnation as the snapshot, wait key
-  `2b1fb5e9a2154b1481e78d63f29afefa`. A second fresh snapshot was
+- The complete drained event array contains exactly two events. The first is
+  `open` ordinal 1, wait key `ffa40f696c004d87bd51ae11b80feb33`; the second is
+  `close` ordinal 2 with the same wait key. Both name the initial Session,
+  boot `7da8e000-2ebf-4a45-a02e-f57570b0024a` and incarnation
+  `129b709b-9341-4723-8857-44e6ef7807cd`. A second fresh snapshot was
   `state="pending"` with that same wait key and `cursor=2`.
 - A third concurrent `open` was blocked as `too-many-handles`; the second handle
   then closed with `closed=true` and `closeConfirmed=true`.
-- A public `reject` cleared the request from the host list. The same stream
-  delivered the strict next event, `close` ordinal 2, with the same wait key;
-  the final fresh snapshot was `state="unknown"`, `open=[]`, `cursor=3`.
-  The fold reports `openKeys=[]`, `closedKeys=[<that key>]`,
+- A public `reject` cleared the request from the host list. The final fresh
+  snapshot was `state="unknown"`, `open=[]`, `cursor=3`. The fold over the full
+  drained array reports `openKeys=[]`, `closedKeys=[<that key>]`,
   `nextOrdinal=3`, `issues=[]`, `state="unknown"`, `claimsClear=false`.
+- The observation window is recorded explicitly: open drain, close drain and
+  the final quiet drain all reported `watching`; the final quiet window ended
+  after 315 ms with no new event (300 ms quiet budget, 2000 ms cap), the event
+  count was 2, and the handle closed with status `closed`. This covers the
+  snapshot through the final quiet drain **before close**; it is not a claim
+  about events after close or in another process.
+- Pending and final snapshots share the initial boot and incarnation; only the
+  revision may change under the protocol. The pending cursor is exactly
+  `open.ordinal + 1` and the final cursor exactly equals the fold's
+  `nextOrdinal`, binding the sequence to that one boot/incarnation.
 - After the server stopped, the actual scratch database showed exactly two
   journal rows (`open` ordinal 1, `close` ordinal 2) with equal wait key and
   owner. The journal table columns are exactly `session_id`, `ordinal`, `op`,
@@ -1411,15 +1429,23 @@ Report: `/tmp/opencode/opencode/watch64-W8-permission-read-report.bf7426.json`
 
 ### Isolation
 
-The candidate (pid 2050226, port 34969) and the frozen negative (pid 2050258,
-port 45013) both stopped after SIGTERM with their ports closed. No stub was
+The candidate (pid 2058711, port 36257) and the frozen negative (pid 2058749,
+port 46703) both stopped after SIGTERM with their ports closed. No stub was
 started. The live service digest stayed
 `de70de84742f9f7b5a82a6299ace0377` before and after; both artifact SHA-256
 values were unchanged. The successful run removed its scratch tree.
 
-An earlier attempt was not green: the runner had started the frozen negative but
-did not stop it, so `isolation.stop.legacy` failed. That attempt is not used as
-evidence; the final run above stops both servers in `finally`.
+The legacy scratch is evidence: it was removed only after the final cleanup
+retry confirmed the process stopped **and** the port closed
+(`stopped-and-port-closed`). The stop log shows one attempt, no initial error,
+and both `stopped=true` and `portClosed=true`. An unconfirmed stop retains the
+tree and reports `process-not-stopped-retained` or `port-open-retained`; an
+unexpected capability retains it for inspection. Synthetic tests pin all four
+branches.
+
+An even earlier attempt was not green: the runner had started the frozen
+negative but did not stop it, so `isolation.stop.legacy` failed. That attempt is
+not used as evidence; the final runs stop both servers in `finally`.
 
 ### Scope
 
