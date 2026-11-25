@@ -1514,6 +1514,15 @@ Report: `/tmp/opencode/opencode/watch64-W9-guarded-admission-report.eeb3e5.json`
 `claimsWholeHostClear=false`, `participatingScope="permission-only"`,
 `formWaitCoverage="observed-uncovered"`.
 
+`eeb3e5` is the final real measurement from before the offline response-binding
+and confirmed-count classifier refinement. Its original session IDs and exact
+capabilities match the measured implementation; the reviewed real measurements
+are the earlier `06a109` and this `eeb3e5`. The old report is retained. This
+offline refinement did not start a host or produce a new host report; the
+current code's manifest field is `guardedResearchAdmissionsConfirmed` (confirmed
+admitted responses only), while `eeb3e5` used the earlier
+`guardedResearchAdmissions` field with the same observed value 2.
+
 - `hello` reported `seamAvailable=true` with the exact capability
   `{version:1, scope:"permission-only",
   assumption:"participating-writers-assumption", productionEligible:false,
@@ -1573,10 +1582,14 @@ Report: `/tmp/opencode/opencode/watch64-W9-guarded-admission-report.eeb3e5.json`
 The report manifest distinguishes the public prompt path from research
 admission: `publicSessionPromptCalls=0` and
 `promptAdmission="no-public-session-prompt"`, while
-`guardedResearchAdmissions=2` with kind
+`guardedResearchAdmissions=2` in `eeb3e5` (the current code names the
+confirmed-only count `guardedResearchAdmissionsConfirmed`) with kind
 `research-only-user-inbox-queue` (the research admission and the form-wait
-admission). It is not described as "no admission". Both admissions carry
-`productionEligible=false`.
+admission). It is not described as "no admission". The count is only the number
+of successfully decoded `admitted` responses with the exact capability and
+session binding, not the total number of admission attempts; unknown/error
+responses are not evidence of either admission or refusal. Both observed
+admissions carry `productionEligible=false`.
 
 Isolation: candidate PID 2175788 / port 39911 and previous PID 2175816 / port
 39259 both stopped after SIGTERM with their ports closed. The live

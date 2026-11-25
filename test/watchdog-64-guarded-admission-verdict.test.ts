@@ -22,6 +22,7 @@ import {
 } from "../scripts/research/watchdog-64/guarded-admission-contract.ts"
 import {
   classifyGuardedAdmission,
+  confirmedGuardedAdmissions,
   type GuardedDbFacts,
   type W9ExperimentFacts,
 } from "../scripts/research/watchdog-64/guarded-admission-verdict.ts"
@@ -271,6 +272,83 @@ describe("the W9 verdict", () => {
     ]) {
       expect(classifyGuardedAdmission(variant).green).toBe(false)
     }
+  })
+
+  test("named response fields are paired by session ID, not by object identity", () => {
+    const formRead = read({ sessionID: FORM })
+    const shared = facts({
+      initialRead: formRead,
+      form: { ...facts().form, read: formRead },
+    })
+    expect(classifyGuardedAdmission(shared).green).toBe(false)
+
+    const wrongFormRead = facts({
+      form: { ...facts().form, read: read({ sessionID: SESSION }) },
+    })
+    const result = classifyGuardedAdmission(wrongFormRead)
+    expect(result.green).toBe(false)
+    expect(result.formWaitCoverage).toBe("not-observed")
+
+    const wrongFormGuard = facts({
+      form: { ...facts().form, read: read({ sessionID: FORM, status: "unknown", guard: "missing" }) },
+    })
+    const guardResult = classifyGuardedAdmission(wrongFormGuard)
+    expect(guardResult.green).toBe(false)
+    expect(guardResult.formWaitCoverage).toBe("not-observed")
+  })
+
+  test("confirmed admission counts only admitted, bound, capability-valid responses", () => {
+    expect(confirmedGuardedAdmissions(facts())).toBe(2)
+    expect(
+      confirmedGuardedAdmissions(
+        facts({
+          admission: { ...facts().admission, result: null },
+          form: { ...facts().form, admission: null },
+        }),
+      ),
+    ).toBe(0)
+    expect(
+      confirmedGuardedAdmissions(
+        facts({
+          form: {
+            ...facts().form,
+            admission: admit({ sessionID: FORM, status: "unknown", reason: "unknown" }),
+          },
+        }),
+      ),
+    ).toBe(1)
+    expect(
+      confirmedGuardedAdmissions(
+        facts({
+          admission: {
+            ...facts().admission,
+            result: admit({ status: "blocked", reason: "permission-pending" }),
+          },
+        }),
+      ),
+    ).toBe(1)
+    expect(
+      confirmedGuardedAdmissions(
+        facts({
+          form: {
+            ...facts().form,
+            admission: admit({ sessionID: SESSION, inboxID: "msg_form_w9" }),
+          },
+        }),
+      ),
+    ).toBe(1)
+    expect(
+      confirmedGuardedAdmissions(
+        facts({
+          admission: {
+            ...facts().admission,
+            result: admit({
+              capability: { ...CAPABILITY, productionEligible: true } as unknown as GuardCapability,
+            }),
+          },
+        }),
+      ),
+    ).toBe(1)
   })
 
   test("the form wait is only observed-uncovered when real guarded admission is admitted but the form remains pending", () => {

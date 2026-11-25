@@ -51,6 +51,7 @@ import { createGuardedAdmissionRpc, type GuardedAdmissionRpc } from "./guarded-a
 import { inspectGuardedDb } from "./guarded-admission-db.ts"
 import {
   classifyGuardedAdmission,
+  confirmedGuardedAdmissions,
   type GuardedDbFacts,
   type W9ExperimentFacts,
   type W9Result,
@@ -829,8 +830,9 @@ const report = {
     productionTuple: false,
     promptAdmission: "no-public-session-prompt",
     publicSessionPromptCalls: 0,
-    guardedResearchAdmissions:
-      (admissionResult?.status === "admitted" ? 1 : 0) + (formAdmission?.status === "admitted" ? 1 : 0),
+    guardedResearchAdmissionsConfirmed: confirmedGuardedAdmissions(facts),
+    guardedResearchAdmissionCountKind:
+      "confirmed admitted response records only; not the total attempt count",
     guardedResearchAdmissionKind: "research-only-user-inbox-queue",
     modelRequestMeasured: false,
     externalModelEndpointMeasured: false,

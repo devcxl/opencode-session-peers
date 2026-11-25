@@ -140,8 +140,43 @@ const formObserved = (facts: W9ExperimentFacts): boolean => {
     typeof admission.inboxID === "string" &&
     admission.inboxID.length > 0 &&
     facts.form.publicInbox === 1 &&
-    readIs(facts.form.read, { permission: "none", inbox: 0, markers: 0 })
+    facts.form.read !== null &&
+    facts.form.read.sessionID === facts.form.sessionID &&
+    readIs(facts.form.read, {
+      status: "ok",
+      guard: "valid",
+      permission: "none",
+      inbox: 0,
+      markers: 0,
+    })
   )
+}
+
+/**
+ * Count only successfully decoded, capability-valid `admitted` responses. An
+ * unknown/error/blocked attempt is not evidence of either admission or refusal.
+ * This is not the total number of admission attempts.
+ */
+export function confirmedGuardedAdmissions(facts: W9ExperimentFacts): number {
+  const research = facts.researchSessionID
+  const form = facts.form.sessionID
+  const main =
+    research !== null &&
+    facts.admission.result !== null &&
+    facts.admission.result.status === "admitted" &&
+    facts.admission.result.sessionID === research &&
+    capabilityOk(facts.admission.result.capability)
+      ? 1
+      : 0
+  const formAdmission =
+    form !== null &&
+    facts.form.admission !== null &&
+    facts.form.admission.status === "admitted" &&
+    facts.form.admission.sessionID === form &&
+    capabilityOk(facts.form.admission.capability)
+      ? 1
+      : 0
+  return main + formAdmission
 }
 
 const failed = (facts: W9ExperimentFacts, reason: string): W9Result =>
@@ -204,31 +239,35 @@ function bindingIssue(facts: W9ExperimentFacts): string | null {
   if (facts.publicDirectory !== facts.expectedDirectory) {
     return "the research session is not at the requested location"
   }
-  const responses: ReadonlyArray<{ readonly sessionID: string; readonly capability: GuardCapability | null }> = [
-    ...(facts.initialRead === null ? [] : [facts.initialRead]),
-    ...(facts.foreign.read === null ? [] : [facts.foreign.read]),
-    ...(facts.foreign.admit === null ? [] : [facts.foreign.admit]),
-    ...(facts.pendingOne.read === null ? [] : [facts.pendingOne.read]),
-    ...(facts.pendingOne.admit === null ? [] : [facts.pendingOne.admit]),
-    ...(facts.pendingOne.afterReject === null ? [] : [facts.pendingOne.afterReject]),
-    ...(facts.admission.read === null ? [] : [facts.admission.read]),
-    ...(facts.admission.result === null ? [] : [facts.admission.result]),
-    ...(facts.pendingTwo.read === null ? [] : [facts.pendingTwo.read]),
-    ...(facts.pendingTwo.promote === null ? [] : [facts.pendingTwo.promote]),
-    ...(facts.delivery.read === null ? [] : [facts.delivery.read]),
-    ...(facts.delivery.result === null ? [] : [facts.delivery.result]),
-    ...(facts.form.read === null ? [] : [facts.form.read]),
-    ...(facts.form.admission === null ? [] : [facts.form.admission]),
+
+  const entries: ReadonlyArray<{
+    readonly name: string
+    readonly response: { readonly sessionID: string; readonly capability: GuardCapability | null } | null
+    readonly expectedSessionID: string
+  }> = [
+    { name: "initialRead", response: facts.initialRead, expectedSessionID: research },
+    { name: "foreign.read", response: facts.foreign.read, expectedSessionID: foreign },
+    { name: "foreign.admit", response: facts.foreign.admit, expectedSessionID: foreign },
+    { name: "pendingOne.read", response: facts.pendingOne.read, expectedSessionID: research },
+    { name: "pendingOne.admit", response: facts.pendingOne.admit, expectedSessionID: research },
+    { name: "pendingOne.afterReject", response: facts.pendingOne.afterReject, expectedSessionID: research },
+    { name: "admission.read", response: facts.admission.read, expectedSessionID: research },
+    { name: "admission.result", response: facts.admission.result, expectedSessionID: research },
+    { name: "pendingTwo.read", response: facts.pendingTwo.read, expectedSessionID: research },
+    { name: "pendingTwo.promote", response: facts.pendingTwo.promote, expectedSessionID: research },
+    { name: "delivery.read", response: facts.delivery.read, expectedSessionID: research },
+    { name: "delivery.result", response: facts.delivery.result, expectedSessionID: research },
+    { name: "form.read", response: facts.form.read, expectedSessionID: form },
+    { name: "form.admission", response: facts.form.admission, expectedSessionID: form },
   ]
-  for (const response of responses) {
-    if (!capabilityOk(response.capability)) return "a response carries a wrong or missing capability"
-    const expected =
-      response === facts.foreign.read || response === facts.foreign.admit
-        ? foreign
-        : response === facts.form.read || response === facts.form.admission
-          ? form
-          : research
-    if (response.sessionID !== expected) return "a response is bound to the wrong session"
+  for (const entry of entries) {
+    if (entry.response === null) continue
+    if (!capabilityOk(entry.response.capability)) {
+      return `${entry.name} carries a wrong or missing capability`
+    }
+    if (entry.response.sessionID !== entry.expectedSessionID) {
+      return `${entry.name} is bound to the wrong session`
+    }
   }
   if (!capabilityOk(facts.capability)) return "hello has a wrong or missing capability"
   if (!capabilityOk(facts.createdCapability)) return "create has a wrong or missing capability"
