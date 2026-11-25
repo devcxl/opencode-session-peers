@@ -390,7 +390,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
               reference: id,
               startedAt: form.at,
               deadline: null,
-              status: event.type === "form.cancelled" ? "cleared" : "cleared",
+              status: "cleared",
               clearEvidence: event.type === "form.cancelled" ? "form cancelled" : "form replied",
               denyEvidence: null,
             })
@@ -723,7 +723,7 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
       if ((wait.status === "active" && now >= overdueAt) || wait.status === "overdue") {
         upsert(
           task.taskID,
-          wait.source === "permission" ? "wait-overdue" : "wait-overdue",
+          "wait-overdue",
           waitAlertDedupe(wait),
           "A normal wait is overdue; the initiator is notified, not the executing session.",
           `A ${wait.source} wait has passed its expected window. Do not answer it on the target's behalf.`,
