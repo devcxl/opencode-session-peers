@@ -366,7 +366,7 @@ describe("watch command recovery integration", () => {
               targetSessionID: SELF,
               goal: "Target goal",
               mode: "limited-correction",
-              watchState: "active",
+              watchState: "paused",
               taskState: "in-progress",
               version: 3,
               generation: 2,
@@ -375,8 +375,8 @@ describe("watch command recovery integration", () => {
               attempts: { used: 0, limit: 3 },
               correction: {
                 authorization: { mode: "limited-correction", state: "granted", deployment: "single-host-same-location", version: 1, reviewSummary: null, grantedAt: 2000 },
-                actual: "ready",
-                actualReason: "ready",
+                actual: "unavailable",
+                actualReason: "the watch is paused",
                 attempts: { used: 0, limit: 3 },
                 executionPolicy: "bounded-three-attempt",
                 policy: { observationMs: 300000, windowMs: 1200000, windowStartedAt: null, windowEndsAt: null, nextAttemptAt: null },
@@ -384,12 +384,14 @@ describe("watch command recovery integration", () => {
                 pending: null,
                 last: null,
                 history: [],
-                stop: null,
-                gates: [],
+                stop: { reason: "task-paused", missingEvidence: "the watch is paused" },
+                gates: [
+                  { gate: "task-active", ok: false, reason: "requires an active watch", observed: "paused", required: "an active watch" },
+                ],
                 businessCompleted: false,
                 controls: { grant: { enabled: true, reason: null }, downgrade: { enabled: false, reason: null } },
               },
-              pause: null,
+              pause: { kind: "manual", reason: "paused by the user; business execution is untouched" },
               lastReport: null,
               createdAt: 1000,
               updatedAt: 2000,
@@ -493,7 +495,10 @@ describe("watch command recovery integration", () => {
     })
     expect((confirmCall as unknown as Record<string, unknown>)["taskID"]).toBeUndefined()
 
-    expect(fake.toasts.some((t) => t.variant === "success")).toBe(true)
+    const success = fake.toasts.find((t) => t.variant === "success")
+    expect(success).toBeDefined()
+    expect(success?.message).toContain("watch remains paused")
+    expect(success?.message).not.toContain("watch remains active")
 
     stop()
   })
