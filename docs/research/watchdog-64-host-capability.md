@@ -8,7 +8,10 @@ persistence change is included. The read-only host observation probe now passes
 isolated `core` and `journal` runs against the frozen candidate artifact (see
 “Final probe evidence”). This is probe evidence for the covered scenarios only,
 not a full #64 recovery claim or tuple support. The W7 candidate is the lifecycle
-artifact; the existing production location tuple was not tested by it.
+artifact; the existing production location tuple was not tested by it. A separate
+W8 experiment against the `.3` permission-observation candidate passed for
+recorded open/close metadata only; it is not a production tuple and does not fix
+W6/W7 (see “W8 recorded-permission metadata experiment”).
 
 ## Decision
 
@@ -1330,6 +1333,104 @@ so they cannot be cited as a measured grant comparison; its before/after
 pending-permission samples and host turn/receipt/recovery facts remain valid.
 `e3a629.json` corrected unknown/grant but did not yet require a quiesced stop
 or use the one-hour cooldown. The final measured run is `15a8c4.json` above.
+
+## W8 recorded-permission metadata experiment (.3 candidate)
+
+Status: an independent, opt-in W8 run against a separate `.3` permission
+observation candidate passed for the **recorded** open/close metadata only. It
+does not replace the W1–W7 artifact pin, add a production tuple or whitelist,
+fix W6/W7, prove cross-process wake, or establish a clear/trusted recovery
+baseline.
+
+Candidate and frozen artifacts (checked before and after; both unchanged):
+
+- candidate:
+  `.host-source-permission-w5/packages/cli/dist-watchdog-lifecycle-permission-v3-w5/cli-linux-x64/bin/opencode`
+  (absolute under the `watchdog-64-host-verification` worktree)
+- version: `opencode v2.3.0-watchdog-lifecycle-permission.3`
+- channel: `watchdog-lifecycle-permission3`
+  (database filename `opencode-watchdog-lifecycle-permission3.db`)
+- SHA-256:
+  `d32a1fd3f4958e164fdc2d7038b074c0f07482fc01108f2f378d7f0aefd85cb4`
+- frozen lifecycle negative:
+  `.host-source/packages/cli/dist-watchdog-lifecycle-cf75a9a/cli-linux-x64/bin/opencode`,
+  `opencode v2.3.0-watchdog-lifecycle.1`,
+  SHA-256 `2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`
+
+Each run uses a completely fresh scratch root with fresh HOME, TMPDIR and all four
+XDG directories, the new channel database (never the `.1`/`.2` scratch), a
+random loopback port and a random throwaway password. The runner checks the
+candidate path/SHA-256/`--version`, the frozen path/SHA-256, and the live
+`service.json` digest. It starts no stub and reads no credentials.
+
+```sh
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 \
+  bun scripts/research/watchdog-64/permission-read-runner.ts
+```
+
+The experiment uses only the actual candidate `ctx.session.observePermissions`
+through the private research RPC
+`session-peers.watchdog-64.permission-read.v1` (`hello`, `open`, `drain`,
+`close`) and the real public session/permission HTTP API. It never prompts,
+generates, interrupts, grants, corrects, reads a credential or measures a model
+request.
+
+### Result
+
+Report: `/tmp/opencode/opencode/watch64-W8-permission-read-report.bf7426.json`
+— `ok=true`, exit 0, **50 checks / 0 failed**, verdict
+`verified-recorded-permission-metadata`, `green=true`, `recordedOnly=true`,
+`claimsClear=false`.
+
+- Initial snapshot for a new idle Session at the requested directory:
+  `state="unknown"`, `open=[]`, `cursor=1`,
+  `coverage.unrecordedWriters="unknown"`, `coverage.stream="process"`.
+  It is never labelled clear or trusted.
+- With an `ask` rule in the Session, the public permission API created a real
+  pending request (`effect="ask"`), and the host list showed the same request
+  pending.
+- The real observation stream delivered `open` ordinal 1 with the same Session,
+  boot and incarnation as the snapshot, wait key
+  `2b1fb5e9a2154b1481e78d63f29afefa`. A second fresh snapshot was
+  `state="pending"` with that same wait key and `cursor=2`.
+- A third concurrent `open` was blocked as `too-many-handles`; the second handle
+  then closed with `closed=true` and `closeConfirmed=true`.
+- A public `reject` cleared the request from the host list. The same stream
+  delivered the strict next event, `close` ordinal 2, with the same wait key;
+  the final fresh snapshot was `state="unknown"`, `open=[]`, `cursor=3`.
+  The fold reports `openKeys=[]`, `closedKeys=[<that key>]`,
+  `nextOrdinal=3`, `issues=[]`, `state="unknown"`, `claimsClear=false`.
+- After the server stopped, the actual scratch database showed exactly two
+  journal rows (`open` ordinal 1, `close` ordinal 2) with equal wait key and
+  owner. The journal table columns are exactly `session_id`, `ordinal`, `op`,
+  `wait_key`, `owner`, `time_created`; the head is `session_id`, `ordinal`,
+  `version`, `time_created`. The test action, the test resource and the request
+  ID do not appear. The read path does not require `events.persist`.
+- The frozen lifecycle negative answered `hello.portAvailable=false` and
+  `open.blocked="unsupported"`; it was not modified.
+
+### Isolation
+
+The candidate (pid 2050226, port 34969) and the frozen negative (pid 2050258,
+port 45013) both stopped after SIGTERM with their ports closed. No stub was
+started. The live service digest stayed
+`de70de84742f9f7b5a82a6299ace0377` before and after; both artifact SHA-256
+values were unchanged. The successful run removed its scratch tree.
+
+An earlier attempt was not green: the runner had started the frozen negative but
+did not stop it, so `isolation.stop.legacy` failed. That attempt is not used as
+evidence; the final run above stops both servers in `finally`.
+
+### Scope
+
+The only location identity compared is `location.directory` together with the
+Session ID, boot and incarnation; project, workspace, production tuple and
+whitelist identity are not tested. This is a **recorded-permission metadata**
+result: `unknown` never becomes clear, cross-process wake ordering and freshness
+still require snapshot re-reads, and W6/W7, whole-host clear, trusted recovery,
+production entry/tuple and real business action/resource content are not
+covered. The `.3` candidate is a separate research artifact, not a production
+release.
 
 ## Known limits
 
