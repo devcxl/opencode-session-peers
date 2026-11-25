@@ -1,16 +1,23 @@
 # #64 host capability: minimal session observation journal
 
-Status: host-source candidate only. No production plugin whitelist, live service,
-production adapter, or default persistence change is included. The read-only
-host observation probe now passes isolated `core` and `journal` runs against the
-frozen candidate artifact (see “Final probe evidence”). This is probe evidence
-for the covered scenarios only, not a full #64 recovery claim or tuple support.
+Status: host-source candidate only. No **new** production plugin tuple or
+whitelist is added: the existing correction tuple
+`2.3.0-watchdog-location.1/linux/x64` remains, and the recovery observation
+whitelist remains empty. No live service, production adapter, or default
+persistence change is included. The read-only host observation probe now passes
+isolated `core` and `journal` runs against the frozen candidate artifact (see
+“Final probe evidence”). This is probe evidence for the covered scenarios only,
+not a full #64 recovery claim or tuple support. The W7 candidate is the lifecycle
+artifact; the existing production location tuple was not tested by it.
 
 ## Decision
 
-In the exercised probe scenarios, the host provides an exact observation baseline
-for existing Sessions without turning on `Bus` event persistence. The source
-contract still lists the untested cases below. `EventTable` is not copied, and no prompt,
+In the exercised probe scenarios, the host provides exact **inbox/frontier
+coverage** for existing Sessions (the specific W1–W4 readings) without turning on
+`Bus` event persistence. That does not establish independent permission/ask
+continuity or a complete, safe recovery baseline: W5's post-resume rebaseline is
+blocked, and W6/W7 are counterexamples. The source contract still lists the
+untested cases below. `EventTable` is not copied, and no prompt,
 goal, tool argument/result, form answer, retry error body, credential, nonce, or
 complete inbox payload is added to the journal.
 
@@ -69,8 +76,8 @@ sequence, journal head, and journal maximum ordinal in one DB transaction.
   conflict is a defect that rolls back the real inbox projection in the same
   durable transaction; only an exact retry of the same event metadata is
   idempotent.
-- A new baseline is exact only after its snapshot frontier. History before the
-  additive migration is not backfilled and is not claimed as exact.
+- A new inbox baseline is exact only after its snapshot frontier. History before
+  the additive migration is not backfilled and is not claimed as exact.
 
 `Bus.watch` is a narrow reuse of the existing durable commit wake. The journal
 reader acquires the watch before its first historical read, then reads the
