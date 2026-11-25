@@ -1,7 +1,11 @@
 /**
- * The delegated recovery flow through the real plugin entry and the controlled
- * watchRecovery sibling: parent cascade, explicit new parent source, then the
- * original child same-task rebind.
+ * Real plugin entry gate plus ledger-only auxiliary coverage.
+ *
+ * The actual plugin entry refuses alert transfer-only prepare for both parent
+ * cascade and child rebind. The positive cascade/source/rebind mechanics below
+ * then run directly on the ledger to preserve downstream source and rebind
+ * coverage; they are not an end-to-end service/entry success and are labelled
+ * accordingly in the test title.
  */
 
 import { afterEach, describe, expect, test } from "bun:test"
@@ -201,7 +205,7 @@ function quiesce(ledger: WatchLedger, taskID: string, generation: number, owner:
 }
 
 describeEntry("delegated recovery entry", () => {
-  test("parent cascade, explicit new parent source and original-child rebind keep identity and budget", async () => {
+  test("entry refuses alert transfer-only cascade/rebind; ledger-only cascade and child rebind keep identity and budget", async () => {
     const state = stateDirectory()
     const oldInstance = await loaded(state)
     const newInstance = await loaded(state)
@@ -272,7 +276,7 @@ describeEntry("delegated recovery entry", () => {
       expect(refused).toMatchObject({
         ok: false,
         challenge: null,
-        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+        failure: { code: "E_WATCH_UNSUPPORTED" },
       })
       expect(refused?.missingEvidence).toContain("trusted wait-ownership proof")
       expect(show(ledger.ledger, parentTask.taskID).ownerActivation).toBe(parentTask.ownerActivation)
@@ -387,7 +391,7 @@ describeEntry("delegated recovery entry", () => {
       expect(childRefused).toMatchObject({
         ok: false,
         challenge: null,
-        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+        failure: { code: "E_WATCH_UNSUPPORTED" },
       })
       expect(childRefused?.missingEvidence).toContain("trusted wait-ownership proof")
       expect(show(ledger.ledger, childTask.taskID).ownerActivation).toBe(pausedChild.ownerActivation)

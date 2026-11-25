@@ -252,6 +252,11 @@ describe("WatchRecoveryDialog inspection and interactions", () => {
     frame = text()
     expect(frame).toContain("recovery confirmation")
     expect(frame).toContain("digest-terms-999")
+    // A challenge prepared before the wait-ownership gate is shown as
+    // non-confirmable; this does not claim it was never prepared.
+    expect(frame).toContain("State: unchanged (this prepared challenge cannot be confirmed in this build)")
+    expect(frame).toContain("BLOCKED: this prepared challenge cannot be confirmed in this build")
+    expect(frame).toContain("without consuming the challenge")
 
     // Nonce redaction check on rendered frame
     expect(frame).not.toContain("secret-nonce")

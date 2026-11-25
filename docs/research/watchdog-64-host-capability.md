@@ -842,6 +842,11 @@ negative fixtures are not relabelled as real-host scenarios.
 
 ### Passing W3 child-rebind candidate run
 
+> **Time range:** this run predates the current alert transfer-only
+> wait-ownership gate. It is historical evidence for the frozen artifact and is
+> not a statement that the current source still passes the same alert
+> ownership-transfer probe. The raw report and counts below are unchanged.
+
 The parent integrated W3 at `e65b767` (including S4b, before the subsequent
 pause-retry race fix), ran 104 targeted tests / 734 expectations plus clean
 typecheck and diff checks, then executed the frozen candidate:
@@ -965,6 +970,11 @@ transport. The parent then integrated the stop-duty race fixes and W4 at
 clean, before the separate real run below.
 
 ### Passing W4 parent-cascade candidate run
+
+> **Time range:** this run predates the current alert transfer-only
+> wait-ownership gate. It is historical evidence for the frozen artifact and is
+> not a statement that the current source still passes the same alert
+> ownership-transfer probe. The raw report and counts below are unchanged.
 
 - report: `/tmp/opencode/watch64-W4-report.abCl64.json`;
 - scratch: `/tmp/opencode/opencode/watchdog-64-cascade-uv3nkO` (retained);

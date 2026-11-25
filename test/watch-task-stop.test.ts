@@ -66,6 +66,23 @@ const WATCH_OPTIONS = {
   correctionWindowMs: 20 * 60_000,
 }
 
+function stableRecoveryEvidence(sessionID: string, directory: string) {
+  return {
+    kind: "stable" as const,
+    sessionID,
+    observedAt: 999,
+    directory,
+    contractVersion: 1 as const,
+    boot: "boot-1",
+    incarnation: "inc-1",
+    revision: 1,
+    inboxCursor: 1,
+    inboxOrdinal: 1,
+    coverage: { execution: "exact" as const, forms: "exact" as const, retry: "exact" as const, inbox: "exact" as const },
+    execution: { state: "idle" as const, claimed: false, lastBusyAt: 900, lastIdleAt: 950, outcome: "succeeded" as const },
+  }
+}
+
 describeStop("one-task pause/drain", () => {
   test("task A fences and proves while task B keeps sampling and activation stays open", async () => {
     const state = mkdtempSync(join(tmpdir(), "session-peers-task-stop-"))
@@ -444,6 +461,9 @@ describeStop("one-task pause/drain", () => {
             ? { directory, peerScope: "default", version: "scope-v1" }
             : null
         },
+        async evidence(input) {
+          return stableRecoveryEvidence(input.sessionID, directory)
+        },
         async sessionFacts(sessionID) {
           return sessionID === TASK_A ? { parentID: null, directory } : null
         },
@@ -549,16 +569,18 @@ describeStop("one-task pause/drain", () => {
       const view = await appB.viewRecovery({
         callerSessionID: TASK_A,
         taskID,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       expect(view).toMatchObject({ ok: true, challenge: null })
       const prepared = await appB.prepareRecovery({
         callerSessionID: TASK_A,
         taskID,
         expectedVersion: record.value.version + 1,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       if (!prepared.ok || prepared.challenge === null) throw new Error(JSON.stringify(prepared.failure))
       const confirmed = await appB.confirmRecovery({
@@ -567,8 +589,9 @@ describeStop("one-task pause/drain", () => {
         expectedVersion: record.value.version + 1,
         challenge: prepared.challenge.challenge,
         termsDigest: prepared.challenge.termsDigest,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       if (!confirmed.ok || confirmed.task === null) throw new Error(JSON.stringify(confirmed.failure))
       expect(confirmed.task).toMatchObject({
@@ -1522,6 +1545,9 @@ describeStop("one-task pause/drain", () => {
             ? { directory, peerScope: "default", version: "scope-v1" }
             : null
         },
+        async evidence(input) {
+          return stableRecoveryEvidence(input.sessionID, directory)
+        },
         async sessionFacts(sessionID) {
           if (sessionID === parentSession) return { parentID: null, directory }
           if (sessionID === childA || sessionID === childB) return { parentID: parentSession, directory }
@@ -1698,9 +1724,10 @@ describeStop("one-task pause/drain", () => {
         ownerActivation: "activation-b",
         expectedVersion: newParent.value.version,
         targetSessionId: childA,
-        mode: "alert",
+        mode: "limited-correction",
         scopeDirectory: directory,
         scopePeerScope: "default",
+        deployment: "single-host-same-location",
         at: host.now() + 2,
       })
       if (!sourcePrepared.ok) throw new Error(`${sourcePrepared.code}: ${sourcePrepared.detail}`)
@@ -1715,6 +1742,7 @@ describeStop("one-task pause/drain", () => {
         mode: sourcePrepared.value.mode,
         scopeDirectory: sourcePrepared.value.scopeDirectory,
         scopePeerScope: sourcePrepared.value.scopePeerScope,
+        deployment: "single-host-same-location",
         termsDigest: sourcePrepared.value.termsDigest,
         at: host.now() + 3,
       })
@@ -1733,6 +1761,9 @@ describeStop("one-task pause/drain", () => {
               ? { directory, peerScope: "default", version: "scope-v1" }
               : null
           },
+          async evidence(input) {
+            return stableRecoveryEvidence(input.sessionID, directory)
+          },
           async sessionFacts(sessionID) {
             if (sessionID === parentSession) return { parentID: null, directory }
             if (sessionID === childA || sessionID === childB) return { parentID: parentSession, directory }
@@ -1747,8 +1778,9 @@ describeStop("one-task pause/drain", () => {
           childTaskID: childATask.taskID,
           expectedVersion: childANow.value.version,
           expectedParentVersion: newParent.value.version,
-          mode: "alert",
+          mode: "limited-correction",
           intent: "transfer-only",
+          deployment: "single-host-same-location",
         })
         if (!preparedA.ok || preparedA.challenge === null) throw new Error(JSON.stringify(preparedA.failure))
         const confirmedA = await appB.confirmDelegatedRecovery({
@@ -1759,8 +1791,9 @@ describeStop("one-task pause/drain", () => {
           expectedParentVersion: newParent.value.version,
           challenge: preparedA.challenge.challenge,
           termsDigest: preparedA.challenge.termsDigest,
-          mode: "alert",
+          mode: "limited-correction",
           intent: "transfer-only",
+          deployment: "single-host-same-location",
         })
         if (!confirmedA.ok) throw new Error(JSON.stringify(confirmedA.failure))
         expect(ledger.show({ taskID: childATask.taskID, sessionID: childA })).toMatchObject({
@@ -1778,8 +1811,9 @@ describeStop("one-task pause/drain", () => {
         childTaskID: childATask.taskID,
         expectedVersion: childANow.value.version,
         expectedParentVersion: newParent.value.version,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       expect(afterA).toMatchObject({ ok: false, challenge: null })
       expect(afterA.failure?.reason ?? "").not.toContain("fencing")
@@ -1790,8 +1824,9 @@ describeStop("one-task pause/drain", () => {
         callerSessionID: parentSession,
         parentTaskID: parentRecord.value.taskID,
         expectedVersion: newParent.value.version,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       expect(cascadeAttempt.ok).toBe(false)
       expect(cascadeAttempt.failure?.reason ?? "").not.toContain("fencing")
@@ -1811,8 +1846,9 @@ describeStop("one-task pause/drain", () => {
         childTaskID: childBTask.taskID,
         expectedVersion: childBTask.version,
         expectedParentVersion: newParent.value.version,
-        mode: "alert",
+        mode: "limited-correction",
         intent: "transfer-only",
+        deployment: "single-host-same-location",
       })
       expect(childBWithParent).toMatchObject({ ok: false, challenge: null })
       expect(childBWithParent.failure?.reason ?? "").toContain("fencing")

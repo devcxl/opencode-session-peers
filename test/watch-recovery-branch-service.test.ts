@@ -339,7 +339,12 @@ describeService("delegated recovery service evidence", () => {
         mode: "alert",
         intent: "transfer-only",
       })
-      expect(prepared).toMatchObject({ ok: false, challenge: null })
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+      })
+      expect(prepared.missingEvidence).toContain("parent session")
       expect(current(seed.ledger, seed.parent).ownerActivation).toBe(OLD_OWNER)
 
       seed.facts.parent = { parentID: null, directory: "/tmp/opencode/other" }
@@ -404,7 +409,12 @@ describeService("delegated recovery service evidence", () => {
         mode: "alert",
         intent: "transfer-only",
       })
-      expect(prepared).toMatchObject({ ok: false, challenge: null })
+      expect(prepared).toMatchObject({
+        ok: false,
+        challenge: null,
+        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+      })
+      expect(prepared.missingEvidence).toContain("parent session")
       expect(current(seed.ledger, seed.child).ownerActivation).toBe(OLD_OWNER)
 
       seed.facts.parent = { parentID: null, directory: DIRECTORY }
@@ -615,7 +625,7 @@ describeService("delegated recovery service evidence", () => {
         ok: false,
         challenge: null,
         missingEvidence: "requires a trusted wait-ownership proof that excludes a new pending wait",
-        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+        failure: { code: "E_WATCH_UNSUPPORTED" },
       })
       expect(current(cascadeSeed.ledger, cascadeSeed.parent)).toEqual(parentBefore)
       expect(current(cascadeSeed.ledger, cascadeSeed.child)).toEqual(childBefore)
@@ -657,7 +667,7 @@ describeService("delegated recovery service evidence", () => {
         ok: false,
         challenge: null,
         missingEvidence: "requires a trusted wait-ownership proof that excludes a new pending wait",
-        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+        failure: { code: "E_WATCH_UNSUPPORTED" },
       })
       expect(current(rebind.ledger, rebind.parent)).toEqual(parentBefore)
       expect(current(rebind.ledger, rebind.child)).toEqual(childBefore)
@@ -706,7 +716,7 @@ describeService("delegated recovery service evidence", () => {
       expect(refused).toMatchObject({
         ok: false,
         challenge: null,
-        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+        failure: { code: "E_WATCH_UNSUPPORTED" },
       })
       const raw = new Database(cascadeSeed.ledger.path)
       const row = raw
@@ -764,7 +774,7 @@ describeService("delegated recovery service evidence", () => {
       expect(refused).toMatchObject({
         ok: false,
         challenge: null,
-        failure: { code: "E_WATCH_INVALID_TRANSITION" },
+        failure: { code: "E_WATCH_UNSUPPORTED" },
       })
       const raw = new Database(rebind.ledger.path)
       const row = raw

@@ -337,12 +337,14 @@ The conservative temporary gate in `src/watch/recovery.ts` is:
   production or candidate source provides that proof in this build, so the gate
   always stops with `wait-ownership-unverified` and missing evidence
   `requires a trusted wait-ownership proof that excludes a new pending wait`.
-- Prepare and confirm both re-evaluate the gate. Prepare returns
-  `E_WATCH_UNSUPPORTED` (ordinary) or the branch's invalid-transition refusal
-  (delegated/cascade) before creating a challenge. A challenge prepared before
-  this gate is refused on confirm before the ledger call, so its nonce is not
-  consumed and owner, generation, task version, grants and attempt budget are
-  unchanged. The view remains read-only and reports the exact missing proof;
+- Prepare and confirm both re-evaluate the gate. When wait ownership is the
+  only blocking fact, all three public branches return actionable
+  `E_WATCH_UNSUPPORTED` before creating or consuming a challenge. Other
+  missing facts and authorization/binding errors keep their earlier precedence
+  (including the delegated/cascade invalid-transition refusal). A challenge
+  prepared before this gate is refused on confirm before the ledger call, so
+  its nonce is not consumed and owner, generation, task version, grants and
+  attempt budget are unchanged. The view remains read-only and reports the exact missing proof;
   the TUI shows the blocked state and disables prepare.
 - There is no force, consent, synthetic trusted flag, new observation tuple or
   optimistic exception based on the old collector's stable/empty result.
@@ -542,7 +544,7 @@ retried child stop clears the marker; an absent/mismatched root after commit is
 left fenced rather than fabricated or rolled back.
 
 Targeted S4b verification: `watch-delegated-recovery-ledger` 43 pass,
-`watch-recovery-branch-service` 5, `watch-recovery-entry` 3,
+`watch-recovery-branch-service` 5, `watch-recovery-entry-gate` 3,
 `watch-recovery-rpc` 4, `watch-task-stop` 8, `watch-lifecycle` 17,
 `watch-correction-ledger` 35, `watch-recovery-ledger` 27 and
 `watch-recovery-service` 19: **161 pass / 1,017 expectations across 9 files**;
@@ -727,17 +729,19 @@ Bun 1.4.4, real SQLite:
   inconsistent parent/child/expectedParentVersion rejection, paired derived
   grant fields, nullable stop closure/redacted goal, challenge branch
   consistency and reader round-trips.
-- `test/watch-recovery-entry.test.ts`: 3 pass — the real plugin entry refuses
-  alert transfer-only cascade and child-rebind prepare without a challenge; the
-  ledger-level fallback then keeps the explicit new parent source and
-  original-child same-task rebind identity/budget/paused state for downstream
-  coverage; ambiguous branch fields and stale confirm are refused;
+- `test/watch-recovery-entry-gate.test.ts`: 3 pass — the real plugin entry
+  refuses alert transfer-only cascade and child-rebind prepare without a
+  challenge; ledger-only auxiliary coverage then keeps the explicit new parent
+  source and original-child same-task rebind identity/budget/paused state (not
+  an entry end-to-end success); ambiguous branch fields and stale confirm are
+  refused;
   one-hop/source/closing changes during prepare refuse without a returned
   challenge; no model calls or raw nonce leakage.
 - `test/watch-recovery-branch-service.test.ts`: 7 pass — alert transfer-only
-  prepare is blocked on cascade and child-rebind with no challenge and no task
-  change; an already prepared alert challenge is refused on confirm with
-  `consumed_at` still null and parent/child unchanged; stable null parent
+  prepare is blocked on cascade and child-rebind with `E_WATCH_UNSUPPORTED`
+  (other missing facts still return invalid transition), no challenge and no
+  task change; an already prepared alert challenge is refused on confirm with
+  `E_WATCH_UNSUPPORTED`, `consumed_at` still null and parent/child unchanged; stable null parent
   facts and stable session/scope directory contradictions refuse both
   child-rebind and parent-cascade prepare/confirm without consuming or changing
   owner/grant; missing fresh permission/ask evidence refuses both limited

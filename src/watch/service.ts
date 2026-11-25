@@ -1276,6 +1276,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     readonly missingEvidence: string | null
     readonly review: RecoveryReviewView
     readonly authorized: boolean
+    /** The only blocking fact is the alert transfer-only wait-ownership gate. */
+    readonly waitOwnershipOnly: boolean
   }
 
   const recoveryScopeRead = async (sessionID: string): Promise<RecoveryScopeFacts | null> => {
@@ -1540,7 +1542,10 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     ) {
       missing.push(`fresh recovery evidence: ${evidence.reason}`)
     }
+    const missingBeforeGate = missing.length
     if (!gate.allowed) missing.push(gate.missingEvidence ?? "the child recovery gate is closed")
+    const waitOwnershipOnly =
+      gate.stopReason === "wait-ownership-unverified" && missingBeforeGate === 0
     const authorized = missing.length === 0
     const baseReview = delegatedReviewFor(
       parent,
@@ -1573,6 +1578,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         missingEvidence: missing[0] ?? null,
         review,
         authorized,
+        waitOwnershipOnly,
       },
     }
   }
@@ -1598,6 +1604,8 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     readonly missingEvidence: string | null
     readonly review: RecoveryReviewView
     readonly authorized: boolean
+    /** The only blocking fact is the alert transfer-only wait-ownership gate. */
+    readonly waitOwnershipOnly: boolean
   }
 
   const readParentCascade = async (input: {
@@ -1850,7 +1858,10 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     ) {
       missing.push(`fresh recovery evidence: ${evidence.reason}`)
     }
+    const missingBeforeGate = missing.length
     if (!gate.allowed) missing.push(gate.missingEvidence ?? "the parent recovery gate is closed")
+    const waitOwnershipOnly =
+      gate.stopReason === "wait-ownership-unverified" && missingBeforeGate === 0
     const authorized = missing.length === 0
     const review = cascadeReviewFor(
       parent,
@@ -1877,6 +1888,7 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
         missingEvidence: missing[0] ?? null,
         review,
         authorized,
+        waitOwnershipOnly,
       },
     }
   }
@@ -3183,6 +3195,13 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           reason,
         )
       }
+      if (recoveryContext.waitOwnershipOnly) {
+        return recoveryFailure(
+          recoveryGateFailure("wait-ownership-unverified"),
+          recoveryContext.review,
+          recoveryContext.missingEvidence,
+        )
+      }
       if (!recoveryContext.authorized || recoveryContext.missingEvidence !== null || recoveryContext.scope === null) {
         return recoveryFailure(
           {
@@ -3291,6 +3310,13 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
           unsupported(`Recovery needs verified fresh evidence; ${reason}.`),
           recoveryContext.review,
           reason,
+        )
+      }
+      if (recoveryContext.waitOwnershipOnly) {
+        return recoveryFailure(
+          recoveryGateFailure("wait-ownership-unverified"),
+          recoveryContext.review,
+          recoveryContext.missingEvidence,
         )
       }
       if (!recoveryContext.authorized || recoveryContext.missingEvidence !== null || recoveryContext.scope === null) {
@@ -3414,6 +3440,13 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       })
       if (!read.ok) return recoveryFailure(read.failure)
       const recoveryContext = read.value
+      if (recoveryContext.waitOwnershipOnly) {
+        return recoveryFailure(
+          recoveryGateFailure("wait-ownership-unverified"),
+          recoveryContext.review,
+          recoveryContext.missingEvidence,
+        )
+      }
       if (!recoveryContext.authorized || recoveryContext.missingEvidence !== null || recoveryContext.parentScope === null) {
         return recoveryFailure(
           {
@@ -3539,6 +3572,13 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
       })
       if (!read.ok) return recoveryFailure(read.failure)
       const recoveryContext = read.value
+      if (recoveryContext.waitOwnershipOnly) {
+        return recoveryFailure(
+          recoveryGateFailure("wait-ownership-unverified"),
+          recoveryContext.review,
+          recoveryContext.missingEvidence,
+        )
+      }
       if (!recoveryContext.authorized || recoveryContext.missingEvidence !== null || recoveryContext.parentScope === null) {
         return recoveryFailure(
           {

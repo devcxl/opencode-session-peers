@@ -186,7 +186,13 @@ describe("watchRecoveryContent view generation", () => {
       ),
     ).toBe(true)
     expect(content.notes.some((n) => n.includes("Alert transfer-only is refused"))).toBe(true)
-    expect(content.notes.some((n) => n.includes("Resulting watch state: unchanged"))).toBe(true)
+    expect(content.notes.some((n) => n.includes("Resulting watch state: unchanged by this review"))).toBe(true)
+    expect(
+      content.notes.some((n) =>
+        n.includes("a previously prepared challenge is also not confirmable"),
+      ),
+    ).toBe(true)
+    expect(content.notes.some((n) => n.includes("no transfer was prepared or confirmed"))).toBe(false)
     expect(content.notes.some((n) => n.includes("Resulting watch state: paused"))).toBe(false)
     expect(content.missingEvidence).toContain("trusted wait-ownership proof")
     expect(content.unavailable).toBe(true)

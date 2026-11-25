@@ -196,7 +196,9 @@ function payloadContent(payload: WatchRecoveryPayload, sessionID: string): Watch
 
   const transferBlocked = review.mode === "alert" && review.intent === "transfer-only"
   if (transferBlocked) {
-    notes.push("Resulting watch state: unchanged (no transfer was prepared or confirmed).")
+    notes.push(
+      "Resulting watch state: unchanged by this review. This build refuses alert transfer-only prepare and confirm; a previously prepared challenge is also not confirmable.",
+    )
   } else if (review.resultingWatchState === "paused") {
     notes.push("Resulting watch state: paused. Watchdog responsibility transfers; business work remains in its current state.")
   } else if (review.resultingWatchState === "active") {
