@@ -1213,6 +1213,76 @@ attempted. The live registry digest stayed
 `2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`; the
 instance (pid 1952816, port 36093) stopped after SIGTERM with the port closed.
 
+## W7 permission-at-admission probe
+
+`scripts/research/watchdog-64/run-admission-probe.ts` is a separate opt-in
+candidate probe. It uses the real host, the private actual-host/actual-modules
+watch composition, the committed local stub for one real business turn, and the
+private `deliveryControl` hold. The hold is injected **before** the real
+`CorrectionDeliveryPort.send`; it is not a measured slow host call.
+
+```sh
+TMPDIR=/tmp/opencode WATCH64_PROBE_CONFIRM=1 WATCH64_KEEP_SCRATCH=1   /tmp/opencode/bun-1.4.4/bun-linux-x64/bun   scripts/research/watchdog-64/run-admission-probe.ts
+```
+
+The sequence is fixed:
+
+1. the target reports `begin` through the real stub turn and receives a
+   limited-correction grant through the controlled RPC;
+2. the private delivery wrapper parks the executor after its real claim, with
+   `attempt=sending`, `actualPortCalls=0`, `hostExecution=idle`, and the grant
+   unchanged;
+3. the probe sets an `ask` rule and creates a real pending permission through
+   the public session permission API for the same idle target;
+4. no pause and no grant change happen; the wrapper is released;
+5. the probe records the real port call, target turn/admission, the permission
+   state at admission and after recovery, the receipt permit and the actual
+   progress/recovery reference.
+
+**Measured negative finding** (report:
+`/tmp/opencode/opencode/watch64-W7-admission-report.0abcd3.json`):
+
+- held: `attempt=sending`, actual port calls `0`, wrapper entries `1`, host
+  execution `idle`, grant `granted` version 1/generation 1;
+- permission: public creation returned `effect=ask`; pending before release;
+- observer: during the 5 s best-effort wait the observer produced no sample
+  (`observation=null`, `sawPermissionWait=false`); this is recorded separately
+  and is **not** claimed as observed waiting;
+- released: real port call `1` after 19 ms, permission still pending at that
+  sample;
+- admission/turn: target turn started, correction prompt present, attempt
+  sampled as `recovered`; permission still pending at the post-admission
+  sample. The receipt had `permitAt` and the progress report had `recoveredAt`
+  with a real `harness-stub-result-...` reference;
+- permission still pending after recovery; exactly one attempt; the permission
+  was pending before release and remained pending through receipt/recovery;
+- verdict: `unsafe-admission-reproduced`; `noQueueWhilePending=false`;
+  `reliabilityClaim=false`.
+
+The report has **36 checks / 35 green / 1 failed**: the failed check is the
+intended `noQueueWhilePending`; all setup, barrier, admission, receipt,
+recovery, one-attempt, cleanup and isolation checks are green. This is a red
+candidate/private-composition result, not a production reliability claim: the
+public pending permission coexisted with the real queue admission and the
+target turn. The receipt permit is recorded separately from recovery; a permit
+is not treated as recovery.
+
+The tested tuple is `2.3.0-watchdog-lifecycle.1/linux/x64`. Production's allowed
+correction tuple is `2.3.0-watchdog-location.1/linux/x64`; the report records
+`matchesProductionTuple=false`. The original location artifact was not rebuilt
+or substituted. The hold is injected; this does not prove a genuinely slow host
+port, production entry behavior, or exactly-once admission. The pending
+permission came from the public permission API, not a real tool call. Only one
+attempt was allowed; after the measurement the runner cleared the permission
+and paused the watcher.
+
+Isolation: live registry digest stayed
+`de70de84742f9f7b5a82a6299ace0377`; artifact SHA-256 stayed
+`2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`; the
+instance (pid 1964194, port 36609) stopped after SIGTERM with the port closed;
+the stub stopped; the permission was rejected; the scratch tree is retained
+because the run is intentionally red.
+
 ## Known limits
 
 - No exactly-once or power-loss claim; the journal shares the Bus durable
