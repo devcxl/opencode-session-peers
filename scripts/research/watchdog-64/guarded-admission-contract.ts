@@ -1,9 +1,9 @@
 /**
  * Safe local contract for the W9 private permission-wait-guard seam.
  *
- * The seam is research-only. Every response must carry the exact capability;
- * unknown fields, unknown reasons and malformed statuses are rejected rather
- * than copied into a report.
+ * The seam is research-only. Only the named safe fields are projected: unknown
+ * fields are ignored and never copied, while unknown reasons and malformed
+ * statuses are rejected. Every response must carry the exact capability.
  */
 
 export const GUARDED_ADMISSION_CONTRACT_VERSION = 1 as const

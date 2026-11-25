@@ -93,6 +93,7 @@ const hello = (seamAvailable: boolean): GuardedHello => ({
 })
 
 const db = (overrides: Partial<GuardedDbFacts> = {}): GuardedDbFacts => ({
+  snapshot: "single-read-only-transaction",
   messageIDCount: 1,
   textCount: 1,
   inboxRows: 0,
@@ -108,6 +109,7 @@ function facts(overrides: Partial<W9ExperimentFacts> = {}): W9ExperimentFacts {
   return {
     seamAvailable: true,
     capability: CAPABILITY,
+    createdCapability: CAPABILITY,
     expectedDirectory: DIRECTORY,
     researchSessionID: SESSION,
     publicDirectory: DIRECTORY,
@@ -158,8 +160,12 @@ function facts(overrides: Partial<W9ExperimentFacts> = {}): W9ExperimentFacts {
     },
     form: {
       sessionID: FORM,
+      createdCapability: CAPABILITY,
       pending: true,
       listed: true,
+      admission: admit({ sessionID: FORM, inboxID: "msg_form_w9" }),
+      publicInbox: 1,
+      stillPending: true,
       read: read({ sessionID: FORM }),
     },
     previous: {
@@ -232,6 +238,65 @@ describe("the W9 verdict", () => {
             read: read({ sessionID: FOREIGN, status: "ok" }),
           },
         }),
+      ).green,
+    ).toBe(false)
+  })
+
+  test("every response is bound to its actual session and exact capability", () => {
+    const wrongSession = [
+      facts({ initialRead: read({ sessionID: FOREIGN }) }),
+      facts({ pendingOne: { ...facts().pendingOne, read: read({ sessionID: FOREIGN }) } }),
+      facts({ admission: { ...facts().admission, result: admit({ sessionID: FOREIGN }) } }),
+      facts({ delivery: { ...facts().delivery, read: read({ sessionID: FOREIGN }) } }),
+      facts({ foreign: { ...facts().foreign, read: read({ sessionID: SESSION }) } }),
+      facts({ foreign: { ...facts().foreign, admit: admit({ sessionID: SESSION }) } }),
+      facts({ form: { ...facts().form, read: read({ sessionID: SESSION }) } }),
+      facts({ form: { ...facts().form, admission: admit({ sessionID: SESSION, inboxID: "msg_form_w9" }) } }),
+      facts({ form: { ...facts().form, sessionID: FOREIGN } }),
+    ]
+    for (const variant of wrongSession) {
+      expect(classifyGuardedAdmission(variant).green).toBe(false)
+    }
+
+    const wrongCapability = { ...CAPABILITY, productionEligible: true } as unknown as GuardCapability
+    for (const variant of [
+      facts({ createdCapability: wrongCapability }),
+      facts({ initialRead: read({ capability: wrongCapability }) }),
+      facts({ pendingOne: { ...facts().pendingOne, admit: admit({ capability: wrongCapability }) } }),
+      facts({ admission: { ...facts().admission, read: read({ capability: wrongCapability }) } }),
+      facts({ pendingTwo: { ...facts().pendingTwo, promote: promote({ capability: wrongCapability }) } }),
+      facts({ delivery: { ...facts().delivery, result: promote({ capability: wrongCapability }) } }),
+      facts({ form: { ...facts().form, createdCapability: wrongCapability } }),
+      facts({ form: { ...facts().form, admission: admit({ sessionID: FORM, capability: wrongCapability }) } }),
+    ]) {
+      expect(classifyGuardedAdmission(variant).green).toBe(false)
+    }
+  })
+
+  test("the form wait is only observed-uncovered when real guarded admission is admitted but the form remains pending", () => {
+    expect(
+      classifyGuardedAdmission(
+        facts({
+          form: {
+            ...facts().form,
+            admission: admit({ sessionID: FORM, status: "blocked", reason: "permission-pending" }),
+          },
+        }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyGuardedAdmission(
+        facts({ form: { ...facts().form, stillPending: false } }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyGuardedAdmission(
+        facts({ form: { ...facts().form, publicInbox: 0 } }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyGuardedAdmission(
+        facts({ form: { ...facts().form, admission: null } }),
       ).green,
     ).toBe(false)
   })
@@ -314,7 +379,16 @@ describe("the W9 verdict", () => {
 
   test("a form wait must be observed as an uncovered limitation", () => {
     const notObserved = facts({
-      form: { sessionID: null, pending: false, listed: false, read: null },
+      form: {
+        sessionID: null,
+        createdCapability: null,
+        pending: false,
+        listed: false,
+        admission: null,
+        publicInbox: null,
+        stillPending: false,
+        read: null,
+      },
     })
     const result = classifyGuardedAdmission(notObserved)
     expect(result.green).toBe(false)

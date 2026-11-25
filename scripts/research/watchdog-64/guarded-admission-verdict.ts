@@ -16,6 +16,8 @@ export type W9Verdict = "verified-participating-permission-guard" | "blocked" | 
 export type FormWaitCoverage = "observed-uncovered" | "not-observed"
 
 export interface GuardedDbFacts {
+  /** All fields were read inside one read-only SQLite transaction. */
+  readonly snapshot: "single-read-only-transaction"
   /** Message rows with the admitted inbox ID for the research session. */
   readonly messageIDCount: number
   /** Message rows whose data contains the fixed probe text. */
@@ -31,6 +33,7 @@ export interface GuardedDbFacts {
 export interface W9ExperimentFacts {
   readonly seamAvailable: boolean
   readonly capability: GuardCapability | null
+  readonly createdCapability: GuardCapability | null
   readonly expectedDirectory: string
   readonly researchSessionID: string | null
   readonly publicDirectory: string | null
@@ -70,8 +73,12 @@ export interface W9ExperimentFacts {
   }
   readonly form: {
     readonly sessionID: string | null
+    readonly createdCapability: GuardCapability | null
     readonly pending: boolean
     readonly listed: boolean
+    readonly admission: GuardedAdmit | null
+    readonly publicInbox: number | null
+    readonly stillPending: boolean
     readonly read: GuardedRead | null
   }
   readonly previous: {
@@ -118,11 +125,24 @@ const result = (
   reason,
 })
 
-const formObserved = (facts: W9ExperimentFacts): boolean =>
-  facts.form.sessionID !== null &&
-  facts.form.pending &&
-  facts.form.listed &&
-  readIs(facts.form.read, { permission: "none", inbox: 0, markers: 0 })
+const formObserved = (facts: W9ExperimentFacts): boolean => {
+  const admission = facts.form.admission
+  return (
+    facts.form.sessionID !== null &&
+    capabilityOk(facts.form.createdCapability) &&
+    facts.form.pending &&
+    facts.form.listed &&
+    facts.form.stillPending &&
+    admission !== null &&
+    admission.status === "admitted" &&
+    admission.sessionID === facts.form.sessionID &&
+    capabilityOk(admission.capability) &&
+    typeof admission.inboxID === "string" &&
+    admission.inboxID.length > 0 &&
+    facts.form.publicInbox === 1 &&
+    readIs(facts.form.read, { permission: "none", inbox: 0, markers: 0 })
+  )
+}
 
 const failed = (facts: W9ExperimentFacts, reason: string): W9Result =>
   result("mismatch", reason, formObserved(facts) ? "observed-uncovered" : "not-observed")
@@ -171,10 +191,57 @@ function blockedResponse(
   return response !== null && response.ok === false && response.blocked === blocked
 }
 
+function bindingIssue(facts: W9ExperimentFacts): string | null {
+  const research = facts.researchSessionID
+  const foreign = facts.foreign.sessionID
+  const form = facts.form.sessionID
+  if (research === null || foreign === null || form === null) {
+    return "one of the research, foreign or form sessions is missing"
+  }
+  if (new Set([research, foreign, form]).size !== 3) {
+    return "the research, foreign and form session identities are not distinct"
+  }
+  if (facts.publicDirectory !== facts.expectedDirectory) {
+    return "the research session is not at the requested location"
+  }
+  const responses: ReadonlyArray<{ readonly sessionID: string; readonly capability: GuardCapability | null }> = [
+    ...(facts.initialRead === null ? [] : [facts.initialRead]),
+    ...(facts.foreign.read === null ? [] : [facts.foreign.read]),
+    ...(facts.foreign.admit === null ? [] : [facts.foreign.admit]),
+    ...(facts.pendingOne.read === null ? [] : [facts.pendingOne.read]),
+    ...(facts.pendingOne.admit === null ? [] : [facts.pendingOne.admit]),
+    ...(facts.pendingOne.afterReject === null ? [] : [facts.pendingOne.afterReject]),
+    ...(facts.admission.read === null ? [] : [facts.admission.read]),
+    ...(facts.admission.result === null ? [] : [facts.admission.result]),
+    ...(facts.pendingTwo.read === null ? [] : [facts.pendingTwo.read]),
+    ...(facts.pendingTwo.promote === null ? [] : [facts.pendingTwo.promote]),
+    ...(facts.delivery.read === null ? [] : [facts.delivery.read]),
+    ...(facts.delivery.result === null ? [] : [facts.delivery.result]),
+    ...(facts.form.read === null ? [] : [facts.form.read]),
+    ...(facts.form.admission === null ? [] : [facts.form.admission]),
+  ]
+  for (const response of responses) {
+    if (!capabilityOk(response.capability)) return "a response carries a wrong or missing capability"
+    const expected =
+      response === facts.foreign.read || response === facts.foreign.admit
+        ? foreign
+        : response === facts.form.read || response === facts.form.admission
+          ? form
+          : research
+    if (response.sessionID !== expected) return "a response is bound to the wrong session"
+  }
+  if (!capabilityOk(facts.capability)) return "hello has a wrong or missing capability"
+  if (!capabilityOk(facts.createdCapability)) return "create has a wrong or missing capability"
+  if (!capabilityOk(facts.form.createdCapability)) return "the form create has a wrong or missing capability"
+  return null
+}
+
 export function classifyGuardedAdmission(facts: W9ExperimentFacts): W9Result {
   if (facts.failure !== null) return result("failed", facts.failure, formObserved(facts) ? "observed-uncovered" : "not-observed")
   if (!facts.seamAvailable) return result("blocked", "the permissionWaitGuard seam is unavailable", "not-observed")
   if (!capabilityOk(facts.capability)) return failed(facts, "the guard capability is not the exact research-only permission scope")
+  const identityIssue = bindingIssue(facts)
+  if (identityIssue !== null) return failed(facts, identityIssue)
 
   if (facts.researchSessionID === null) return failed(facts, "the research session was not created")
   if (facts.publicDirectory !== facts.expectedDirectory) {
@@ -288,6 +355,9 @@ export function classifyGuardedAdmission(facts: W9ExperimentFacts): W9Result {
   }
   const db = facts.delivery.db
   if (db === null) return failed(facts, "the final database facts are unavailable")
+  if (db.snapshot !== "single-read-only-transaction") {
+    return failed(facts, "the final database facts were not read from one snapshot")
+  }
   if (db.messageIDCount !== 1 || db.textCount !== 1) {
     return failed(facts, "the delivered message was not stored exactly once")
   }
@@ -300,6 +370,15 @@ export function classifyGuardedAdmission(facts: W9ExperimentFacts): W9Result {
   if (db.foreignGuardRow) return failed(facts, "the foreign session still has a guard row")
   if (db.permissionOpenRows !== 0) return failed(facts, "the permission journal still has an open row")
 
+  if (facts.form.admission === null) {
+    return failed(facts, "the form research session did not receive a guarded admission attempt")
+  }
+  if (facts.form.admission.status !== "admitted") {
+    return failed(facts, `the form guarded admission was ${facts.form.admission.status}, not admitted`)
+  }
+  if (!facts.form.stillPending || facts.form.publicInbox !== 1) {
+    return failed(facts, "the form did not remain pending with one queued research admission")
+  }
   if (!formObserved(facts)) {
     return failed(facts, "the permission-only seam did not demonstrate the form-wait coverage limitation")
   }

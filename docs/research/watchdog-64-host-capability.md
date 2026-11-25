@@ -1508,8 +1508,8 @@ or `...permission3.db`), a random loopback port and a throwaway password. No
 
 ### Result
 
-Report: `/tmp/opencode/opencode/watch64-W9-guarded-admission-report.06a109.json`
-— `ok=true`, exit 0, **49 checks / 0 failed**, verdict
+Report: `/tmp/opencode/opencode/watch64-W9-guarded-admission-report.eeb3e5.json`
+— `ok=true`, exit 0, **51 checks / 0 failed**, verdict
 `verified-participating-permission-guard`, `productionEligible=false`,
 `claimsWholeHostClear=false`, `participatingScope="permission-only"`,
 `formWaitCoverage="observed-uncovered"`.
@@ -1517,7 +1517,9 @@ Report: `/tmp/opencode/opencode/watch64-W9-guarded-admission-report.06a109.json`
 - `hello` reported `seamAvailable=true` with the exact capability
   `{version:1, scope:"permission-only",
   assumption:"participating-writers-assumption", productionEligible:false,
-  researchOnly:true}`.
+  researchOnly:true}`. Every read/admit/promote/create response was bound to
+  its actual research, foreign or form session and carried that same exact
+  capability; the three session identities were distinct.
 - The seam created a real same-location research Session; the public session
   read reported the requested directory. Initial guard read:
   `status="ok"`, `guard="valid"`, `guardVersion=1`,
@@ -1539,8 +1541,10 @@ Report: `/tmp/opencode/opencode/watch64-W9-guarded-admission-report.06a109.json`
   `permission="pending"`, `inboxPending=1`, `markers=1`; the public inbox still
   had one queued item. A read-only scratch DB check showed
   `session_message` rows for the admitted ID/text = 0, `session_inbox` rows = 1
-  and `session_inbox_guard` markers = 1. This is a sampled pending observation,
-  not an atomic admission-instant proof. Reject cleared #2.
+  and `session_inbox_guard` markers = 1. All DB counts and the guard row were
+  read inside one explicit read-only SQLite transaction snapshot; this is still
+  a sampled pending observation, not an atomic admission-instant proof. Reject
+  cleared #2.
 - After reject, `promote` returned `delivered` with **`promoted=1`**. Final
   read: `permission="none"`, `inboxPending=0`, `markers=0`; public inbox 0.
   The stopped scratch DB showed the admitted message ID once, the fixed text
@@ -1549,16 +1553,33 @@ Report: `/tmp/opencode/opencode/watch64-W9-guarded-admission-report.06a109.json`
   row. The fixed probe text is not included in this document.
 - A second research Session created through the seam was given a real public
   form wait. Its form was listed pending while the guard read
-  `permission="none"`, `inboxPending=0`, `markers=0`, `guard="valid"`. This is
-  recorded as **coverage limitation**: the permission-only seam does not cover
-  form waits, so the result is not a global clear.
+  `permission="none"`, `inboxPending=0`, `markers=0`, `guard="valid"`. With the
+  form still pending, one fixed-text private guarded admission was attempted:
+  it was **admitted** and the public inbox showed one queued research row; the
+  form remained pending. No `promote` was called, so no model/runner wake was
+  requested. This is recorded as **observed-uncovered negative range
+  evidence**: the permission-only seam does not cover form waits, so the result
+  is not a global clear. A blocked form admission would have been reported as a
+  blocked/mismatch fact instead of forcing this outcome.
+- The earlier W9 report `06a109` is retained as history. That run only observed
+  the form-session read projection (`permission="none"` with a pending form);
+  it did not attempt admission under the form wait. It is not used for the
+  admission/coverage conclusion above.
 - The `.3` negative was started from a separate fresh scratch with the same
   research plugin. Its `hello` had `seamAvailable=false` and a null capability;
   `create` and `read` returned `blocked="unsupported"`. The `.3` pin was not
   modified.
 
-Isolation: candidate PID 2168992 / port 44667 and previous PID 2169019 / port
-45701 both stopped after SIGTERM with their ports closed. The live
+The report manifest distinguishes the public prompt path from research
+admission: `publicSessionPromptCalls=0` and
+`promptAdmission="no-public-session-prompt"`, while
+`guardedResearchAdmissions=2` with kind
+`research-only-user-inbox-queue` (the research admission and the form-wait
+admission). It is not described as "no admission". Both admissions carry
+`productionEligible=false`.
+
+Isolation: candidate PID 2175788 / port 39911 and previous PID 2175816 / port
+39259 both stopped after SIGTERM with their ports closed. The live
 `service.json` digest stayed
 `de70de84742f9f7b5a82a6299ace0377` before and after. The `.4`, `.3` and frozen
 SHA-256 values were unchanged. The successful run removed both scratch trees;

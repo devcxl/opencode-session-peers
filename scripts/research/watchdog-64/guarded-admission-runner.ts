@@ -11,7 +11,6 @@
  *     bun scripts/research/watchdog-64/guarded-admission-runner.ts
  */
 
-import { Database } from "bun:sqlite"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
@@ -49,6 +48,7 @@ import {
   type GuardedRead,
 } from "./guarded-admission-contract.ts"
 import { createGuardedAdmissionRpc, type GuardedAdmissionRpc } from "./guarded-admission-rpc.ts"
+import { inspectGuardedDb } from "./guarded-admission-db.ts"
 import {
   classifyGuardedAdmission,
   type GuardedDbFacts,
@@ -189,79 +189,24 @@ async function waitHello(rpc: GuardedAdmissionRpc): Promise<GuardedHello | null>
 async function callRead(rpc: GuardedAdmissionRpc, sessionID: string): Promise<GuardedRead> {
   const decoded = decodeRead(await rpc.call("read", { sessionID }))
   if (decoded === null) throw new Error("read contract-mismatch")
+  if (decoded.sessionID !== sessionID) throw new Error("read session-mismatch")
   return decoded
 }
 
 async function callAdmit(rpc: GuardedAdmissionRpc, sessionID: string, text?: string): Promise<GuardedAdmit> {
   const decoded = decodeAdmit(await rpc.call("admit", text === undefined ? { sessionID } : { sessionID, text }))
   if (decoded === null) throw new Error("admit contract-mismatch")
+  if (decoded.sessionID !== sessionID) throw new Error("admit session-mismatch")
   return decoded
 }
 
 async function callPromote(rpc: GuardedAdmissionRpc, sessionID: string): Promise<GuardedPromote> {
   const decoded = decodePromote(await rpc.call("promote", { sessionID }))
   if (decoded === null) throw new Error("promote contract-mismatch")
+  if (decoded.sessionID !== sessionID) throw new Error("promote session-mismatch")
   return decoded
 }
 
-function inspectDb(
-  databasePath: string,
-  input: {
-    readonly researchSessionID: string
-    readonly foreignSessionID: string
-    readonly inboxID: string
-  },
-): GuardedDbFacts {
-  let database: Database | undefined
-  try {
-    database = new Database(databasePath, { readonly: true })
-    database.run("PRAGMA busy_timeout = 1000")
-    const count = (sql: string, ...params: string[]): number => {
-      const row = database!.query(sql).get(...params) as { n?: unknown } | undefined
-      return typeof row?.n === "number" && Number.isSafeInteger(row.n) && row.n >= 0 ? row.n : 0
-    }
-    const guard = database
-      .query("SELECT permission_open_count FROM session_wait_guard WHERE session_id = ?")
-      .get(input.researchSessionID) as { permission_open_count?: unknown } | undefined
-    return {
-      messageIDCount: count(
-        "SELECT COUNT(*) AS n FROM session_message WHERE id = ? AND session_id = ?",
-        input.inboxID,
-        input.researchSessionID,
-      ),
-      textCount: count(
-        "SELECT COUNT(*) AS n FROM session_message WHERE session_id = ? AND instr(data, ?) > 0",
-        input.researchSessionID,
-        FIXED_TEXT,
-      ),
-      inboxRows: count("SELECT COUNT(*) AS n FROM session_inbox WHERE id = ?", input.inboxID),
-      markerRows: count("SELECT COUNT(*) AS n FROM session_inbox_guard WHERE inbox_id = ?", input.inboxID),
-      guardRow: count("SELECT COUNT(*) AS n FROM session_wait_guard WHERE session_id = ?", input.researchSessionID) > 0,
-      guardPermissionOpenCount:
-        typeof guard?.permission_open_count === "number" &&
-        Number.isSafeInteger(guard.permission_open_count) &&
-        guard.permission_open_count >= 0
-          ? guard.permission_open_count
-          : null,
-      foreignGuardRow: count("SELECT COUNT(*) AS n FROM session_wait_guard WHERE session_id = ?", input.foreignSessionID) > 0,
-      permissionOpenRows: count(
-        `SELECT COUNT(*) AS n FROM session_permission_journal AS o
-         WHERE o.session_id = ? AND o.op = 'open'
-           AND NOT EXISTS (
-             SELECT 1 FROM session_permission_journal AS c
-             WHERE c.session_id = o.session_id AND c.wait_key = o.wait_key AND c.op = 'close'
-           )`,
-        input.researchSessionID,
-      ),
-    }
-  } finally {
-    try {
-      database?.close()
-    } catch {
-      // DB inspection is evidence, not a host action.
-    }
-  }
-}
 
 let candidateInstance: InstanceHandle | undefined
 let previousInstance: InstanceHandle | undefined
@@ -282,6 +227,7 @@ let result: W9Result | null = null
 
 let seamAvailable = false
 let capability: GuardCapability | null = null
+let createdCapability: GuardCapability | null = null
 let researchSessionID: string | null = null
 let publicDirectory: string | null = null
 let initialRead: GuardedRead | null = null
@@ -308,8 +254,12 @@ let deliveryRead: GuardedRead | null = null
 let deliveryInbox: number | null = null
 let finalDb: GuardedDbFacts | null = null
 let formSessionID: string | null = null
+let formCreatedCapability: GuardCapability | null = null
 let formPending = false
 let formListed = false
+let formAdmission: GuardedAdmit | null = null
+let formPublicInbox: number | null = null
+let formStillPending = false
 let formRead: GuardedRead | null = null
 let previousHello: GuardedHello | null = null
 let previousCreate: GuardedBlockedResponse | null = null
@@ -348,6 +298,7 @@ try {
   if (created === null) throw new Error("create contract-mismatch")
   checks.add("create.status", created.status === "created", created.status)
   checks.add("create.capability", sameCapability(created.capability), created.capability)
+  createdCapability = created.capability
   researchSessionID = created.sessionID
   if (created.status !== "created" || researchSessionID === null) {
     scenarioError = "the guard did not create a research session"
@@ -462,10 +413,11 @@ try {
   pendingTwoPromote = await callPromote(candidateRpc, researchSessionID)
   pendingTwoRead = await callRead(candidateRpc, researchSessionID)
   pendingTwoInbox = (await candidateApi.inbox(researchSessionID)).length
-  pendingTwoDb = inspectDb(layout.database, {
+  pendingTwoDb = inspectGuardedDb(layout.database, {
     researchSessionID,
     foreignSessionID: foreignSessionID!,
     inboxID,
+    text: FIXED_TEXT,
   })
   checks.add("pendingTwo.listed", pendingTwoListed && permissionTwo.effect === "ask", {
     effect: permissionTwo.effect,
@@ -518,6 +470,7 @@ try {
     throw new Error("the guard did not create the form research session")
   }
   formSessionID = formCreated.sessionID
+  formCreatedCapability = formCreated.capability
   const formSession = await candidateApi.getSession(formSessionID)
   checks.add("form.location", formSession.directory === layout.projectA, formSession.directory)
   const form = await candidateApi.createForm(
@@ -532,7 +485,15 @@ try {
   formListed = forms.some((item) => item.id === form.id)
   formPending = formListed
   formRead = await callRead(candidateRpc, formSessionID)
-  checks.add("form.pending", formPending, { formID: form.id, listed: formListed })
+  formAdmission = await callAdmit(candidateRpc, formSessionID, FIXED_TEXT)
+  formPublicInbox = (await candidateApi.inbox(formSessionID)).length
+  const formsAfterAdmission = await candidateApi.listForms(formSessionID, layout.projectA)
+  formStillPending = formsAfterAdmission.some((item) => item.id === form.id)
+  checks.add("form.pending", formPending && formStillPending, {
+    formID: form.id,
+    listed: formListed,
+    stillPending: formStillPending,
+  })
   checks.add(
     "form.read",
     formRead.status === "ok" &&
@@ -542,6 +503,8 @@ try {
       formRead.markers === 0,
     formRead,
   )
+  checks.add("form.admission", formAdmission.status === "admitted", formAdmission)
+  checks.add("form.publicInbox", formPublicInbox === 1, formPublicInbox)
 
   if (candidateInstance !== undefined) {
     await stopOrThrow(ledger, candidateInstance, "candidate")
@@ -552,10 +515,11 @@ try {
     candidateScratchConfirmed = candidateStopped && candidatePortClosed
     candidateInstance = undefined
   }
-  finalDb = inspectDb(layout.database, {
+  finalDb = inspectGuardedDb(layout.database, {
     researchSessionID: researchSessionID!,
     foreignSessionID: foreignSessionID!,
     inboxID,
+    text: FIXED_TEXT,
   })
   foreignGuardRow = finalDb.foreignGuardRow
   checks.add(
@@ -670,6 +634,7 @@ checks.add("artifact.frozenUnchanged", frozenUnchanged, {
 const facts: W9ExperimentFacts = {
   seamAvailable,
   capability,
+  createdCapability,
   expectedDirectory: layout.projectA,
   researchSessionID,
   publicDirectory,
@@ -709,8 +674,12 @@ const facts: W9ExperimentFacts = {
   },
   form: {
     sessionID: formSessionID,
+    createdCapability: formCreatedCapability,
     pending: formPending,
     listed: formListed,
+    admission: formAdmission,
+    publicInbox: formPublicInbox,
+    stillPending: formStillPending,
     read: formRead,
   },
   previous: {
@@ -836,7 +805,16 @@ const report = {
       rejected: pendingTwoRejected,
     },
     delivery: { result: deliveryResult, read: deliveryRead, publicInbox: deliveryInbox, db: finalDb },
-    form: { sessionID: formSessionID, pending: formPending, listed: formListed, read: formRead },
+    form: {
+      sessionID: formSessionID,
+      createdCapability: formCreatedCapability,
+      pending: formPending,
+      listed: formListed,
+      admission: formAdmission,
+      publicInbox: formPublicInbox,
+      stillPending: formStillPending,
+      read: formRead,
+    },
     previous: { started: previousStarted, hello: previousHello, create: previousCreate, read: previousRead },
     cleanup: facts.cleanup,
   },
@@ -849,7 +827,11 @@ const report = {
     productionEntry: false,
     productionWhitelist: false,
     productionTuple: false,
-    promptAdmission: "none",
+    promptAdmission: "no-public-session-prompt",
+    publicSessionPromptCalls: 0,
+    guardedResearchAdmissions:
+      (admissionResult?.status === "admitted" ? 1 : 0) + (formAdmission?.status === "admitted" ? 1 : 0),
+    guardedResearchAdmissionKind: "research-only-user-inbox-queue",
     modelRequestMeasured: false,
     externalModelEndpointMeasured: false,
     publicPermissionApi: true,
