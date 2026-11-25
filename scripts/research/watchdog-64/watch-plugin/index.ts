@@ -1071,20 +1071,13 @@ export async function setupWatchProbe(
       secondEmpty: boolean | null
       readonly release: Promise<void>
       readonly releaseFn: () => void
-      readonly resolveReached: () => void
     }
     let evidenceBarrier: EvidenceBarrier | null = null
     const armEvidenceBarrier = (sessionID: string): void => {
       let releaseFn!: () => void
-      let resolveReached!: () => void
       const release = new Promise<void>((resolve) => {
         releaseFn = resolve
       })
-      const reached = new Promise<void>((resolve) => {
-        resolveReached = resolve
-      })
-      // Keep the reached promise referenced for the handler's await.
-      void reached
       evidenceBarrier = {
         sessionID,
         active: true,
@@ -1093,7 +1086,6 @@ export async function setupWatchProbe(
         secondEmpty: null,
         release,
         releaseFn,
-        resolveReached,
       }
     }
     const releaseEvidenceBarrier = (): void => {
@@ -1136,7 +1128,6 @@ export async function setupWatchProbe(
                 ) {
                   barrier.reached = true
                   barrier.secondEmpty = true
-                  barrier.resolveReached()
                   await barrier.release
                   barrier.active = false
                 } else if (barrier.reads === 2) {
@@ -1144,7 +1135,6 @@ export async function setupWatchProbe(
                   // already fail closed with permission-pending.
                   barrier.reached = true
                   barrier.secondEmpty = requests.length === 0
-                  barrier.resolveReached()
                   barrier.active = false
                 }
               }

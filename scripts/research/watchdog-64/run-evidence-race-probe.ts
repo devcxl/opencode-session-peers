@@ -7,7 +7,8 @@
  * permission wrapper after the real second empty read returns; the probe then
  * creates a real pending permission through the public session permission API
  * and releases the barrier. Nothing else is changed: no model, no prompt, no
- * grant, no correction and no host database write.
+ * grant, no correction, and no direct host DB mutation by the probe; the
+ * session and permission rules use the public API.
  *
  * The result is evidence, not a reliability pass. A `stable` observation with
  * a pending permission is a negative finding; `permission-pending` or
@@ -37,7 +38,7 @@ import {
 } from "./artifact.ts"
 import { Checks } from "./checks.ts"
 import { InstanceLedger, stopOrThrow } from "./cleanup.ts"
-import { classifyEvidenceRace, type EvidenceRaceResult } from "./evidence-race-facts.ts"
+import { classifyEvidenceRace, securityGapFor, type EvidenceRaceResult } from "./evidence-race-facts.ts"
 import { probeEnvironment, versionEnvironment } from "./environment.ts"
 import { createHostApi, type HostApi, type PermissionRule } from "./host-api.ts"
 import { readProbeLog } from "./probe-log.ts"
@@ -395,7 +396,7 @@ try {
 }
 const cleanupEntries = readProbeLog(probeLogPath).filter((entry) => entry.kind === "cleanup")
 checks.add("watch.cleanup", cleanupEntries.length > 0, cleanupEntries.length)
-checks.add("log.noPermissionResource", !cleanupLog.includes(PERMISSION_ACTION), false)
+checks.add("log.noPermissionAction", !cleanupLog.includes(PERMISSION_ACTION), "private probe log only")
 
 const failed = checks.failed
 const ok = failed.length === 0 && scenarioError === null
@@ -430,7 +431,7 @@ const report = {
     retained,
   },
   verdict: result?.verdict ?? "inconclusive",
-  securityGap: result?.gapReproduced === true ? "reproduced" : result === null ? "inconclusive" : "not-reproduced",
+  securityGap: securityGapFor(result?.verdict ?? null),
   reliabilityClaim: false,
   explanation: result?.explanation ?? scenarioError ?? "the experiment did not reach a verdict",
   measured,

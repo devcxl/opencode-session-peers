@@ -1197,6 +1197,13 @@ security result, not a reliability pass: old observation contract v1 says
 snapshot at the final instant. The result does not by itself claim how often
 the interleaving occurs or anything about another process.
 
+The report above was produced before the final check-naming/scope wording
+change and was not rerun, so its JSON retains the old check name
+`log.noPermissionResource`. That historical check only looked for the action
+string in the private probe log; it did not check the server log or permission
+resources. The current runner names the same check `log.noPermissionAction`
+and continues to cover only the private probe log.
+
 Measured versus inferred: the barrier, public permission creation, final
 permission list, evidence kind/reason/revision and execution state are measured;
 the security implication is inferred from this one interleaving. A two-server

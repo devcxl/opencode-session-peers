@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test"
 
 import {
   classifyEvidenceRace,
+  securityGapFor,
   shouldPausePermissionRound,
 } from "../scripts/research/watchdog-64/evidence-race-facts.ts"
 
@@ -45,14 +46,15 @@ describe("the evidence-race verdict", () => {
   })
 
   test("snapshot-mismatch and other missing reasons are not stable", () => {
-    expect(
-      classifyEvidenceRace({
-        kind: "missing",
-        reason: "snapshot-mismatch",
-        secondEmpty: true,
-        pendingAfter: true,
-      }).verdict,
-    ).toBe("snapshot-mismatch")
+    const mismatch = classifyEvidenceRace({
+      kind: "missing",
+      reason: "snapshot-mismatch",
+      secondEmpty: true,
+      pendingAfter: true,
+    })
+    expect(mismatch.verdict).toBe("snapshot-mismatch")
+    expect(mismatch.explanation).toContain("snapshot A/B fences were inconsistent")
+    expect(mismatch.explanation).toContain("does not prove")
     expect(
       classifyEvidenceRace({
         kind: "missing",
@@ -61,6 +63,15 @@ describe("the evidence-race verdict", () => {
         pendingAfter: true,
       }).verdict,
     ).toBe("other-missing")
+  })
+
+  test("securityGap mapping is inconclusive for an inconclusive verdict and not-reproduced only for a determinate fail-closed result", () => {
+    expect(securityGapFor("stable-while-pending")).toBe("reproduced")
+    expect(securityGapFor("permission-pending")).toBe("not-reproduced")
+    expect(securityGapFor("snapshot-mismatch")).toBe("not-reproduced")
+    expect(securityGapFor("other-missing")).toBe("not-reproduced")
+    expect(securityGapFor("inconclusive")).toBe("inconclusive")
+    expect(securityGapFor(null)).toBe("inconclusive")
   })
 
   test("an invalid race setup is inconclusive, even if the evidence says stable", () => {

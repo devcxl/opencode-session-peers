@@ -79,7 +79,7 @@ export function classifyEvidenceRace(input: {
       verdict: "snapshot-mismatch",
       gapReproduced: false,
       explanation:
-        "the permission changed the observation revision between snapshot A and snapshot B, so the collector failed closed with snapshot-mismatch",
+        "the collector failed closed with snapshot-mismatch because the snapshot A/B fences were inconsistent; this reason does not prove that the permission changed the revision",
     }
   }
   if (input.kind === "missing") {
@@ -96,4 +96,19 @@ export function classifyEvidenceRace(input: {
     gapReproduced: false,
     explanation: "the evidence result was not a stable or typed-missing conclusion",
   }
+}
+
+export type SecurityGap = "reproduced" | "not-reproduced" | "inconclusive"
+
+/**
+ * Map a verdict to the report's security-gap field. Only a stable observation
+ * with a pending permission is reproduced; typed/fail-closed missing results
+ * are not-reproduced; an inconclusive/null result stays inconclusive.
+ */
+export function securityGapFor(verdict: EvidenceRaceVerdict | null): SecurityGap {
+  if (verdict === "stable-while-pending") return "reproduced"
+  if (verdict === "permission-pending" || verdict === "snapshot-mismatch" || verdict === "other-missing") {
+    return "not-reproduced"
+  }
+  return "inconclusive"
 }

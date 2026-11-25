@@ -1,6 +1,6 @@
 /**
  * Focused W5 verdict tests: the post-resume check must be able to turn green
- * from a real success fixture, must stay red for blocked/failed/anti-tautology
+ * from a synthetic success fixture, must stay red for blocked/failed/anti-tautology
  * fixtures, and must not count an open attempt as closed.
  */
 
