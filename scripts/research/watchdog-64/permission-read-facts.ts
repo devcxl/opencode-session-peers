@@ -204,20 +204,22 @@ export function mayClaimClear(_result: FoldResult): false {
 
 /**
  * A fresh observation is `initial-unknown` only for an available empty journal.
- * Missing interface/snapshot or a malformed value is blocked, never clear.
+ * This is an **experiment readiness** gate for the W8 empty-journal probe, not
+ * a trusted recovery baseline. Missing interface/snapshot or a malformed value
+ * is blocked, never clear.
  */
-export function readyForFreshObservation(input: {
+export function readyForEmptyJournalExperiment(input: {
   readonly portAvailable: boolean
   readonly snapshot: SafeSnapshot | null
 }): {
-  readonly ready: boolean
+  readonly experimentReady: boolean
   readonly verdict: "initial-unknown" | "initial-pending" | "unsupported" | "garbled" | "unavailable"
 } {
-  if (!input.portAvailable) return { ready: false, verdict: "unsupported" }
-  if (input.snapshot === null) return { ready: false, verdict: "garbled" }
-  if (input.snapshot.kind === "garbled") return { ready: false, verdict: "garbled" }
-  if (input.snapshot.kind === "unavailable") return { ready: false, verdict: "unavailable" }
+  if (!input.portAvailable) return { experimentReady: false, verdict: "unsupported" }
+  if (input.snapshot === null) return { experimentReady: false, verdict: "garbled" }
+  if (input.snapshot.kind === "garbled") return { experimentReady: false, verdict: "garbled" }
+  if (input.snapshot.kind === "unavailable") return { experimentReady: false, verdict: "unavailable" }
   return input.snapshot.permission.state === "unknown"
-    ? { ready: true, verdict: "initial-unknown" }
-    : { ready: false, verdict: "initial-pending" }
+    ? { experimentReady: true, verdict: "initial-unknown" }
+    : { experimentReady: false, verdict: "initial-pending" }
 }

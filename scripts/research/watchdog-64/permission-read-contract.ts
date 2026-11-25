@@ -7,7 +7,6 @@
  */
 
 const WAIT_KEY = /^[0-9a-f]{32}$/u
-const MAX_REASON = 200
 
 export const PERMISSION_READ_CONTRACT_VERSION = 1 as const
 
@@ -83,11 +82,6 @@ const text = (value: unknown): string | null =>
 
 const integer = (value: unknown, minimum = 0): number | null =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= minimum ? value : null
-
-const boundedReason = (value: unknown): string | null => {
-  const reason = text(value)
-  return reason === null ? null : reason.slice(0, MAX_REASON)
-}
 
 export function isWaitKey(value: unknown): value is string {
   return typeof value === "string" && WAIT_KEY.test(value)
@@ -211,26 +205,47 @@ export function decodePermissionEvent(value: unknown): SafeEvent {
   return { kind: "journal", boot, incarnation, sessionID, ordinal, op, waitKey, at }
 }
 
-/** Classify a thrown stream failure without copying a raw message or payload. */
+const SAFE_ENDED_REASONS = new Set([
+  "journal head missing",
+  "journal head version mismatch",
+  "journal continuity gap",
+  "invalid journal metadata",
+  "journal ordinal gap",
+  "duplicate wait open",
+  "close without open",
+  "wait owner mismatch",
+  "journal reader ended",
+])
+
+/**
+ * Classify a thrown stream failure without copying a raw message, reason, tag or
+ * payload. Unknown tags/names become the fixed `unknown` code.
+ */
 export function decodeStreamFailure(error: unknown): SafeStreamFailure {
   const record = isRecord(error) ? error : {}
-  const tags = [
+  const exactTags = [
     typeof error === "object" && error !== null ? (error as { _tag?: unknown })._tag : undefined,
     typeof error === "object" && error !== null ? (error as { name?: unknown }).name : undefined,
     typeof error === "object" && error !== null
       ? (error as { constructor?: { name?: unknown } }).constructor?.name
       : undefined,
-  ]
-    .filter((value): value is string => typeof value === "string")
-    .join("|")
-  if (tags.includes("OverflowError")) {
+  ].filter((value): value is string => typeof value === "string")
+  const overflow =
+    exactTags.includes("SessionPermissionObservation.OverflowError") || exactTags.includes("OverflowError")
+  if (overflow) {
     const limit = integer(record["limit"])
     return { kind: "overflow", limit }
   }
-  if (tags.includes("EndedError")) {
-    return { kind: "ended", reason: boundedReason(record["reason"]) ?? "stream ended" }
+  const ended =
+    exactTags.includes("SessionPermissionObservation.EndedError") || exactTags.includes("EndedError")
+  if (ended) {
+    // Never copy an arbitrary error.reason. Only the host's fixed journal codes
+    // are retained; anything else becomes a fixed local code.
+    const raw = typeof record["reason"] === "string" ? record["reason"] : ""
+    const known = SAFE_ENDED_REASONS.has(raw) ? raw : "journal-ended"
+    return { kind: "ended", reason: known }
   }
-  return { kind: "error", tag: tags.length === 0 ? "unknown" : tags.slice(0, 80) }
+  return { kind: "error", tag: "unknown" }
 }
 
 export function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {

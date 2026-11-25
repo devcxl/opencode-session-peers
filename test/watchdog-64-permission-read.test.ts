@@ -17,7 +17,7 @@ import {
   foldPermissionEvents,
   initialVerdict,
   mayClaimClear,
-  readyForFreshObservation,
+  readyForEmptyJournalExperiment,
 } from "../scripts/research/watchdog-64/permission-read-facts.ts"
 import {
   PERMISSION_READ_RPC_ID,
@@ -171,24 +171,37 @@ interface FakeHandle {
 
 function fakeHandle(
   snapshotValue: unknown,
-  options: { readonly closeHangsOnce?: boolean; readonly noEvents?: boolean; readonly closeThrows?: boolean } = {},
+  options: {
+    readonly closeHangsOnce?: boolean
+    readonly noEvents?: boolean
+    readonly closeThrows?: boolean
+    readonly eventsThrows?: boolean
+  } = {},
 ): FakeHandle {
   const queue = eventQueue()
   let closed = 0
   let signal: AbortSignal | undefined
+  const base = {
+    snapshot: snapshotValue,
+    async close() {
+      closed += 1
+      if (options.closeHangsOnce === true && closed === 1) await new Promise(() => undefined)
+      if (options.closeThrows === true) throw new Error(SECRET)
+      queue.end()
+    },
+  }
+  const handle = options.eventsThrows === true
+    ? {
+        ...base,
+        get events(): AsyncIterable<unknown> {
+          throw new Error(SECRET)
+        },
+      }
+    : options.noEvents === true
+      ? base
+      : { ...base, events: queue.events }
   return {
-    handle: {
-      snapshot: snapshotValue,
-      ...(options.noEvents
-        ? {}
-        : { events: queue.events }),
-      async close() {
-        closed += 1
-        if (options.closeHangsOnce === true && closed === 1) await new Promise(() => undefined)
-        if (options.closeThrows === true) throw new Error(SECRET)
-        queue.end()
-      },
-    } as FakeHandle["handle"],
+    handle: handle as FakeHandle["handle"],
     queue,
     closed: () => closed,
     signal: () => signal,
@@ -197,19 +210,40 @@ function fakeHandle(
 
 function fakePort(
   fake: FakeHandle,
-  options: { readonly openHangs?: boolean; readonly openDelayMs?: number } = {},
-): { readonly session: Record<string, unknown>; readonly signal: () => AbortSignal | undefined } {
+  options: { readonly openHangs?: boolean; readonly openDelayMs?: number; readonly openGate?: boolean } = {},
+): {
+  readonly session: Record<string, unknown>
+  readonly signal: () => AbortSignal | undefined
+  readonly started: Promise<void>
+  readonly release: () => void
+  readonly calls: () => number
+} {
   let signal: AbortSignal | undefined
+  let calls = 0
+  let startedResolve!: () => void
+  let releaseResolve!: () => void
+  const started = new Promise<void>((resolve) => {
+    startedResolve = resolve
+  })
+  const gate = new Promise<void>((resolve) => {
+    releaseResolve = resolve
+  })
   return {
     session: {
       observePermissions: async (input: { readonly sessionID: string; readonly signal?: AbortSignal }) => {
+        calls += 1
         signal = input.signal
+        startedResolve()
+        if (options.openGate === true) await gate
         if (options.openHangs === true) await new Promise(() => undefined)
         if (options.openDelayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, options.openDelayMs))
         return fake.handle
       },
     },
     signal: () => signal,
+    started,
+    release: () => releaseResolve(),
+    calls: () => calls,
   }
 }
 
@@ -299,14 +333,26 @@ describe("the safe permission observation contract", () => {
     expect(initialVerdict(unavailable).verdict).toBe("unavailable")
     expect(initialVerdict(unavailable).claimsClear).toBe(false)
     expect(decodePermissionSnapshot({ available: true }).kind).toBe("garbled")
-    expect(readyForFreshObservation({ portAvailable: false, snapshot: null }).verdict).toBe("unsupported")
-    expect(readyForFreshObservation({ portAvailable: true, snapshot: null }).verdict).toBe("garbled")
+    expect(readyForEmptyJournalExperiment({ portAvailable: false, snapshot: null })).toMatchObject({
+      experimentReady: false,
+      verdict: "unsupported",
+    })
+    expect(readyForEmptyJournalExperiment({ portAvailable: true, snapshot: null })).toMatchObject({
+      experimentReady: false,
+      verdict: "garbled",
+    })
     expect(
-      readyForFreshObservation({
+      readyForEmptyJournalExperiment({
+        portAvailable: true,
+        snapshot: decodePermissionSnapshot(snapshot()),
+      }),
+    ).toMatchObject({ experimentReady: true, verdict: "initial-unknown" })
+    expect(
+      readyForEmptyJournalExperiment({
         portAvailable: true,
         snapshot: decodePermissionSnapshot(pendingSnapshot()),
-      }).verdict,
-    ).toBe("initial-pending")
+      }),
+    ).toMatchObject({ experimentReady: false, verdict: "initial-pending" })
   })
 
   test("only safe event fields leave the decoder; raw message/resource/nonce are dropped", () => {
@@ -352,6 +398,17 @@ describe("the safe permission observation contract", () => {
     const error = decodeStreamFailure(new Error(SECRET))
     expect(error.kind).toBe("error")
     expect(JSON.stringify(error)).not.toContain(SECRET)
+
+    const forgedEnded = decodeStreamFailure({
+      _tag: "SessionPermissionObservation.EndedError",
+      reason: SECRET,
+      message: SECRET,
+    })
+    expect(forgedEnded).toEqual({ kind: "ended", reason: "journal-ended" })
+    expect(JSON.stringify(forgedEnded)).not.toContain(SECRET)
+    const forgedTag = decodeStreamFailure({ _tag: SECRET, name: SECRET, message: SECRET })
+    expect(forgedTag).toEqual({ kind: "error", tag: "unknown" })
+    expect(JSON.stringify(forgedTag)).not.toContain(SECRET)
   })
 })
 
@@ -506,7 +563,102 @@ describe("the private permission-read plugin", () => {
     }
   })
 
-  test("a stream failure is reported as incomplete, not clear", async () => {
+  test("an unavailable snapshot is blocked and the handle is closed", async () => {
+    const fake = fakeHandle({
+      contractVersion: 1,
+      boot: "boot-w8",
+      incarnation: "incarnation-w8",
+      observedAt: 1,
+      available: false,
+      reason: "session-missing",
+    })
+    const port = fakePort(fake)
+    const { handlers, cleanup } = await start(port.session)
+    try {
+      const result = handleOf(await handlers.open!({ sessionID: "ses_w8" }))
+      expect(result.ok).toBe(false)
+      expect(result.blocked).toBe("snapshot-unavailable")
+      expect(result.closed).toBe(true)
+      expect(fake.closed()).toBe(1)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("wrong session or location and missing fields are blocked and closed", async () => {
+    for (const [value, blocked] of [
+      [snapshot({ sessionID: "ses_other" }), "session-mismatch"],
+      [snapshot({ location: { directory: "/other" } }), "location-mismatch"],
+      [snapshot({ sessionID: undefined }), "garbled-snapshot"],
+    ] as const) {
+      const fake = fakeHandle(value)
+      const port = fakePort(fake)
+      const { handlers, cleanup } = await start(port.session)
+      try {
+        const result = handleOf(await handlers.open!({ sessionID: "ses_w8" }))
+        expect(result.ok).toBe(false)
+        expect(result.blocked).toBe(blocked)
+        expect(fake.closed()).toBe(1)
+      } finally {
+        await cleanup()
+      }
+    }
+  })
+
+  test("three concurrent opens reserve at most two slots", async () => {
+    const fake = fakeHandle(snapshot())
+    const port = fakePort(fake)
+    const { handlers, cleanup } = await start(port.session)
+    try {
+      const results = await Promise.all([
+        handlers.open!({ sessionID: "ses_w8" }),
+        handlers.open!({ sessionID: "ses_w8" }),
+        handlers.open!({ sessionID: "ses_w8" }),
+      ])
+      const opened = results.map(handleOf).filter((result) => result.ok === true)
+      const blocked = results.map(handleOf).filter((result) => result.ok === false)
+      expect(opened).toHaveLength(2)
+      expect(blocked).toHaveLength(1)
+      expect(blocked[0]!.blocked).toBe("too-many-handles")
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("cleanup rejects new opens and closes a late handle from an in-flight open", async () => {
+    const fake = fakeHandle(snapshot())
+    const port = fakePort(fake, { openGate: true })
+    const { handlers, cleanup } = await start(port.session)
+    const opening = handlers.open!({ sessionID: "ses_w8" })
+    await port.started
+    const cleanupPromise = cleanup()
+    port.release()
+    const result = handleOf(await opening)
+    await cleanupPromise
+    await tick()
+    expect(result.ok).toBe(false)
+    expect(result.blocked).toBe("closing")
+    expect(fake.closed()).toBeGreaterThanOrEqual(1)
+    const afterCleanup = handleOf(await handlers.open!({ sessionID: "ses_w8" }))
+    expect(afterCleanup.blocked).toBe("closing")
+  })
+
+  test("an event iterator getter error is blocked and closes the handle", async () => {
+    const fake = fakeHandle(snapshot(), { eventsThrows: true })
+    const port = fakePort(fake)
+    const { handlers, cleanup } = await start(port.session)
+    try {
+      const result = handleOf(await handlers.open!({ sessionID: "ses_w8" }))
+      expect(result.ok).toBe(false)
+      expect(result.blocked).toBe("events-error")
+      await tick()
+      expect(fake.closed()).toBeGreaterThanOrEqual(1)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("a stream failure is reported as incomplete, not clear, and the handle closes", async () => {
     const fake = fakeHandle(snapshot())
     const port = fakePort(fake)
     const { handlers, cleanup } = await start(port.session)
@@ -514,8 +666,12 @@ describe("the private permission-read plugin", () => {
       const opened = handleOf(await handlers.open!({ sessionID: "ses_w8" }))
       fake.queue.fail(new Error(SECRET))
       await tick()
+      await tick()
+      await tick()
       const drained = handleOf(await handlers.drain!({ handleID: opened.handleID as string }))
       expect(drained.status).toBe("error")
+      expect(drained.closeConfirmed).toBe(true)
+      expect(fake.closed()).toBeGreaterThanOrEqual(1)
       expect(JSON.stringify(drained)).not.toContain(SECRET)
       const decoded = opened.snapshot as unknown as SafeSnapshot
       const folded = foldPermissionEvents({ snapshot: decoded, events: [], stream: "error" })
@@ -566,6 +722,7 @@ describe("the private permission-read plugin", () => {
       const result = handleOf(await handlers.close!({ handleID: opened.handleID as string }))
       expect(result.closed).toBe(false)
       expect(result.status).toBe("close-timeout")
+      expect(result.closeConfirmed).toBe(false)
       expect(Date.now() - started).toBeLessThan(500)
     } finally {
       await cleanup()
@@ -580,14 +737,57 @@ describe("the private permission-read plugin", () => {
       const opened = handleOf(await handlers.open!({ sessionID: "ses_w8" }))
       for (let index = 1; index <= 6; index += 1) fake.queue.push(journalEvent(index, "open", KEY_A))
       await tick()
+      await tick()
+      await tick()
       const drained = handleOf(await handlers.drain!({ handleID: opened.handleID as string }))
       expect(drained.status).toBe("overflow")
+      expect(drained.closeConfirmed).toBe(true)
+      expect(fake.closed()).toBeGreaterThanOrEqual(1)
       const folded = foldPermissionEvents({
         snapshot: opened.snapshot as unknown as SafeSnapshot,
         events: [],
         stream: "overflow",
       })
       expect(folded.verdict).toBe("incomplete")
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("ended and overflow pump termination close the host handle", async () => {
+    for (const mode of ["ended", "overflow"] as const) {
+      const fake = fakeHandle(snapshot())
+      const port = fakePort(fake)
+      const { handlers, cleanup } = await start(port.session, { bufferLimit: 4 })
+      try {
+        const opened = handleOf(await handlers.open!({ sessionID: "ses_w8" }))
+        if (mode === "ended") fake.queue.end()
+        else for (let index = 1; index <= 4; index += 1) fake.queue.push(journalEvent(index, "open", KEY_A))
+        await tick()
+        await tick()
+        const drained = handleOf(await handlers.drain!({ handleID: opened.handleID as string }))
+        expect(drained.status).toBe(mode)
+        expect(drained.closeConfirmed).toBe(true)
+        expect(fake.closed()).toBeGreaterThanOrEqual(1)
+      } finally {
+        await cleanup()
+      }
+    }
+  })
+
+  test("closing a pump-terminated handle preserves the terminal status and reports close confirmation", async () => {
+    const fake = fakeHandle(snapshot())
+    const port = fakePort(fake)
+    const { handlers, cleanup } = await start(port.session)
+    try {
+      const opened = handleOf(await handlers.open!({ sessionID: "ses_w8" }))
+      fake.queue.fail(new Error(SECRET))
+      await tick()
+      await tick()
+      const closed = handleOf(await handlers.close!({ handleID: opened.handleID as string }))
+      expect(closed.status).toBe("error")
+      expect(closed.closed).toBe(true)
+      expect(closed.closeConfirmed).toBe(true)
     } finally {
       await cleanup()
     }

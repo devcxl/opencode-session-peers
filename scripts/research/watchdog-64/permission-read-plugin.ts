@@ -4,8 +4,7 @@
  * snapshot/event projections, an in-memory handle registry and bounded cleanup.
  *
  * It never prompts, generates, grants, corrects, reads credentials or logs
- * messages/resources/nonces. The handle is the only shared object; only safe
- * allowlisted fields leave this plugin.
+ * messages/resources/nonces. Only safe allowlisted fields leave this plugin.
  */
 
 import { randomUUID } from "node:crypto"
@@ -28,6 +27,7 @@ const DEFAULT_BUFFER_LIMIT = 64
 const MAX_BUFFER_LIMIT = 256
 const DEFAULT_OPEN_TIMEOUT_MS = 2_000
 const DEFAULT_CLOSE_TIMEOUT_MS = 2_000
+const MAX_HANDLES = 2
 
 interface PermissionObservationHandle {
   readonly snapshot: unknown
@@ -42,7 +42,7 @@ interface PermissionObservationSession {
   }) => Promise<PermissionObservationHandle>
 }
 
-type HandleStatus = "watching" | "ended" | "overflow" | "error" | "closed" | "close-timeout"
+type HandleStatus = "watching" | "closing" | "ended" | "overflow" | "error" | "closed" | "close-timeout"
 
 interface HandleRecord {
   readonly id: string
@@ -51,9 +51,10 @@ interface HandleRecord {
   readonly events: SafeEvent[]
   readonly controller: AbortController
   readonly handle: PermissionObservationHandle
-  iterator: AsyncIterator<unknown> | null
+  readonly iterator: AsyncIterator<unknown>
   status: HandleStatus
   failure: SafeStreamFailure | null
+  closeConfirmed: boolean | null
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -96,51 +97,64 @@ export async function setupPermissionRead(context: Plugin.Context): Promise<() =
   const bufferLimit = boundedInteger(options["bufferLimit"], DEFAULT_BUFFER_LIMIT, 4, MAX_BUFFER_LIMIT)
   const openTimeoutMs = boundedInteger(options["openTimeoutMs"], DEFAULT_OPEN_TIMEOUT_MS, 20, 10_000)
   const closeTimeoutMs = boundedInteger(options["closeTimeoutMs"], DEFAULT_CLOSE_TIMEOUT_MS, 20, 10_000)
+  const locationDirectory =
+    typeof context.location?.directory === "string" ? context.location.directory : ""
   const session = context.session as unknown as PermissionObservationSession
   const portAvailable = typeof session.observePermissions === "function"
   const handles = new Map<string, HandleRecord>()
+  let inFlight = 0
+  let closing = false
 
-  const closeRecord = async (record: HandleRecord): Promise<boolean> => {
+  const closeHandle = async (record: HandleRecord): Promise<boolean> => {
     record.controller.abort()
-    const iterator = record.iterator
-    if (iterator !== null && typeof iterator.return === "function") {
+    if (typeof record.iterator.return === "function") {
       void Promise.resolve()
-        .then(() => iterator.return!())
+        .then(() => record.iterator.return!())
         .catch(() => undefined)
     }
-    const closed = await settleWithin(Promise.resolve().then(() => record.handle.close()), closeTimeoutMs)
-    record.status = closed ? "closed" : "close-timeout"
+    const closed = await settleWithin(
+      Promise.resolve().then(() => record.handle.close()),
+      closeTimeoutMs,
+    )
+    record.closeConfirmed = closed
     return closed
+  }
+
+  const closeAfterPump = (record: HandleRecord): void => {
+    void closeHandle(record).catch(() => {
+      record.closeConfirmed = false
+    })
   }
 
   const pump = (record: HandleRecord): void => {
     void (async () => {
       try {
         for (;;) {
-          const next = await record.iterator!.next()
+          const next = await record.iterator.next()
           if (record.status !== "watching") return
           if (next.done === true) {
             record.status = "ended"
+            closeAfterPump(record)
             return
           }
           if (record.events.length >= bufferLimit) {
             record.status = "overflow"
+            closeAfterPump(record)
             return
           }
           record.events.push(decodePermissionEvent(next.value))
+          if (record.events.length >= bufferLimit) {
+            record.status = "overflow"
+            closeAfterPump(record)
+            return
+          }
         }
       } catch (error) {
         record.failure = decodeStreamFailure(error)
         record.status = record.failure.kind === "overflow" ? "overflow" : "error"
+        closeAfterPump(record)
       }
     })()
-  }
-
-  const cleanup = async (): Promise<void> => {
-    for (const record of [...handles.values()]) {
-      await closeRecord(record)
-      handles.delete(record.id)
-    }
   }
 
   const definition = {
@@ -168,7 +182,7 @@ export async function setupPermissionRead(context: Plugin.Context): Promise<() =
           rpcID: PERMISSION_READ_RPC_ID,
           contractVersion: 1,
           portAvailable,
-          limits: { bufferLimit, openTimeoutMs, closeTimeoutMs },
+          limits: { bufferLimit, openTimeoutMs, closeTimeoutMs, maxHandles: MAX_HANDLES },
         }
       } catch {
         return { ok: false, reason: "invalid-input" }
@@ -176,11 +190,25 @@ export async function setupPermissionRead(context: Plugin.Context): Promise<() =
     },
 
     async open(input: unknown) {
+      let releaseSlot: (() => void) | null = null
       try {
         const source = inputRecord(input, ["sessionID"])
         const sessionID = requiredString(source, "sessionID")
         if (!portAvailable) return { ok: false, blocked: "unsupported", snapshot: null }
-        if (handles.size >= 2) return { ok: false, blocked: "too-many-handles", snapshot: null }
+        if (closing) return { ok: false, blocked: "closing", snapshot: null }
+        if (handles.size + inFlight >= MAX_HANDLES) {
+          return { ok: false, blocked: "too-many-handles", snapshot: null }
+        }
+        // Reserve the bounded slot synchronously before the first await. Three
+        // concurrent calls cannot all pass the limit.
+        inFlight += 1
+        let slotHeld = true
+        releaseSlot = () => {
+          if (!slotHeld) return
+          slotHeld = false
+          inFlight -= 1
+        }
+
         const controller = new AbortController()
         let timedOut = false
         const opening = Promise.resolve().then(() =>
@@ -219,16 +247,73 @@ export async function setupPermissionRead(context: Plugin.Context): Promise<() =
           controller.abort()
           return { ok: false, blocked: "open-error", snapshot: null }
         }
-        const snapshot = decodePermissionSnapshot(handle.snapshot)
-        if (snapshot.kind === "garbled") {
+        if (closing) {
           controller.abort()
-          await settleWithin(Promise.resolve().then(() => handle!.close()), closeTimeoutMs)
-          return { ok: false, blocked: "garbled-snapshot", snapshot }
+          closeLate(handle)
+          return { ok: false, blocked: "closing", snapshot: null }
         }
-        if (!isAsyncIterable(handle.events)) {
+        if (typeof handle.close !== "function") {
           controller.abort()
-          await settleWithin(Promise.resolve().then(() => handle.close()), closeTimeoutMs)
-          return { ok: false, blocked: "missing-events", snapshot }
+          return { ok: false, blocked: "invalid-handle", snapshot: null }
+        }
+        let rawSnapshot: unknown
+        try {
+          rawSnapshot = handle.snapshot
+        } catch {
+          controller.abort()
+          closeLate(handle)
+          return { ok: false, blocked: "snapshot-error", snapshot: null }
+        }
+        const snapshot = decodePermissionSnapshot(rawSnapshot)
+        if (snapshot.kind !== "available") {
+          controller.abort()
+          const closed = await settleWithin(
+            Promise.resolve().then(() => handle!.close()),
+            closeTimeoutMs,
+          )
+          return {
+            ok: false,
+            blocked: snapshot.kind === "unavailable" ? "snapshot-unavailable" : "garbled-snapshot",
+            snapshot,
+            closed,
+          }
+        }
+        if (snapshot.sessionID !== sessionID) {
+          controller.abort()
+          const closed = await settleWithin(
+            Promise.resolve().then(() => handle.close()),
+            closeTimeoutMs,
+          )
+          return { ok: false, blocked: "session-mismatch", snapshot, closed }
+        }
+        if (locationDirectory.length === 0 || snapshot.directory !== locationDirectory) {
+          controller.abort()
+          const closed = await settleWithin(
+            Promise.resolve().then(() => handle.close()),
+            closeTimeoutMs,
+          )
+          return { ok: false, blocked: "location-mismatch", snapshot, closed }
+        }
+        let iterator: AsyncIterator<unknown>
+        try {
+          if (!isAsyncIterable(handle.events)) {
+            controller.abort()
+            const closed = await settleWithin(
+              Promise.resolve().then(() => handle.close()),
+              closeTimeoutMs,
+            )
+            return { ok: false, blocked: "missing-events", snapshot, closed }
+          }
+          iterator = handle.events[Symbol.asyncIterator]()
+        } catch {
+          controller.abort()
+          closeLate(handle)
+          return { ok: false, blocked: "events-error", snapshot }
+        }
+        if (closing) {
+          controller.abort()
+          closeLate(handle)
+          return { ok: false, blocked: "closing", snapshot }
         }
         const record: HandleRecord = {
           id: randomUUID(),
@@ -237,15 +322,19 @@ export async function setupPermissionRead(context: Plugin.Context): Promise<() =
           events: [],
           controller,
           handle,
-          iterator: handle.events[Symbol.asyncIterator](),
+          iterator,
           status: "watching",
           failure: null,
+          closeConfirmed: null,
         }
         handles.set(record.id, record)
+        releaseSlot()
         pump(record)
         return { ok: true, handleID: record.id, snapshot, contractVersion: 1 }
       } catch {
         return { ok: false, reason: "invalid-input" }
+      } finally {
+        releaseSlot?.()
       }
     },
 
@@ -266,6 +355,7 @@ export async function setupPermissionRead(context: Plugin.Context): Promise<() =
           events: record.events.splice(0, maxEvents),
           status: record.status,
           failure: record.failure,
+          closeConfirmed: record.closeConfirmed,
         }
       } catch {
         return { ok: false, reason: "invalid-input" }
@@ -277,10 +367,12 @@ export async function setupPermissionRead(context: Plugin.Context): Promise<() =
         const source = inputRecord(input, ["handleID"])
         const handleID = requiredString(source, "handleID")
         const record = handles.get(handleID)
-        if (record === undefined) return { ok: true, handleID, closed: false, status: "unknown" }
+        if (record === undefined) return { ok: true, handleID, closed: false, status: "unknown", closeConfirmed: null }
         handles.delete(handleID)
-        const closed = await closeRecord(record)
-        return { ok: true, handleID, closed, status: record.status }
+        if (record.status === "watching") record.status = "closing"
+        const closed = await closeHandle(record)
+        if (record.status === "closing") record.status = closed ? "closed" : "close-timeout"
+        return { ok: true, handleID, closed, status: record.status, closeConfirmed: closed }
       } catch {
         return { ok: false, reason: "invalid-input" }
       }
@@ -289,7 +381,11 @@ export async function setupPermissionRead(context: Plugin.Context): Promise<() =
 
   const registration = await context.rpc.register(definition, handlers)
   return async () => {
-    await cleanup()
+    closing = true
+    for (const record of [...handles.values()]) {
+      await closeHandle(record)
+      handles.delete(record.id)
+    }
     await registration.dispose()
   }
 }
