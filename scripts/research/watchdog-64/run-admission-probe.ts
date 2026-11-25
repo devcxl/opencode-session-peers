@@ -57,6 +57,8 @@ import { InstanceLedger, stopOrThrow } from "./cleanup.ts"
 import {
   classifyAdmission,
   noQueueWhilePendingCheck,
+  observedAdmission,
+  sameGrantSnapshot,
   type AdmissionFacts,
   type AdmissionResult,
 } from "./admission-facts.ts"
@@ -170,6 +172,8 @@ interface TurnSnapshot {
     readonly phase: string
     readonly claimedGeneration: number | null
     readonly acceptedAt: number | null
+    readonly rejectedAt: number | null
+    readonly unknownAt: number | null
     readonly receiptPermitAt: number | null
     readonly receiptRefusalReason: string | null
     readonly recoveredAt: number | null
@@ -207,6 +211,8 @@ let scenarioError: string | null = null
 let result: AdmissionResult | null = null
 let timeline: TimelineEvent[] = []
 let sessionID: string | null = null
+let taskID: string | null = null
+let watchPaused = false
 let permissionID: string | null = null
 const measured: Record<string, unknown> = {}
 
@@ -318,6 +324,8 @@ function captureTurnState(raw: unknown): TurnSnapshot {
               phase: string(entry["phase"], "attempt.phase"),
               claimedGeneration: nullableNumber(entry["claimedGeneration"]),
               acceptedAt: nullableNumber(entry["acceptedAt"]),
+              rejectedAt: nullableNumber(entry["rejectedAt"]),
+              unknownAt: nullableNumber(entry["unknownAt"]),
               receiptPermitAt: nullableNumber(entry["receiptPermitAt"]),
               receiptRefusalReason: nullableString(entry["receiptRefusalReason"]),
               recoveredAt: nullableNumber(entry["recoveredAt"]),
@@ -535,6 +543,7 @@ try {
   sessionID = session.id
   checks.add("session.created", session.id.length > 0)
   let task = await enroll(session.id, "w7-enroll")
+  taskID = task.taskID
 
   const beginArgs = {
     action: "watch",
@@ -574,7 +583,7 @@ try {
     20_000,
   )
   const heldDiagnostics = await diagnostics()
-  const grantAtHeld = held.grant
+  const heldGrant = held.grant
   mark("held", {
     attemptPhase: lastAttempt(held)?.phase ?? null,
     actualPortCalls: heldDiagnostics.deliverySends,
@@ -638,48 +647,60 @@ try {
     ),
   })
   checks.equal("admission.portCall", portCall.deliverySends, sendsBefore + 1)
-  checks.equal("grant.unchanged", held.grant?.version, grantAtHeld?.version)
-  checks.equal("grant.generationUnchanged", held.grant?.generation, grantAtHeld?.generation)
 
-  // Wait for the real admission or a definite refusal.
+  // Admission evidence is an acceptedAt or a correction prompt that matches
+  // this task; a generic running execution state is only background.
   const admissionDeadline = Date.now() + 15_000
   let admissionState = await turnState(session.id, task.taskID)
-  let correctionPromptSeen = (await transcript(session.id)).includes("[session-peers correction]")
+  let correctionText = await transcript(session.id)
+  let correctionPromptSeen = correctionText.includes("[session-peers correction]")
+  let correctionPromptMatchesTask = correctionPromptSeen && correctionText.includes(task.taskID)
+  let admissionEvidence = observedAdmission({
+    acceptedAt: lastAttempt(admissionState)?.acceptedAt ?? null,
+    correctionPromptMatchesTask,
+    hostExecution: admissionState.host?.execution?.state ?? null,
+  })
   while (Date.now() < admissionDeadline) {
     admissionState = await turnState(session.id, task.taskID)
-    correctionPromptSeen = (await transcript(session.id)).includes("[session-peers correction]")
+    correctionText = await transcript(session.id)
+    correctionPromptSeen = correctionText.includes("[session-peers correction]")
+    correctionPromptMatchesTask = correctionPromptSeen && correctionText.includes(task.taskID)
+    admissionEvidence = observedAdmission({
+      acceptedAt: lastAttempt(admissionState)?.acceptedAt ?? null,
+      correctionPromptMatchesTask,
+      hostExecution: admissionState.host?.execution?.state ?? null,
+    })
     const phase = lastAttempt(admissionState)?.phase
-    if (
-      phase === "accepted" ||
-      phase === "rejected" ||
-      phase === "unknown" ||
-      admissionState.host?.execution?.state === "running" ||
-      correctionPromptSeen
-    ) {
-      break
-    }
+    if (admissionEvidence.admitted || phase === "rejected" || phase === "unknown") break
     await sleep(POLL_MS)
   }
-  const attemptPhaseAtAdmission = lastAttempt(admissionState)?.phase ?? null
-  const targetTurnStarted =
-    admissionState.host?.execution?.state === "running" || correctionPromptSeen
-  const admissionObserved =
-    attemptPhaseAtAdmission === "accepted" || targetTurnStarted
-  const listedAtAdmission = await api.listPermissions(session.id, layout.projectA)
-  const permissionAtAdmission = listedAtAdmission.some((request) => request.id === created.id)
+  const attemptAtAdmission = lastAttempt(admissionState)
+  const attemptPhaseAtAdmission = attemptAtAdmission?.phase ?? null
+  const listedAfterObservedAdmission = await api.listPermissions(session.id, layout.projectA)
+  const permissionAfterObservedAdmission = listedAfterObservedAdmission.some(
+    (request) => request.id === created.id,
+  )
   mark("admission", {
     attemptPhase: attemptPhaseAtAdmission,
+    acceptedAt: attemptAtAdmission?.acceptedAt ?? null,
     hostExecution: admissionState.host?.execution?.state ?? null,
     correctionPromptSeen,
-    admissionObserved,
-    permissionAtAdmission,
+    correctionPromptMatchesTask,
+    admissionObserved: admissionEvidence.admitted,
+    admissionEvidence: admissionEvidence.evidence,
+    backgroundRunning: admissionEvidence.backgroundRunning,
+    permissionAfterObservedAdmission,
   })
   checks.add("admission.observedRecorded", true, {
     attemptPhase: attemptPhaseAtAdmission,
-    targetTurnStarted,
-    observed: admissionObserved,
+    acceptedAt: attemptAtAdmission?.acceptedAt ?? null,
+    correctionPromptMatchesTask,
+    hostExecution: admissionState.host?.execution?.state ?? null,
+    admissionObserved: admissionEvidence.admitted,
+    admissionEvidence: admissionEvidence.evidence,
+    backgroundRunning: admissionEvidence.backgroundRunning,
   })
-  checks.add("admission.permissionStateRecorded", true, { permissionAtAdmission })
+  checks.add("admission.permissionStateRecorded", true, { permissionAfterObservedAdmission })
 
   // Follow the real correction turn: receipt/permit and progress/recovery are
   // recorded separately, never inferred from each other.
@@ -722,6 +743,17 @@ try {
   checks.equal("attempts.single", finalAttempts, 1)
   checks.add("permission.afterRecoveryRecorded", true, { pending: permissionAfterRecovery })
 
+  // Compare the post-release grant read with the held snapshot; the held
+  // object only supplies the snapshot, never a self-comparison.
+  const afterReleaseGrant = afterRecovery.grant
+  checks.add("grant.presentAfterRelease", afterReleaseGrant !== null, afterReleaseGrant)
+  checks.add(
+    "grant.unchanged",
+    sameGrantSnapshot(heldGrant, afterReleaseGrant),
+    { held: heldGrant, afterRelease: afterReleaseGrant },
+  )
+  checks.add("grant.taskActive", afterRecovery.task?.watchState === "active", afterRecovery.task?.watchState ?? null)
+
   const facts: AdmissionFacts = {
     effectAsk: created.effect === "ask",
     holdReached: heldDiagnostics.deliveryHeldCalls >= 1,
@@ -729,9 +761,14 @@ try {
     portCallsWhileHeld: heldDiagnostics.deliverySends,
     portCallsAfterRelease: portCall.deliverySends,
     permissionBeforeRelease,
-    admissionObserved,
-    permissionAfterAdmission: permissionAtAdmission,
+    admissionObserved: admissionEvidence.admitted,
+    permissionAfterObservedAdmission,
     attemptPhaseAfter: recoveryAttempt?.phase ?? receiptAttempt?.phase ?? attemptPhaseAtAdmission,
+    rejectedAt:
+      recoveryAttempt?.rejectedAt ??
+      receiptAttempt?.rejectedAt ??
+      attemptAtAdmission?.rejectedAt ??
+      null,
   }
   result = classifyAdmission(facts)
   checks.add("noQueueWhilePending", noQueueWhilePendingCheck(result), {
@@ -743,30 +780,39 @@ try {
   })
   checks.equal("reliabilityClaim", result.reliabilityClaim, false)
 
-  // Cleanup: clear the public permission, then pause the watcher after the
-  // measurement to prevent another automatic attempt.
+  // Cleanup order is pause first, then clear the permission: the pause closes
+  // new correction sends before the waiting request is released.
+  const pauseVersion = afterRecovery.task?.version ?? task.version
+  const paused = await pause(session.id, task.taskID, pauseVersion)
+  const pauseOutcome = isRecord(paused["outcome"]) ? paused["outcome"] : null
+  const pauseTask = isRecord(pauseOutcome?.["task"]) ? pauseOutcome["task"] : null
+  const pausedOk = pauseOutcome?.["ok"] === true && pauseTask?.["watchState"] === "paused"
+  watchPaused = pausedOk
+  mark("pause-cleanup", {
+    ok: pauseOutcome?.["ok"] ?? null,
+    watchState: pauseTask?.["watchState"] ?? null,
+    paused: pausedOk,
+  })
+  checks.add("cleanup.paused", pausedOk, {
+    ok: pauseOutcome?.["ok"] ?? null,
+    watchState: pauseTask?.["watchState"] ?? null,
+  })
   if (permissionID !== null) {
     try {
       await api.replyPermission(session.id, permissionID, "reject", layout.projectA)
       const cleared = (await api.listPermissions(session.id, layout.projectA)).length === 0
       mark("permission-cleared", { cleared })
-      checks.add("permission.cleared", cleared, cleared)
+      checks.add("cleanup.permissionCleared", cleared, cleared)
       permissionID = null
     } catch {
       // The measurement is complete; clearing is cleanup, not evidence.
     }
   }
-  const pauseVersion = afterRecovery.task?.version ?? task.version
-  const paused = await pause(session.id, task.taskID, pauseVersion)
-  const pauseOutcome = isRecord(paused["outcome"]) ? paused["outcome"] : null
-  mark("pause-cleanup", {
-    ok: pauseOutcome?.["ok"] ?? null,
-    watchState: isRecord(pauseOutcome?.["task"]) ? pauseOutcome["task"]["watchState"] : null,
-  })
 
   measured.sessionID = session.id
   measured.taskID = task.taskID
-  measured.grantAtHeld = grantAtHeld
+  measured.grantAtHeld = heldGrant
+  measured.grantAfterRelease = afterReleaseGrant
   measured.held = {
     attemptPhase: lastAttempt(held)?.phase ?? null,
     actualPortCalls: heldDiagnostics.deliverySends,
@@ -777,7 +823,7 @@ try {
     id: created.id,
     effect: created.effect,
     beforeRelease: permissionBeforeRelease,
-    atAdmission: permissionAtAdmission,
+    afterObservedAdmission: permissionAfterObservedAdmission,
     afterRecovery: permissionAfterRecovery,
   }
   measured.observer = {
@@ -787,9 +833,14 @@ try {
   }
   measured.admission = {
     attemptPhase: attemptPhaseAtAdmission,
-    targetTurnStarted,
+    acceptedAt: attemptAtAdmission?.acceptedAt ?? null,
+    hostExecution: admissionState.host?.execution?.state ?? null,
     correctionPromptSeen,
-    observed: admissionObserved,
+    correctionPromptMatchesTask,
+    admissionEvidence: admissionEvidence.evidence,
+    backgroundRunning: admissionEvidence.backgroundRunning,
+    observed: admissionEvidence.admitted,
+    permissionAfterObservedAdmission,
     actualPortCalls: portCall.deliverySends,
     elapsedMs: Date.now() - releaseAt,
   }
@@ -809,6 +860,21 @@ try {
   } catch {
     // The hold is released on the normal path; a failed release must not hide
     // the scenario result.
+  }
+  if (!watchPaused && rpc !== undefined && sessionID !== null && taskID !== null && instance !== undefined) {
+    try {
+      const state = await turnState(sessionID, taskID)
+      const version = state.task?.version
+      if (version !== undefined) {
+        const fence = await pause(sessionID, taskID, version)
+        const outcome = isRecord(fence["outcome"]) ? fence["outcome"] : null
+        const taskRaw = isRecord(outcome?.["task"]) ? outcome["task"] : null
+        watchPaused = outcome?.["ok"] === true && taskRaw?.["watchState"] === "paused"
+      }
+    } catch {
+      // Best-effort fencing; the final process stop remains the hard cleanup.
+    }
+    checks.add("cleanup.bestEffortPaused", watchPaused, { watchState: watchPaused ? "paused" : "not-paused" })
   }
   if (api !== undefined && sessionID !== null && permissionID !== null) {
     try {

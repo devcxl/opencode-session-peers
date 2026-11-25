@@ -1230,42 +1230,59 @@ The sequence is fixed:
 1. the target reports `begin` through the real stub turn and receives a
    limited-correction grant through the controlled RPC;
 2. the private delivery wrapper parks the executor after its real claim, with
-   `attempt=sending`, `actualPortCalls=0`, `hostExecution=idle`, and the grant
-   unchanged;
+   `attempt=sending`, `actualPortCalls=0`, `hostExecution=idle`, and a real held
+   grant snapshot;
 3. the probe sets an `ask` rule and creates a real pending permission through
    the public session permission API for the same idle target;
 4. no pause and no grant change happen; the wrapper is released;
-5. the probe records the real port call, target turn/admission, the permission
-   state at admission and after recovery, the receipt permit and the actual
-   progress/recovery reference.
+5. the probe records the real port call, the target admission evidence
+   (`acceptedAt` and/or a task-matching correction prompt; generic `running` is
+   background only), the later permission list, the receipt permit and the
+   actual progress/recovery reference;
+6. cleanup pauses the watcher **before** rejecting the permission, then stops
+   the process.
 
 **Measured negative finding** (report:
-`/tmp/opencode/opencode/watch64-W7-admission-report.0abcd3.json`):
+`/tmp/opencode/opencode/watch64-W7-admission-report.e3a629.json`):
 
 - held: `attempt=sending`, actual port calls `0`, wrapper entries `1`, host
   execution `idle`, grant `granted` version 1/generation 1;
-- permission: public creation returned `effect=ask`; pending before release;
+- permission: public creation returned `effect=ask`; the same ID was pending in
+  the real list before release;
 - observer: during the 5 s best-effort wait the observer produced no sample
   (`observation=null`, `sawPermissionWait=false`); this is recorded separately
   and is **not** claimed as observed waiting;
-- released: real port call `1` after 19 ms, permission still pending at that
+- released: real port call `1` after 17 ms, permission still pending at that
   sample;
-- admission/turn: target turn started, correction prompt present, attempt
-  sampled as `recovered`; permission still pending at the post-admission
-  sample. The receipt had `permitAt` and the progress report had `recoveredAt`
-  with a real `harness-stub-result-...` reference;
-- permission still pending after recovery; exactly one attempt; the permission
-  was pending before release and remained pending through receipt/recovery;
+- admission/turn: `acceptedAt` was present, the correction prompt matched the
+  target task, the host execution was `running` as background, and the attempt
+  was sampled as `recovered`; the same permission ID was still pending in the
+  real list after the observed admission. The receipt had `permitAt` and the
+  progress report had `recoveredAt` with a real
+  `harness-stub-result-...` reference;
+- permission was pending before release, after the observed admission and after
+  recovery; exactly one attempt;
+- cleanup: watcher paused first (`cleanup.paused=true`), then the permission was
+  rejected (`cleanup.permissionCleared=true`);
+- grant: a fresh post-release `turnState` read matched the held state/version/
+  generation/mode and the task was active; the grant was not changed;
 - verdict: `unsafe-admission-reproduced`; `noQueueWhilePending=false`;
   `reliabilityClaim=false`.
 
-The report has **36 checks / 35 green / 1 failed**: the failed check is the
-intended `noQueueWhilePending`; all setup, barrier, admission, receipt,
-recovery, one-attempt, cleanup and isolation checks are green. This is a red
-candidate/private-composition result, not a production reliability claim: the
-public pending permission coexisted with the real queue admission and the
-target turn. The receipt permit is recorded separately from recovery; a permit
-is not treated as recovery.
+This is a **cross-time two-sample** finding, not an atomic admission-instant
+measurement: the same permission ID was pending in the real list before release
+and in the real list after the observed admission, and the probe did not call
+`reply` or cleanup in between. “Pending at the exact admission instant” is an
+inference from the candidate host's pending lifecycle and the probe's own
+write control, not an atomic measurement.
+
+The report has **38 checks / 37 green / 1 failed**: the failed check is the
+intended `noQueueWhilePending`; all setup, barrier, admission-evidence,
+receipt, recovery, one-attempt, grant, cleanup and isolation checks are green.
+Unknown is never treated as refusal: only an explicit `rejected` outcome with a
+ledger `rejectedAt` can be `safe-refused`; an empty later permission sample is
+inconclusive, not a safe pass. The receipt permit is recorded separately from
+recovery; a permit is not treated as recovery.
 
 The tested tuple is `2.3.0-watchdog-lifecycle.1/linux/x64`. Production's allowed
 correction tuple is `2.3.0-watchdog-location.1/linux/x64`; the report records
@@ -1273,17 +1290,23 @@ correction tuple is `2.3.0-watchdog-location.1/linux/x64`; the report records
 or substituted. The hold is injected; this does not prove a genuinely slow host
 port, production entry behavior, or exactly-once admission. The pending
 permission came from the public permission API, not a real tool call. Only one
-attempt was allowed; after the measurement the runner cleared the permission
-and paused the watcher.
+attempt was allowed; after the measurement the runner paused the watcher and
+then cleared the permission.
 
 Isolation: live registry digest stayed
 `de70de84742f9f7b5a82a6299ace0377`; artifact SHA-256 stayed
 `2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`; the
-instance (pid 1964194, port 36609) stopped after SIGTERM with the port closed;
+instance (pid 1982486, port 45505) stopped after SIGTERM with the port closed;
 the stub stopped; the permission was rejected; the scratch tree is retained
 because the run is intentionally red.
 
-## Known limits
+The earlier report `watchdog-W7-admission-report.0abcd3.json` is retained as
+historical evidence. Its grant `unchanged` checks compared the held snapshot
+with the same object, so they cannot be cited as a measured grant comparison;
+its before/after pending-permission samples and its host turn/receipt/recovery
+facts remain valid. The corrected run is `e3a629.json` above.
+
+## Known limits## Known limits
 
 - No exactly-once or power-loss claim; the journal shares the Bus durable
   transaction boundary but does not add cluster fencing.

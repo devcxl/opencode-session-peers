@@ -508,6 +508,8 @@ interface SafeCorrectionAttempt {
   readonly claimedAt: number | null
   readonly claimedGeneration: number | null
   readonly acceptedAt: number | null
+  readonly rejectedAt: number | null
+  readonly unknownAt: number | null
   readonly receiptAt: number | null
   readonly receiptPermitAt: number | null
   readonly receiptRefusalReason: string | null
@@ -2383,6 +2385,8 @@ export async function setupWatchProbe(
                   claimedAt: attempt.claimedAt ?? null,
                   claimedGeneration: attempt.claimedGeneration ?? null,
                   acceptedAt: attempt.acceptedAt ?? null,
+                  rejectedAt: attempt.rejectedAt ?? null,
+                  unknownAt: attempt.unknownAt ?? null,
                   receiptAt: attempt.receiptAt ?? null,
                   receiptPermitAt: attempt.receiptPermitAt ?? null,
                   receiptRefusalReason: attempt.receiptRefusalReason ?? null,
