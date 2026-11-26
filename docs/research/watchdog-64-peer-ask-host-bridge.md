@@ -109,3 +109,42 @@ used. No guard v3, old/non-participating writer, cross-process, hot-reload,
 physical dispatch, production tuple or whole-host clear is proven. This index
 adds no host source, migration, fixture, guard, tuple or artifact change; no
 W1–W10 document is changed; no push/PR/issue is made.
+
+## Later v3-worktree test: v2 `promote` has no target identity
+
+The host root pinned throughout this index (`745c2b8`) does not contain the
+following files. They belong to the separate local v3 research worktree at
+`/home/devcxl/Projects/OpenCodePlugins/opencode-session-peers/.worktrees/watchdog-64-host-verification/.host-source-permission-w5/.worktrees/watchdog-guard-v3`,
+local commit `4dd626d7eaa613b1ec3dc0f1bcd489919af7c1c1`, and are not present in
+this integration repository:
+
+- `docs/research/watchdog-64-promote-identity-gap.md`
+- `packages/core/test/plugin/session-permission-wait-promote-identity.test.ts`
+
+Those paths are relative to that host worktree. This is a **v2 guard seam**
+probe (`PluginHost.experimental.permissionWaitGuard`), not a v3 guard test.
+
+The test uses the host-library injected fake graph with real SQLite, real
+projector and default `Bus.node` (`events.persist=false`). `seam.promote` accepts
+only `sessionID` and no target `inboxID`; an empty inbox yields
+`delivered/promoted: 0`. With a guarded queue and an ordinary unmarked steer in
+the same SQLite graph, the real `SessionInbox.promote` order processes the steer
+first; while a form is pending, the seam returns `delivered/promoted: 1` but the
+target inbox row, marker and requirement all remain and no message exists for
+that target. A second call is blocked; after cancelling the form, an explicit
+third call projects the target by its exact inbox ID.
+
+Focused evidence: **2 pass / 0 fail / 42 expects**; adjacent regression with the
+original research file: **11 pass / 0 fail / 80 expects**; core typecheck
+**2,044 files, 0 errors**. All are local isolated tests.
+
+`delivered/promoted` is not a target-specific receipt. The real correction
+caller's target-verification rule is unchanged, and this does not prove the model
+read a message, a runner is idle, or a physical network send occurred. Ordinary
+unmarked rows are outside the research guard by design, so this is not a v2
+contract violation and not a proven production vulnerability.
+
+This does not cover a complete host process, the real `.5` binary, the v3 guard,
+a real runner or the network. The `.5` artifact is unchanged; the production
+observation allowlist remains empty and #64 remains incomplete. No production
+source, source-host migration, auth/config/env or tuple change was made.
