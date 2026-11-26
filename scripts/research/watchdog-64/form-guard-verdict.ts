@@ -378,9 +378,14 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
   }
   if (
     !readIs(facts.global.read, { status: "unknown", global: "pending" }) ||
-    facts.global.admit?.status === "admitted"
+    facts.global.admit === null ||
+    (facts.global.admit.status !== "blocked" && facts.global.admit.status !== "unknown")
   ) {
-    return result("mismatch", "global form wait did not make the research read unknown or admitted", "observed")
+    return result(
+      "mismatch",
+      "global form wait did not make the research read unknown with a blocked/unknown admission",
+      "observed",
+    )
   }
 
   if (

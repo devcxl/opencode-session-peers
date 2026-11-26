@@ -405,6 +405,9 @@ describe("the W10 verdict scaffold", () => {
       classifyFormGuard(facts({ global: { ...facts().global, admit: admit({ status: "admitted" }) } })).green,
     ).toBe(false)
     expect(
+      classifyFormGuard(facts({ global: { ...facts().global, admit: null } })).green,
+    ).toBe(false)
+    expect(
       classifyFormGuard(
         facts({
           global: {
