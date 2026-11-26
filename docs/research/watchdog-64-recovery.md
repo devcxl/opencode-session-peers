@@ -850,3 +850,16 @@ Not implemented/verified: a production verified host observation adapter/runtime
 tuple, production resume enablement, real-host multiprocess/fault/full
 recovery acceptance. No model
 force/clear-unknown path is exposed; `resume`/`transfer` remain unavailable.
+
+## `.5` / W10 research boundary cross-reference
+
+The adjacent [W10 host-capability section](watchdog-64-host-capability.md#w10-private-participating-permissionform-guard-probe-5-candidate)
+and its [actual W10 report](/tmp/opencode/opencode/watch64-W10-form-guard-report.6b24fdaf-7606-4ddb-af92-d174b624ff6e.json)
+record participating permission+form evidence only. They do not provide a
+trusted whole-host wait-ownership observation, do not fix W6/W7, and do not
+close the delivery-commit-to-runner-start window.
+
+Production `VERIFIED_OBSERVATION_TUPLES` remains empty, so the alert
+transfer-only gate still refuses and production `limited`/`resume` remains
+unavailable. This cross-reference does not claim that `.5` is in production or
+that its coverage is wider than the cited participating evidence.
