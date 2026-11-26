@@ -84,7 +84,9 @@ Related ask/evidence/tool focused tests:
 
 All ordering is via Deferred-style gates and held promises; no sleep is used to
 prove an order. The timeout test uses `askTimeoutMs: 0`, so the wait returns from
-its existing deadline without a sleep.
+its existing deadline without a sleep. An `afterEach` releases every harness
+gate and aborts every local wait, so a failed assertion cannot leave a gate or
+port fiber stranded.
 
 ## Non-claims / unverified
 

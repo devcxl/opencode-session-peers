@@ -7,14 +7,18 @@
  * authentication or proof that any journal/runner state exists.
  */
 
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 
 import type { PeerAskWait } from "../src/host/tools.ts"
 import { toolRegistrar } from "../src/host/tools.ts"
 import { peersTool, type PeersToolDeps } from "../src/tool.ts"
-import { barrier, controllablePort, waiterHarness } from "./fixtures/peer-ask-waiter.ts"
+import { barrier, controllablePort, releaseActive, waiterHarness } from "./fixtures/peer-ask-waiter.ts"
 
 const ASK = { to: "Docs site", message: "Is the API frozen?" }
+
+afterEach(() => {
+  releaseActive()
+})
 
 describe("private peer-ask waiter port", () => {
   test("does not write or prompt while open is pending; after open asks normally", async () => {

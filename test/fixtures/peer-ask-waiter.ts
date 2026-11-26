@@ -16,6 +16,14 @@ import type { PluginStorage } from "../../src/host/storage.ts"
 import type { Roster } from "../../src/peers/roster.ts"
 import { fakePluginStorage, fakeStorage, type FakeStorage } from "../fake-storage.ts"
 
+const active: Array<{ releaseAll(): void }> = []
+
+/** Releases every harness/port created by the current test (used from afterEach). */
+export function releaseActive(): void {
+  for (const item of active) item.releaseAll()
+  active.length = 0
+}
+
 export interface Barrier {
   readonly entered: Promise<void>
   readonly release: Promise<void>
@@ -58,6 +66,8 @@ export interface WaiterHarness {
   invoke(input: unknown, signal: AbortSignal, port?: PeerAskWait): Promise<ActionResult>
   askID(): string | undefined
   reply(askID: string, text: string): Promise<void>
+  /** Failure cleanup: release every gate and abort every local wait. */
+  releaseAll(): void
 }
 
 const CALLER = "ses_aaaa1111"
@@ -200,6 +210,15 @@ export function waiterHarness(
     },
     askID: () => askWrites.at(-1),
     reply: (askID, text) => storage.replies.write(askID, { askID, fromSessionID: TARGET, fromTitle: "Docs site", text }),
+    releaseAll() {
+      gates.asksWrite?.open()
+      gates.asksRemove?.open()
+      gates.repliesRead?.open()
+      gates.repliesRemove?.open()
+      harness.promptBarrier?.open()
+      for (const item of waits.values()) item.controller.abort()
+      waits.clear()
+    },
   }
   return harness
 }
@@ -215,6 +234,7 @@ export interface PortControl {
   releaseClose(): void
   setOpenError(error: unknown): void
   setCloseError(error: unknown): void
+  releaseAll(): void
 }
 
 export function controllablePort(
@@ -244,7 +264,7 @@ export function controllablePort(
       }
     },
   }
-  return {
+  const control: PortControl = {
     port,
     openStarted: open.entered,
     closeStarted: close.entered,
@@ -258,5 +278,11 @@ export function controllablePort(
     setCloseError: (error) => {
       closeError = error
     },
+    releaseAll: () => {
+      open.open()
+      close.open()
+    },
   }
+  active.push(control)
+  return control
 }
