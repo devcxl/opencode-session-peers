@@ -6,25 +6,30 @@ tuple or artifact was changed. The fixed `.5` candidate is untouched at SHA-256
 
 The host evidence is from the local-only worktree
 `/home/devcxl/Projects/OpenCodePlugins/opencode-session-peers/.worktrees/watchdog-64-host-verification/.host-source-permission-w5`
-at HEAD `f0b3167` (source snapshot `91dd9b8`). Those commits, source files and
-paths exist only in this local history; this record does not claim they are
-available upstream.
+at host commit `f0b3167` (source snapshot `91dd9b8`). Those commits, source
+files and paths exist only in this local history; this record does not claim
+they are available upstream.
 
 ## Evidence
 
-`packages/core/test/session-delivery-gap.test.ts` builds a local in-memory
-graph with real `SessionInbox`, wait-guard/projector, `Permission`, form journal,
+`packages/core/test/session-delivery-gap.test.ts` builds a local test graph
+with real `SessionInbox`, wait-guard/projector, `Permission`, form journal,
 a test coordinator over the real `SessionRunner.drain`, and the local
-`TestLLM`. It does not start a host/server, call an external model or read
-credentials.
+in-memory `TestLLM`. It does not start a host/server, call an external model or
+read credentials.
 
-- A real `admitGuarded` creates marker + requirement + guard state. When the
-  matching `InboxDelivered` transaction commits, the post-commit Deferred
-  barrier observes: zero inbox rows, exactly one message with the same
-  inbox/message ID and `type: "user"`, zero marker rows, zero requirement rows,
-  and an empty `event` table. Full event persistence is not enabled; the empty
-  event table is also checked inside the post-commit barrier, not only before
-  delivery.
+- `insertSession` first explicitly calls
+  `SessionWaitGuard.initialize(sessionID)`, so the guard is pre-initialized
+  before any admission. A real `admitGuarded` then creates a marker +
+  requirement; it does not create the guard itself. The test checks that the
+  pre-existing guard row has `permission_open_count = 0`,
+  `version = SessionWaitGuard.Version` and
+  `coverage = SessionWaitGuard.Coverage`. When the matching
+  `InboxDelivered` transaction commits, the post-commit Deferred barrier
+  observes: zero inbox rows, exactly one message with the same inbox/message ID
+  and `type: "user"`, zero marker rows, zero requirement rows, and an empty
+  `event` table. Full event persistence is not enabled; the empty event table
+  is also checked inside the post-commit barrier, not only before delivery.
 - Inside that barrier the test opens a real `Permission.Service.ask` request
   (pending journal/guard), and in a separate variant forks a real
   `Permission.Service.assert` fiber and waits for its `Asked` event. After
@@ -74,6 +79,7 @@ bun run script/test.ts \
 ```
 
 The focused commands use the local `TestLLM` and do not enable credentials or
-full `events.persist`. Local verification also passed `bun run typecheck:tsc`
-and `bun x oxlint packages/core/test/session-delivery-gap.test.ts` with no
-findings.
+full `events.persist`. The TypeScript and oxlint checks passed locally. The
+`packages/core/test/session-delivery-gap.test.ts` path is under the host root;
+the type check ran from the host's `packages/core` directory and oxlint ran
+from the host root.
