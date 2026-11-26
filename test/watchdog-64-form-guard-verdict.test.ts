@@ -535,6 +535,89 @@ describe("the W10 verdict scaffold", () => {
     ).toBe(false)
   })
 
+  test("post-admission reads are bound to their own session and capability", () => {
+    const wrongPermissionSession = classifyFormGuard(
+      facts({
+        permissionPending: {
+          ...facts().permissionPending,
+          readAfterAdmit: read({
+            sessionID: FOREIGN,
+            permission: "pending",
+            permissionOpenCount: 1,
+          }),
+        },
+      }),
+    )
+    expect(wrongPermissionSession.green).toBe(false)
+    expect(wrongPermissionSession.verdict).toBe("mismatch")
+
+    const wrongPermissionCapability = classifyFormGuard(
+      facts({
+        permissionPending: {
+          ...facts().permissionPending,
+          readAfterAdmit: read({
+            permission: "pending",
+            permissionOpenCount: 1,
+            capability: { ...CAPABILITY, version: 1 } as unknown as FormGuardCapability,
+          }),
+        },
+      }),
+    )
+    expect(wrongPermissionCapability.green).toBe(false)
+    expect(wrongPermissionCapability.verdict).toBe("mismatch")
+
+    const wrongFormSession = classifyFormGuard(
+      facts({
+        formPending: {
+          ...facts().formPending,
+          readAfterAdmit: read({ sessionID: RESEARCH, form: "pending", inboxPending: 0, markers: 0 }),
+        },
+      }),
+    )
+    expect(wrongFormSession.green).toBe(false)
+    expect(wrongFormSession.verdict).toBe("mismatch")
+
+    const wrongFormCapability = classifyFormGuard(
+      facts({
+        formPending: {
+          ...facts().formPending,
+          readAfterAdmit: read({
+            sessionID: FORM,
+            form: "pending",
+            inboxPending: 0,
+            markers: 0,
+            capability: { ...CAPABILITY, productionEligible: true } as unknown as FormGuardCapability,
+          }),
+        },
+      }),
+    )
+    expect(wrongFormCapability.green).toBe(false)
+    expect(wrongFormCapability.verdict).toBe("mismatch")
+
+    expect(
+      classifyFormGuard(
+        facts({
+          permissionPending: {
+            ...facts().permissionPending,
+            read: read({ permission: "pending", permissionOpenCount: 1, guardVersion: 1 }),
+          },
+        }),
+      ).green,
+    ).toBe(false)
+  })
+
+  test("global cancel confirmation is part of the pure verdict", () => {
+    const notCancelled = classifyFormGuard(
+      facts({ global: { ...facts().global, cancelled: false } }),
+    )
+    expect(notCancelled.green).toBe(false)
+    expect(notCancelled.verdict).toBe("mismatch")
+    expect(notCancelled.globalFormCoverage).toBe("not-observed")
+    expect(
+      classifyFormGuard(facts({ global: { ...facts().global, cancelled: null } })).green,
+    ).toBe(false)
+  })
+
   test("global form coverage is not green when not observed, and an admitted global wait is mismatch", () => {
     expect(
       classifyFormGuard(

@@ -130,6 +130,7 @@ const globalObserved = (facts: W10ExperimentFacts): boolean =>
   facts.global.attempted &&
   facts.global.observed &&
   facts.global.listedBefore &&
+  facts.global.cancelled === true &&
   facts.global.stillPending &&
   facts.global.publicInboxBefore !== null &&
   facts.global.publicInboxAfter !== null &&
@@ -250,8 +251,10 @@ function identitiesOk(facts: W10ExperimentFacts): string | null {
     { name: "foreign.read", response: facts.foreign.read, expected: foreign },
     { name: "foreign.admit", response: facts.foreign.admit, expected: foreign },
     { name: "permissionPending.read", response: facts.permissionPending.read, expected: research },
+    { name: "permissionPending.readAfterAdmit", response: facts.permissionPending.readAfterAdmit, expected: research },
     { name: "permissionPending.admit", response: facts.permissionPending.admit, expected: research },
     { name: "formPending.read", response: facts.formPending.read, expected: form },
+    { name: "formPending.readAfterAdmit", response: facts.formPending.readAfterAdmit, expected: form },
     { name: "formPending.admit", response: facts.formPending.admit, expected: form },
     { name: "formCancelledAdmission.read", response: facts.formCancelledAdmission.read, expected: form },
     { name: "formCancelledAdmission.result", response: facts.formCancelledAdmission.result, expected: form },
@@ -360,6 +363,7 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
       global: "none",
       inbox: 0,
       markers: 0,
+      guardVersion: 2,
     }) ||
     facts.permissionPending.admit?.status !== "blocked" ||
     facts.permissionPending.admit.reason !== "wait-pending"

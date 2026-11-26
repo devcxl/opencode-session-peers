@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from "node:crypto"
-import { mkdirSync, mkdtempSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync } from "node:fs"
 import { join } from "node:path"
 
 import { readLiveService, MISSING } from "../../harness/isolation.ts"
@@ -35,10 +35,16 @@ import {
   type FormGuardRead,
 } from "./form-guard-contract.ts"
 import { inspectFormGuardDb } from "./form-guard-db.ts"
-import { exclusiveReportPath, finalizeScratch, writeReportExclusive } from "./form-guard-report.ts"
+import {
+  exclusiveReportPath,
+  finalizeOutcome,
+  finalizeScratch,
+  reportWriteFailure,
+  writeReportExclusive,
+} from "./form-guard-report.ts"
 import { formGuardPreflight } from "./form-guard-preflight.ts"
 import { createFormGuardRpc, type FormGuardRpc } from "./form-guard-rpc.ts"
-import { awaitFormGuardBoot, spawnFormGuardInstance } from "./form-guard-start.ts"
+import { FormGuardSpawnError, awaitFormGuardBoot, spawnFormGuardInstance } from "./form-guard-start.ts"
 import {
   classifyFormGuard,
   confirmedFormGuardAdmissions,
@@ -124,6 +130,7 @@ const blockedReport = (reason: string, extra: Record<string, unknown> = {}): Rec
   productionEligible: false,
   claimsWholeHostClear: false,
   report: null,
+  isolation: { spawnState: "not-attempted", candidateSpawned: false, cleanupConfirmed: false },
   ...extra,
 })
 
@@ -143,20 +150,39 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
 
   const checks = new Checks()
   let scratchRoot: string
+  try {
+    scratchRoot = mkdtempSync(join(ensureScratchRoot(env), "watchdog-64-form-guard-"))
+  } catch {
+    return blockedReport("scratch-preparation-failed", {
+      resources: { scratchRoot: null, created: false, retained: false, removed: false },
+    })
+  }
   let layout: ReturnType<typeof candidateLayout>
   let baseEnvironment: NodeJS.ProcessEnv
   try {
-    scratchRoot = mkdtempSync(join(ensureScratchRoot(), "watchdog-64-form-guard-"))
     layout = candidateLayout(scratchRoot, "form-guard", FORM_GUARD_ARTIFACT.channel)
     mkdirSync(join(layout.root, "home"), { recursive: true, mode: 0o700 })
     mkdirSync(join(layout.root, "tmp"), { recursive: true, mode: 0o700 })
     prepareScratch(layout, { plugins: [{ package: PLUGIN_DIR, options: {} }] })
     baseEnvironment = probeEnvironment(env, layout.root, join(layout.root, "form-guard-probe.jsonl"))
   } catch {
-    return blockedReport("scratch-preparation-failed")
+    // The scratch root exists on disk; report it as retained instead of
+    // pretending the failed preparation left nothing behind.
+    const created = existsSync(scratchRoot)
+    return blockedReport("scratch-preparation-failed", {
+      resources: { scratchRoot, created, retained: created, removed: false },
+    })
   }
-  const liveServicePath = serviceJsonPath(env)
-  const liveBefore = readLiveService(liveServicePath)
+  let liveServicePath: string
+  let liveBefore: ReturnType<typeof readLiveService>
+  try {
+    liveServicePath = serviceJsonPath(env)
+    liveBefore = readLiveService(liveServicePath)
+  } catch {
+    return blockedReport("live-service-unreadable", {
+      resources: { scratchRoot, created: true, retained: true, removed: false },
+    })
+  }
   const ledger = new InstanceLedger<InstanceHandle>((handle) => handle.stop())
 
   let instance: InstanceHandle | undefined
@@ -164,7 +190,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
   let api: HostApi | undefined
   let scenarioError: string | null = null
   let stage = "setup"
-  let candidateSpawned = false
+  let spawnState: "not-attempted" | "spawn-failed" | "spawn-no-pid" | "spawn-error" | "tracked" = "not-attempted"
   let result: W10Result | null = null
   let stopped = false
   let portClosed = false
@@ -230,7 +256,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       bootTimeoutMs: BOOT_TIMEOUT_MS,
       env: baseEnvironment,
     })
-    candidateSpawned = true
+    spawnState = "tracked"
     instance = spawned.handle
     ledger.add("candidate", instance)
     stage = "boot"
@@ -310,7 +336,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       (item) => item.id === firstForm.id,
     )
     formPendingInbox = (await api.inbox(formSessionID)).length
-    formPendingMarkers = formPendingRead.markers
+    formPendingMarkers = formPendingReadAfter.markers
     await api.cancelForm(formSessionID, firstForm.id, layout.projectA)
 
     formCancelledResult = await callAdmit(rpc, formSessionID, FIXED_TEXT)
@@ -411,24 +437,41 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       })
     }
   } catch (error) {
+    if (stage === "spawn" && spawnState === "not-attempted") {
+      spawnState = error instanceof FormGuardSpawnError ? error.code : "spawn-failed"
+    }
     scenarioError = safeStageError(stage, error)
   } finally {
-    const cleanup = await ledger.stopUnconfirmed()
     const record = ledger.records.find((entry) => entry.phase === "candidate")
     if (record !== undefined) {
+      const cleanup = await ledger.stopUnconfirmed()
       stopped = record.state === "stopped"
       portClosed = record.last?.portClosed === true
       scratchConfirmed = stopped && portClosed
+      checks.add("isolation.finalCleanup", cleanup.confirmed, {
+        unconfirmed: ledger.unconfirmed.map((entry) => entry.phase),
+      })
+      if (!cleanup.confirmed) scenarioError ??= "candidate-server-not-stopped"
+    } else {
+      // Nothing was tracked: never report a confirmed shutdown for a spawn that
+      // failed, returned no pid, or was never attempted.
+      stopped = false
+      portClosed = false
+      scratchConfirmed = false
+      if (spawnState === "tracked") scenarioError ??= "candidate-untracked"
     }
     instance = undefined
-    checks.add("isolation.finalCleanup", cleanup.confirmed, {
-      unconfirmed: ledger.unconfirmed.map((entry) => entry.phase),
-    })
-    if (!cleanup.confirmed) scenarioError ??= "candidate-server-not-stopped"
   }
 
   stage = "hashes"
-  const liveAfter = readLiveService(liveServicePath)
+  let liveAfter: ReturnType<typeof readLiveService> | null = null
+  let liveAfterFailed = false
+  try {
+    liveAfter = readLiveService(liveServicePath)
+  } catch {
+    liveAfterFailed = true
+    scenarioError ??= "hashes:live-service-error"
+  }
   let candidateHashAfter = ""
   let previousW9HashAfter = ""
   let previousW8HashAfter = ""
@@ -443,7 +486,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
     hashAfterFailed = true
     scenarioError ??= "hashes:hash-after-error"
   }
-  const liveUntouched = liveBefore.digest === liveAfter.digest
+  const liveUntouched = !liveAfterFailed && liveAfter !== null && liveBefore.digest === liveAfter.digest
   const artifactsUnchanged =
     !hashAfterFailed &&
     candidateHashAfter === candidateHashBefore &&
@@ -536,6 +579,16 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
 
   const baseOk = checks.failed.length === 0 && scenarioError === null && result.green
   const keepScratch = env["WATCH64_KEEP_SCRATCH"] === "1"
+  let reportPath: string
+  try {
+    reportPath = exclusiveReportPath(ensureScratchRoot(env))
+  } catch {
+    process.exitCode = 1
+    return {
+      ...reportWriteFailure(null),
+      resources: { scratchRoot, created: true, retained: true, removed: false },
+    }
+  }
   const scratchFinal = finalizeScratch({
     scratchRoot,
     confirmed: scratchConfirmed,
@@ -548,20 +601,28 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
     checks.add("isolation.scratchRemoved", scratchFinal.removed, scratchFinal)
   }
   const failed = checks.failed
-  const ok = failed.length === 0 && scenarioError === null && result.green
-  const retained = scratchFinal.retained
-  const reportPath = exclusiveReportPath(ensureScratchRoot(env))
-  const report = {
-    ok,
-    failure: scenarioError ?? (failed.length === 0 ? null : `failed checks: ${failed.map((entry) => entry.name).join(", ")}`),
+  const outcome = finalizeOutcome({
     verdict: result.verdict,
     green: result.green,
     blocked: result.blocked,
+    reason: result.reason,
+    scenarioError,
+    failedChecks: failed.map((entry) => entry.name),
+    scratch: scratchFinal,
+    scratchConfirmed,
+  })
+  const retained = scratchFinal.retained
+  const report = {
+    ok: outcome.ok,
+    failure: outcome.reason,
+    verdict: outcome.verdict,
+    green: outcome.green,
+    blocked: outcome.blocked,
     productionEligible: result.productionEligible,
     claimsWholeHostClear: result.claimsWholeHostClear,
     participatingScope: result.participatingScope,
     globalFormCoverage: result.globalFormCoverage,
-    reason: result.reason,
+    reason: outcome.reason,
     guard: { confirmation: true, composition: "actual-host-private-rpc", model: "none" },
     artifact: {
       candidate: {
@@ -599,10 +660,14 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
     },
     isolation: {
       liveServiceDigestBefore: liveBefore.digest,
-      liveServiceDigestAfter: liveAfter.digest,
+      liveServiceDigestAfter: liveAfter?.digest ?? null,
+      liveServiceReadAfterFailed: liveAfterFailed,
       liveServiceUntouched: liveUntouched,
       serviceJsonState: liveBefore.digest === MISSING ? "missing" : "present",
-      candidateSpawned,
+      spawnState,
+      candidateSpawned: spawnState === "tracked",
+      tracked: ledger.records.length,
+      cleanupConfirmed: scratchConfirmed,
       servers: ledger.records.map((entry) => ({
         phase: entry.phase,
         pid: entry.handle.pid,
@@ -683,17 +748,29 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
   } catch {
     console.error("report-write-failed")
     process.exitCode = 1
-    return report
+    return reportWriteFailure(reportPath, {
+      resources: {
+        scratchRoot,
+        retained: scratchFinal.retained,
+        removed: scratchFinal.removed,
+        scratchConfirmed,
+      },
+    })
   }
-  console.log(JSON.stringify(report, null, 2))
-  if (!ok) process.exitCode = 1
-  return report
+  const written = { ...report, reportWritten: true }
+  console.log(JSON.stringify(written, null, 2))
+  if (!outcome.ok) process.exitCode = 1
+  return written
 }
 
 function safeStageError(stage: string, error: unknown): string {
   const name = error instanceof Error ? error.name : ""
   const safe =
-    name === "HostApiError" || name === "ProbeRpcError" || name === "GuardedDbError" ? name : "host-error"
+    error instanceof FormGuardSpawnError
+      ? error.code
+      : name === "HostApiError" || name === "ProbeRpcError" || name === "GuardedDbError"
+        ? name
+        : "host-error"
   return `${stage}:${safe}`
 }
 

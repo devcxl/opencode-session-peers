@@ -50,6 +50,18 @@ const HOSTNAME = "127.0.0.1"
 const STOP_GRACE_MS = 10_000
 const KILL_GRACE_MS = 2_000
 
+export type FormGuardSpawnCode = "spawn-failed" | "spawn-no-pid" | "spawn-error"
+
+export class FormGuardSpawnError extends Error {
+  constructor(
+    readonly code: FormGuardSpawnCode,
+    message: string,
+  ) {
+    super(message)
+    this.name = "FormGuardSpawnError"
+  }
+}
+
 function signalGroup(pid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-pid, signal)
@@ -96,6 +108,8 @@ export async function stopFormGuardInstance(
 export interface FormGuardSpawned {
   readonly handle: InstanceHandle
   readonly child: ChildProcess
+  /** Any asynchronous `error` emitted by the child, captured so it cannot crash the runner. */
+  readonly spawnError: () => Error | null
 }
 
 export async function spawnFormGuardInstance(
@@ -117,11 +131,27 @@ export async function spawnFormGuardInstance(
         detached: true,
       },
     )
+  } catch (error) {
+    throw new FormGuardSpawnError("spawn-failed", error instanceof Error ? error.message : "spawn threw")
   } finally {
     closeSync(logFd)
   }
+  let spawnError: Error | null = null
+  const watchable = child as ChildProcess & {
+    on?: (event: "error", listener: (error: Error) => void) => unknown
+  }
+  if (typeof watchable.on === "function") {
+    watchable.on("error", (error) => {
+      spawnError = error
+    })
+  }
   const pid = child.pid
-  if (pid === undefined) throw new Error("spawn-no-pid")
+  if (pid === undefined) {
+    throw new FormGuardSpawnError(
+      spawnError === null ? "spawn-no-pid" : "spawn-error",
+      spawnError === null ? "spawn returned no pid" : "spawn emitted an error before returning a pid",
+    )
+  }
   const handle: InstanceHandle = {
     pid,
     port,
@@ -137,7 +167,7 @@ export async function spawnFormGuardInstance(
     },
     stop: () => stopFormGuardInstance(pid, port, deps),
   }
-  return { handle, child }
+  return { handle, child, spawnError: () => spawnError }
 }
 
 export async function awaitFormGuardBoot(
@@ -145,12 +175,19 @@ export async function awaitFormGuardBoot(
   bootTimeoutMs: number,
   deps: FormGuardStartDeps = defaults,
 ): Promise<void> {
-  await deps.waitBoot({
-    url: spawned.handle.url,
-    password: spawned.handle.password,
-    child: spawned.child,
-    bootTimeoutMs,
-    log: spawned.handle.log,
-  })
+  if (spawned.spawnError() !== null) throw new FormGuardSpawnError("spawn-error", "spawn emitted an error")
+  try {
+    await deps.waitBoot({
+      url: spawned.handle.url,
+      password: spawned.handle.password,
+      child: spawned.child,
+      bootTimeoutMs,
+      log: spawned.handle.log,
+    })
+  } catch (error) {
+    if (spawned.spawnError() !== null) throw new FormGuardSpawnError("spawn-error", "spawn emitted an error")
+    throw error
+  }
+  if (spawned.spawnError() !== null) throw new FormGuardSpawnError("spawn-error", "spawn emitted an error")
   if (!deps.exists(spawned.handle.layout.database)) throw new Error("database-missing")
 }

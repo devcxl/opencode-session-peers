@@ -3,6 +3,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test"
+import { EventEmitter } from "node:events"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -88,7 +89,7 @@ describe("the W10 tracked start adapter", () => {
         { layout: target as never, password: "pw", opencodeBin: "/fake/opencode", bootTimeoutMs: 10, env: {} },
         stopDeps,
       ),
-    ).rejects.toThrow("spawn-failed")
+    ).rejects.toMatchObject({ name: "FormGuardSpawnError", code: "spawn-failed" })
     const ledger = new InstanceLedger<InstanceHandle>((handle) => handle.stop())
     expect(ledger.records).toEqual([])
 
@@ -100,8 +101,46 @@ describe("the W10 tracked start adapter", () => {
         { layout: target as never, password: "pw", opencodeBin: "/fake/opencode", bootTimeoutMs: 10, env: {} },
         noPid,
       ),
-    ).rejects.toThrow("spawn-no-pid")
+    ).rejects.toMatchObject({ name: "FormGuardSpawnError", code: "spawn-no-pid" })
     expect(ledger.records).toEqual([])
+  })
+
+  test("an asynchronous child error is captured and becomes a boot failure, not a crash", async () => {
+    const target = layout()
+    class FakeChild extends EventEmitter {
+      pid: number | undefined = 4242
+      exitCode: number | null = null
+    }
+    const child = new FakeChild()
+    const spawned = await spawnFormGuardInstance(
+      { layout: target as never, password: "pw", opencodeBin: "/fake/opencode", bootTimeoutMs: 10, env: {} },
+      deps({ spawn: (() => child) as unknown as FormGuardStartDeps["spawn"] }),
+    )
+    // Emitting after the listener is attached must not throw an unhandled error.
+    child.emit("error", new Error("spawn-refused"))
+    expect(spawned.spawnError()).not.toBeNull()
+    await expect(awaitFormGuardBoot(spawned, 10, deps())).rejects.toMatchObject({
+      name: "FormGuardSpawnError",
+      code: "spawn-error",
+    })
+
+    const duringBoot = new FakeChild()
+    const second = await spawnFormGuardInstance(
+      { layout: target as never, password: "pw", opencodeBin: "/fake/opencode", bootTimeoutMs: 10, env: {} },
+      deps({ spawn: (() => duringBoot) as unknown as FormGuardStartDeps["spawn"] }),
+    )
+    await expect(
+      awaitFormGuardBoot(
+        second,
+        10,
+        deps({
+          waitBoot: async () => {
+            duringBoot.emit("error", new Error("spawn-refused-during-boot"))
+            return undefined
+          },
+        }),
+      ),
+    ).rejects.toMatchObject({ name: "FormGuardSpawnError", code: "spawn-error" })
   })
 
   test("stopFormGuardInstance reports port-open separately from process death", async () => {
