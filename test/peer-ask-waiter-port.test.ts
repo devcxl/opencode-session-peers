@@ -96,8 +96,10 @@ describe("private peer-ask waiter port", () => {
     control.setOpenError(new Error("SECRET_OPEN_ERROR"))
     const result = await h.invoke(ASK, new AbortController().signal, control.port)
 
-    expect(result.text).toBe("Peer ask waiter is unavailable.")
-    expect(result.details).toMatchObject({ delivered: false, code: "E_NOT_CONNECTED" })
+    expect(result.text).toBe(
+      "The local ask waiter is unavailable; the question was not sent. Its journal state may be unknown.",
+    )
+    expect(result.details).toMatchObject({ delivered: false, code: "E_ASK_WAIT_UNAVAILABLE", retryable: false })
     expect(result.text).not.toContain("SECRET_OPEN_ERROR")
     expect(JSON.stringify(result.details)).not.toContain("SECRET_OPEN_ERROR")
     expect(h.askWrites).toEqual([])
@@ -112,8 +114,11 @@ describe("private peer-ask waiter port", () => {
     controller.abort()
     const result = await h.invoke(ASK, controller.signal, control.port)
 
-    expect(result.text).toBe("Peer ask was interrupted before delivery.")
-    expect(result.details).toMatchObject({ delivered: false, outcome: "interrupted", code: "E_ASK_INTERRUPTED" })
+    expect(result.text).toBe(
+      "Your turn was aborted before the question was sent. The local waiter/journal state may be unknown; " +
+        "do not infer that it was rolled back.",
+    )
+    expect(result.details).toMatchObject({ delivered: false, code: "E_ASK_ABORTED_BEFORE_DELIVERY", retryable: false })
     expect(control.openCalls()).toBe(0)
     expect(h.askWrites).toEqual([])
     expect(h.prompts).toEqual([])
@@ -131,7 +136,11 @@ describe("private peer-ask waiter port", () => {
     control.releaseOpen()
     const result = await asking
 
-    expect(result.text).toBe("Peer ask was interrupted before delivery.")
+    expect(result.text).toBe(
+      "Your turn was aborted before the question was sent. The local waiter/journal state may be unknown; " +
+        "do not infer that it was rolled back.",
+    )
+    expect(result.details).toMatchObject({ delivered: false, code: "E_ASK_ABORTED_BEFORE_DELIVERY" })
     expect(h.askWrites).toEqual([])
     expect(h.prompts).toEqual([])
     expect(control.closeCalls()).toBe(1)
@@ -143,7 +152,10 @@ describe("private peer-ask waiter port", () => {
     control.setOpenResult(null)
     const result = await h.invoke(ASK, new AbortController().signal, control.port)
 
-    expect(result.text).toBe("Peer ask waiter is unavailable.")
+    expect(result.text).toBe(
+      "The local ask waiter is unavailable; the question was not sent. Its journal state may be unknown.",
+    )
+    expect(result.details).toMatchObject({ delivered: false, code: "E_ASK_WAIT_UNAVAILABLE" })
     expect(h.askWrites).toEqual([])
     expect(h.prompts).toEqual([])
     expect(control.closeCalls()).toBe(0)
@@ -160,7 +172,9 @@ describe("private peer-ask waiter port", () => {
     })
     const result = await h.invoke(ASK, new AbortController().signal, control.port)
 
-    expect(result.text).toBe("Peer ask waiter is unavailable.")
+    expect(result.text).toBe(
+      "The local ask waiter is unavailable; the question was not sent. Its journal state may be unknown.",
+    )
     expect(result.text).not.toContain(secret)
     expect(JSON.stringify(result.details)).not.toContain(secret)
     expect(h.askWrites).toEqual([])
@@ -186,8 +200,11 @@ describe("private peer-ask waiter port", () => {
 
     h.gates.asksRemove.open()
     const result = await asking
-    expect(result.text).toBe("Peer ask was interrupted before delivery.")
-    expect(result.details).toMatchObject({ delivered: false, code: "E_ASK_INTERRUPTED" })
+    expect(result.text).toBe(
+      "Your turn was aborted before the question was sent. The local waiter/journal state may be unknown; " +
+        "do not infer that it was rolled back.",
+    )
+    expect(result.details).toMatchObject({ delivered: false, code: "E_ASK_ABORTED_BEFORE_DELIVERY" })
     expect(h.prompts).toEqual([])
     expect(control.closeCalls()).toBe(1)
   })
@@ -343,7 +360,7 @@ describe("private peer-ask waiter port", () => {
       const h = waiterHarness({ askTimeoutMs: 0 })
       const { tool } = await register(h)
       const result = await tool.execute({ action: "ask", ...ASK }, call)
-      expect(result.metadata).toMatchObject({ code: "E_NOT_CONNECTED" })
+      expect(result.metadata).toMatchObject({ code: "E_ASK_WAIT_UNAVAILABLE" })
       expect(JSON.stringify(result.metadata)).not.toContain(secret)
       expect(JSON.stringify(result.content)).not.toContain(secret)
       expect(h.askWrites).toEqual([])

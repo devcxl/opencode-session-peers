@@ -30,29 +30,8 @@ import { readMessage, readText } from "./input.ts"
 import { probeParent } from "./parked-parent.ts"
 import { readRoster, peerDetails, type RosterView } from "./roster-view.ts"
 
-const WAITER_UNAVAILABLE: ActionResult = {
-  text: "Peer ask waiter is unavailable.",
-  details: {
-    answered: false,
-    delivered: false,
-    outcome: "unavailable",
-    code: "E_NOT_CONNECTED",
-    reason: "Peer ask waiter is unavailable.",
-    retryable: false,
-  },
-}
-
-const INTERRUPTED_BEFORE_DELIVERY: ActionResult = {
-  text: "Peer ask was interrupted before delivery.",
-  details: {
-    answered: false,
-    delivered: false,
-    outcome: "interrupted",
-    code: "E_ASK_INTERRUPTED",
-    reason: "Peer ask was interrupted before delivery.",
-    retryable: false,
-  },
-}
+const waiterUnavailable = (): ActionResult => refusal(failure("E_ASK_WAIT_UNAVAILABLE"))
+const abortedBeforeDelivery = (): ActionResult => refusal(failure("E_ASK_ABORTED_BEFORE_DELIVERY"))
 
 export interface AskDeps {
   readonly config: Config
@@ -130,25 +109,25 @@ export async function askAction(deps: AskDeps, call: ToolCall, input: unknown): 
   if (!canStart.ok) return refusal(failure(canStart.code, peer.title), { sessionID: peer.sessionID })
 
   const selection = call.peerAskWait
-  if (selection === invalidPeerAskWait) return WAITER_UNAVAILABLE
+  if (selection === invalidPeerAskWait) return waiterUnavailable()
   const port = selection
   let handle: PeerAskWaitHandle | undefined
   if (port !== undefined) {
     // Pre-interrupt: do not open a journal/waiter after the turn is gone.
-    if (call.signal.aborted) return INTERRUPTED_BEFORE_DELIVERY
+    if (call.signal.aborted) return abortedBeforeDelivery()
     let opened: unknown
     try {
       opened = await port.open()
     } catch {
       // Static and opaque: the caller must not infer that no ask/journal write
       // happened, and no error, session, key or owner is exposed.
-      return WAITER_UNAVAILABLE
+      return waiterUnavailable()
     }
-    if (!isPeerAskWaitHandle(opened)) return WAITER_UNAVAILABLE
+    if (!isPeerAskWaitHandle(opened)) return waiterUnavailable()
     handle = opened
     if (call.signal.aborted) {
       await closeWaiter(handle, deps.warn)
-      return INTERRUPTED_BEFORE_DELIVERY
+      return abortedBeforeDelivery()
     }
   }
 
@@ -178,7 +157,7 @@ export async function askAction(deps: AskDeps, call: ToolCall, input: unknown): 
       const cleanupError = await clearRecords(storage, askID)
       if (cleanupError !== undefined)
         safeWarn(deps.warn, "Peer ask cleanup failed after an interrupted ask write.")
-      return INTERRUPTED_BEFORE_DELIVERY
+      return abortedBeforeDelivery()
     }
 
     // A question is the one message shape that expects a reply, so it is the one

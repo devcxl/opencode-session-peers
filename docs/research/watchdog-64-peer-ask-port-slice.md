@@ -39,25 +39,29 @@ In `src/actions/ask.ts`, after the existing `canStartAsk` check and before
 `storage.asks.write` / `deliverTo`:
 
 - If the private port exists and the call is already aborted, the action returns
-  a static interrupted-before-delivery result without calling `open()`.
+  `E_ASK_ABORTED_BEFORE_DELIVERY` without calling `open()`: the question was not
+  sent, and the local waiter/journal state may be unknown.
 - If the port exists, `open()` is awaited while no ask record and no prompt
   exists.
-- `open()` rejection returns a static unavailable refusal; no error, session,
-  key, owner or ask content is exposed. The plugin does not infer that the host
-  database is un-written; a conservative open may remain.
+- `open()` rejection returns `E_ASK_WAIT_UNAVAILABLE`; the question was not sent,
+  and the journal state may be unknown. No error, session, key, owner or ask
+  content is exposed. The plugin does not infer that the host database is
+  un-written; a conservative open may remain.
 - A returned value without a safe `close` (null, non-object, throwing getter) is
-  also a static unavailable result with zero business writes; no close is called
+  also `E_ASK_WAIT_UNAVAILABLE` with zero business writes; no close is called
   because no valid handle exists.
 - If the call signal aborts while `open()` is pending, after `open()` resolves
   the action rechecks the signal, skips record/delivery, attempts close once, and
-  returns a static interrupted-before-delivery result.
+  returns `E_ASK_ABORTED_BEFORE_DELIVERY` (question not sent; journal state
+  unknown). It is not `E_ASK_INTERRUPTED`, which remains the post-admission wait
+  interruption code.
 - In port mode only, the ask record's `createdAt`/`expiresAt` are taken after
   `open()` returns, so a held open does not consume the ask timeout. Without a
   port, the original pre-open timestamp path is unchanged.
 - After the first ask write in port mode, the action rechecks the signal before
   `deliverTo`. If aborted, it runs `clearRecords` and returns the static
-  interrupted-before-delivery result; cleanup failure is only a static warning,
-  and any leftover ask record is conservative garbage, not a cleanup claim.
+  `E_ASK_ABORTED_BEFORE_DELIVERY`; cleanup failure is only a static warning, and
+  any leftover ask record is conservative garbage, not a cleanup claim.
 - After a successful open, all write/deliver/`waitForReply`/waits cleanup/
   `clearRecords`/`endWait` paths run inside an outer `finally`; close happens only
   after the local wait and cleanup exit, not earlier.
@@ -73,23 +77,24 @@ path.
 
 ## Focused evidence (local, fake adapters)
 
-`test/peer-ask-waiter-port.test.ts`: **17 pass / 0 fail / 95 expects**.
+`test/peer-ask-waiter-port.test.ts`: **17 pass / 0 fail / 97 expects**.
 
-- pre-aborted port: `openCalls=0`, zero ask writes/prompts/close, static
-  interrupted-before-delivery result.
+- pre-aborted port: `openCalls=0`, zero ask writes/prompts/close,
+  `E_ASK_ABORTED_BEFORE_DELIVERY`.
 - held `open`: zero ask writes, zero prompts and zero close until release; then
   the ordinary ask writes/delivers and timeout closes once; creation time is
   reset after open (port-only fake-clock regression).
-- `open` rejection: static unavailable, zero writes/prompts/close, no secret.
-- invalid open result (null, throwing close getter): static unavailable, zero
-  business writes/prompts, no secret.
+- `open` rejection: `E_ASK_WAIT_UNAVAILABLE`, zero writes/prompts/close, no
+  secret.
+- invalid open result (null, throwing close getter): `E_ASK_WAIT_UNAVAILABLE`,
+  zero business writes/prompts, no secret.
 - abort during held open: zero writes/prompts, one close attempt.
 - first `asks.write` held, then abort: no prompt; cleanup gate held keeps close
-  at 0; after cleanup release, static interrupted result and close once.
+  at 0; after cleanup release, `E_ASK_ABORTED_BEFORE_DELIVERY` and close once.
 - explicit malformed capabilities through the real peers tool (`null`,
-  non-function `open`, throwing getter): static unavailable, zero writes/prompts,
-  no secret; absent/undefined capability still follows ordinary ask, and a
-  non-ask status action is unaffected.
+  non-function `open`, throwing getter): `E_ASK_WAIT_UNAVAILABLE`, zero
+  writes/prompts, no secret; absent/undefined capability still follows ordinary
+  ask, and a non-ask status action is unaffected.
 - reply-slot read held open: close not called while the waiter read is pending;
   a reply plus read release lets the reply path finish and close once.
 - reply cleanup (`asks.remove`) held: close not called before cleanup exits.
@@ -104,9 +109,10 @@ path.
 
 Related ask/evidence/tool focused tests:
 
-`test/ask.test.ts`, `test/ask-wait.test.ts`, `test/ask-concurrency.test.ts`,
-`test/entry.test.ts`, `test/delivery-outcome.test.ts` plus the new file:
-**51 pass / 0 fail / 205 expects** across 6 files.
+`test/skills.test.ts`, `test/ask.test.ts`, `test/ask-wait.test.ts`,
+`test/ask-concurrency.test.ts`, `test/entry.test.ts`,
+`test/delivery-outcome.test.ts` plus the new file:
+**59 pass / 0 fail / 263 expects** across 7 files.
 
 All ordering is via Deferred-style gates and held promises; no sleep is used to
 prove an order. The timeout test uses `askTimeoutMs: 0`, so the wait returns from
@@ -123,8 +129,12 @@ port fiber stranded.
   No actual `InboxDelivered` handoff, watch open/read/enroll/pause/end or host
   session auth is exercised.
 - No proof that close failure leaves a host journal in any particular state; the
-  plugin only reports a static warning and preserves its business result. No
-  end-to-end cancellation atomicity is provided: the port is checked before
+  plugin only reports a static warning and preserves its business result.
+  `E_ASK_INTERRUPTED` still means the host accepted the question and the later
+  wait was interrupted. The new `E_ASK_ABORTED_BEFORE_DELIVERY` and
+  `E_ASK_WAIT_UNAVAILABLE` are pre-delivery failures with `delivered:false` and
+  `retryable:false`; they do not imply journal rollback.
+- No end-to-end cancellation atomicity is provided: the port is checked before
   open, after open, and after the first ask write; a later abort during delivery
   or another internal operation follows existing behavior, not a new guarantee.
 - No cross-role reply/cancel journal closing was added; those paths are untouched.

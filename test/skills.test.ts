@@ -79,12 +79,24 @@ describe("the peers skill", () => {
       "E_ASK_IN_FLIGHT",
       "E_MUTUAL_ASK",
       "E_ASK_UNANSWERED",
+      "E_ASK_INTERRUPTED",
+      "E_ASK_ABORTED_BEFORE_DELIVERY",
+      "E_ASK_WAIT_UNAVAILABLE",
       "E_ASK_CANCELLED",
       "E_CANCEL_AMBIGUOUS",
       "E_HANDOVER_",
     ]) {
       expect(skill.content).toContain(code)
     }
+  })
+
+  test("distinguishes pre-delivery port failures from an accepted interrupted wait", async () => {
+    const skill = (await skills()).find((candidate) => candidate.id === "session-peers")!
+
+    expect(skill.content).toContain("not sent")
+    expect(skill.content).toContain("journal state may be unknown")
+    expect(skill.content).toContain("do not auto-retry")
+    expect(skill.content).toContain("host accepted the question but the wait ended")
   })
 
   test("points at the file the text lives in", async () => {
