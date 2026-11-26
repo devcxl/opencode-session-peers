@@ -34,8 +34,9 @@ Host test/fixture files named below are also relative to that host worktree.
   adjacent regression 88 pass / 514 expects. It covers bad guard values,
   disabled FormJournal, old marker/version and single-record loss, unknown
   priority, and projector failure rollback. Two-record loss is unresolved.
-  Empty `EventTable` only proves `events.persist` is off, not event-persistence
-  write rollback.
+  Final tests assert `bus.persistent === false` and an empty `EventTable`; the
+  flag proves the graph did not enable full event persistence, while an empty
+  table alone is not evidence of a historical write rollback.
 - Fixed-plugin + host-library joint evidence is
   `packages/core/test/peer-ask-v3-guard-joint.test.ts`: 2 pass / 61 expects.
   Fake roster/session/storage/prompt only; while the real plugin ask waits,
@@ -56,9 +57,10 @@ Host test/fixture files named below are also relative to that host worktree.
 
 ## Transparency and non-claims
 
-An earlier revision of the runner-gap test temporarily enabled `persist: true`
-in the isolated in-memory test database. The replacement was removed; final tests
-assert `bus.persistent === false` and an empty `EventTable`. It did not affect
+An earlier revision of the v3 guard focused test (not the runner-gap test)
+temporarily enabled `persist: true` in the isolated in-memory test database.
+The replacement was removed; final tests assert `bus.persistent === false` and
+an empty `EventTable`. It did not affect
 the `.5` artifact or real event history.
 
 The `.5` artifact remains unchanged at
