@@ -56,7 +56,11 @@ returns unknown.
 - Missing rows, both research records missing, duplicate starts, wrong status,
   wrong start/requirement identity/version/coverage, empty ids, unsafe
   timestamps, same-session orphan requirement, missing research/form/permission
-  tables and damaged real journals map to unknown.
+  tables, and a guard-count mismatch with a pending permission map to unknown.
+- The claim code maps a real reader's `unsupported` result to unknown. This is
+  source semantics, not a claim that this slice injected or tested arbitrary
+  corrupted real journal histories; direct evidence here is limited to missing
+  tables and the guard-count mismatch.
 - A real SQLite trigger forces the post-update status to a non-`claimed` value:
   the claim is unknown and the row is restored to `delivered`, verifying the
   in-transaction rollback rather than a committed bad update.
