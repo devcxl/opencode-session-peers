@@ -24,6 +24,10 @@ export interface PeerAskWait {
   open(): Promise<PeerAskWaitHandle>
 }
 
+/** Internal sentinel: the property exists but is not a usable capability. */
+export const invalidPeerAskWait = Symbol("PeerAskWaitInvalid")
+export type PeerAskWaitSelection = PeerAskWait | typeof invalidPeerAskWait
+
 /** One tool call, as the host reports it. */
 export interface ToolCall {
   /** The session that invoked the tool. */
@@ -31,7 +35,7 @@ export interface ToolCall {
   /** Cancelled when the invoking turn is interrupted. */
   readonly signal: AbortSignal
   /** Optional private host seam; absent leaves ordinary ask behavior unchanged. */
-  readonly peerAskWait?: PeerAskWait
+  readonly peerAskWait?: PeerAskWaitSelection
 }
 
 /** A tool as this plugin defines it. */
@@ -76,15 +80,16 @@ export function toolRegistrar(tool: Pick<Plugin.Context["tool"], "transform">): 
 }
 
 /** The host's optional private property is read through one narrow shape. */
-function privatePeerAskWait(call: unknown): PeerAskWait | undefined {
+function privatePeerAskWait(call: unknown): PeerAskWaitSelection | undefined {
   try {
     const value = (call as { readonly experimentalPeerAskWait?: unknown }).experimentalPeerAskWait
-    if (typeof value !== "object" || value === null) return undefined
+    if (value === undefined) return undefined
+    if (typeof value !== "object" || value === null) return invalidPeerAskWait
     const open = (value as { readonly open?: unknown }).open
-    if (typeof open !== "function") return undefined
+    if (typeof open !== "function") return invalidPeerAskWait
     return value as PeerAskWait
   } catch {
-    return undefined
+    return invalidPeerAskWait
   }
 }
 

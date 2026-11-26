@@ -26,22 +26,38 @@ only as the internal `ToolCall.peerAskWait`. It is not added to
 view. The installed `@opencode/plugin` type does not need to change.
 
 A plain JavaScript object can supply this property. It is not authentication,
-identity or proof that a journal/runner existing; a missing property leaves the
-ordinary ask path exactly as before. Non-participating writers are not covered.
+identity or proof that a journal/runner exists. Truly absent or explicitly
+`undefined` leaves the ordinary ask path exactly as before. An explicit but
+malformed capability (`null`, non-object, a non-function `open`, or a throwing
+getter) becomes an internal invalid sentinel: the ask path returns a static
+unavailable result with no ask write or prompt, while non-ask actions ignore it.
+No error text is exposed. Non-participating writers are not covered.
 
 ## Ask action ordering
 
 In `src/actions/ask.ts`, after the existing `canStartAsk` check and before
 `storage.asks.write` / `deliverTo`:
 
-- If the private port exists, `open()` is awaited while no ask record and no
-  prompt exists.
-- `open()` rejection returns a static, opaque `E_NOT_CONNECTED` refusal; no
-  error, session, key, owner or ask content is exposed. The plugin does not infer
-  that the host database is un-written; a conservative open may remain.
+- If the private port exists and the call is already aborted, the action returns
+  a static interrupted-before-delivery result without calling `open()`.
+- If the port exists, `open()` is awaited while no ask record and no prompt
+  exists.
+- `open()` rejection returns a static unavailable refusal; no error, session,
+  key, owner or ask content is exposed. The plugin does not infer that the host
+  database is un-written; a conservative open may remain.
+- A returned value without a safe `close` (null, non-object, throwing getter) is
+  also a static unavailable result with zero business writes; no close is called
+  because no valid handle exists.
 - If the call signal aborts while `open()` is pending, after `open()` resolves
   the action rechecks the signal, skips record/delivery, attempts close once, and
-  returns the same static refusal.
+  returns a static interrupted-before-delivery result.
+- In port mode only, the ask record's `createdAt`/`expiresAt` are taken after
+  `open()` returns, so a held open does not consume the ask timeout. Without a
+  port, the original pre-open timestamp path is unchanged.
+- After the first ask write in port mode, the action rechecks the signal before
+  `deliverTo`. If aborted, it runs `clearRecords` and returns the static
+  interrupted-before-delivery result; cleanup failure is only a static warning,
+  and any leftover ask record is conservative garbage, not a cleanup claim.
 - After a successful open, all write/deliver/`waitForReply`/waits cleanup/
   `clearRecords`/`endWait` paths run inside an outer `finally`; close happens only
   after the local wait and cleanup exit, not earlier.
@@ -57,13 +73,23 @@ path.
 
 ## Focused evidence (local, fake adapters)
 
-`test/peer-ask-waiter-port.test.ts`: **11 pass / 0 fail / 49 expects**.
+`test/peer-ask-waiter-port.test.ts`: **17 pass / 0 fail / 95 expects**.
 
+- pre-aborted port: `openCalls=0`, zero ask writes/prompts/close, static
+  interrupted-before-delivery result.
 - held `open`: zero ask writes, zero prompts and zero close until release; then
-  the ordinary ask writes/delivers and timeout closes once.
-- `open` rejection: static `E_NOT_CONNECTED`, zero writes/prompts/close, no
-  secret error text.
+  the ordinary ask writes/delivers and timeout closes once; creation time is
+  reset after open (port-only fake-clock regression).
+- `open` rejection: static unavailable, zero writes/prompts/close, no secret.
+- invalid open result (null, throwing close getter): static unavailable, zero
+  business writes/prompts, no secret.
 - abort during held open: zero writes/prompts, one close attempt.
+- first `asks.write` held, then abort: no prompt; cleanup gate held keeps close
+  at 0; after cleanup release, static interrupted result and close once.
+- explicit malformed capabilities through the real peers tool (`null`,
+  non-function `open`, throwing getter): static unavailable, zero writes/prompts,
+  no secret; absent/undefined capability still follows ordinary ask, and a
+  non-ask status action is unaffected.
 - reply-slot read held open: close not called while the waiter read is pending;
   a reply plus read release lets the reply path finish and close once.
 - reply cleanup (`asks.remove`) held: close not called before cleanup exits.
@@ -80,7 +106,7 @@ Related ask/evidence/tool focused tests:
 
 `test/ask.test.ts`, `test/ask-wait.test.ts`, `test/ask-concurrency.test.ts`,
 `test/entry.test.ts`, `test/delivery-outcome.test.ts` plus the new file:
-**45 pass / 0 fail / 159 expects** across 6 files.
+**51 pass / 0 fail / 205 expects** across 6 files.
 
 All ordering is via Deferred-style gates and held promises; no sleep is used to
 prove an order. The timeout test uses `askTimeoutMs: 0`, so the wait returns from
@@ -97,7 +123,10 @@ port fiber stranded.
   No actual `InboxDelivered` handoff, watch open/read/enroll/pause/end or host
   session auth is exercised.
 - No proof that close failure leaves a host journal in any particular state; the
-  plugin only reports a static warning and preserves its business result.
+  plugin only reports a static warning and preserves its business result. No
+  end-to-end cancellation atomicity is provided: the port is checked before
+  open, after open, and after the first ask write; a later abort during delivery
+  or another internal operation follows existing behavior, not a new guarantee.
 - No cross-role reply/cancel journal closing was added; those paths are untouched.
 - Non-participating/old writers remain uncovered. No production whitelist or
   capability is added and #64 is not complete.

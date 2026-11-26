@@ -22,13 +22,37 @@ import type { ActionResult, AskRecord } from "../domain/types.ts"
 import type { Config } from "../config.ts"
 import type { SessionLookup } from "../host/session.ts"
 import type { PluginStorage } from "../host/storage.ts"
-import type { PeerAskWaitHandle, ToolCall } from "../host/tools.ts"
+import { invalidPeerAskWait, type PeerAskWaitHandle, type ToolCall } from "../host/tools.ts"
 import type { Roster } from "../peers/roster.ts"
 import { readAsks, replyPollMs, waitForReply, type LocalAskWaits, type ReplyWait } from "../ask/handshake.ts"
 import { deliverTo, refusal } from "./delivery.ts"
 import { readMessage, readText } from "./input.ts"
 import { probeParent } from "./parked-parent.ts"
 import { readRoster, peerDetails, type RosterView } from "./roster-view.ts"
+
+const WAITER_UNAVAILABLE: ActionResult = {
+  text: "Peer ask waiter is unavailable.",
+  details: {
+    answered: false,
+    delivered: false,
+    outcome: "unavailable",
+    code: "E_NOT_CONNECTED",
+    reason: "Peer ask waiter is unavailable.",
+    retryable: false,
+  },
+}
+
+const INTERRUPTED_BEFORE_DELIVERY: ActionResult = {
+  text: "Peer ask was interrupted before delivery.",
+  details: {
+    answered: false,
+    delivered: false,
+    outcome: "interrupted",
+    code: "E_ASK_INTERRUPTED",
+    reason: "Peer ask was interrupted before delivery.",
+    retryable: false,
+  },
+}
 
 export interface AskDeps {
   readonly config: Config
@@ -105,24 +129,33 @@ export async function askAction(deps: AskDeps, call: ToolCall, input: unknown): 
   const canStart = canStartAsk({ askInFlight: inFlight.length > 0, targetAskToUs: targetAskedUs })
   if (!canStart.ok) return refusal(failure(canStart.code, peer.title), { sessionID: peer.sessionID })
 
-  const port = call.peerAskWait
+  const selection = call.peerAskWait
+  if (selection === invalidPeerAskWait) return WAITER_UNAVAILABLE
+  const port = selection
   let handle: PeerAskWaitHandle | undefined
   if (port !== undefined) {
+    // Pre-interrupt: do not open a journal/waiter after the turn is gone.
+    if (call.signal.aborted) return INTERRUPTED_BEFORE_DELIVERY
+    let opened: unknown
     try {
-      handle = await port.open()
+      opened = await port.open()
     } catch {
       // Static and opaque: the caller must not infer that no ask/journal write
       // happened, and no error, session, key or owner is exposed.
-      return refusal(failure("E_NOT_CONNECTED"))
+      return WAITER_UNAVAILABLE
     }
-    if (handle === undefined || typeof handle.close !== "function") return refusal(failure("E_NOT_CONNECTED"))
+    if (!isPeerAskWaitHandle(opened)) return WAITER_UNAVAILABLE
+    handle = opened
     if (call.signal.aborted) {
       await closeWaiter(handle, deps.warn)
-      return refusal(failure("E_NOT_CONNECTED"))
+      return INTERRUPTED_BEFORE_DELIVERY
     }
   }
 
   const complete = async (): Promise<ActionResult> => {
+    // A held port open must not consume the ask timeout. Without a port the
+    // original timestamp path is unchanged.
+    const createdAt = port === undefined ? now : Date.now()
     const askID = randomUUID()
     const ask: AskRecord = {
       askID,
@@ -131,13 +164,21 @@ export async function askAction(deps: AskDeps, call: ToolCall, input: unknown): 
       askerTitle: view.self.title,
       targetSessionID: peer.sessionID,
       question: message.value.message,
-      createdAt: now,
-      expiresAt: now + deps.config.askTimeoutMs,
+      createdAt,
+      expiresAt: createdAt + deps.config.askTimeoutMs,
     }
     try {
       await storage.asks.write(askID, ask)
     } catch (error) {
       return refusal(failure("E_NOT_CONNECTED", describeError(error)))
+    }
+    // Port-only: cancellation can arrive while the first write is awaited.
+    // Clean the record before returning; never deliver after that point.
+    if (port !== undefined && call.signal.aborted) {
+      const cleanupError = await clearRecords(storage, askID)
+      if (cleanupError !== undefined)
+        safeWarn(deps.warn, "Peer ask cleanup failed after an interrupted ask write.")
+      return INTERRUPTED_BEFORE_DELIVERY
     }
 
     // A question is the one message shape that expects a reply, so it is the one
@@ -316,15 +357,27 @@ async function endWait(storage: PluginStorage, ask: AskRecord): Promise<string |
 /** A close failure warning never carries the exception, session, key or owner. */
 const PEER_ASK_CLOSE_WARNING = "Peer ask waiter close failed."
 
+function isPeerAskWaitHandle(value: unknown): value is PeerAskWaitHandle {
+  try {
+    return typeof value === "object" && value !== null && typeof (value as { readonly close?: unknown }).close === "function"
+  } catch {
+    return false
+  }
+}
+
+function safeWarn(warn: (message: string) => void, message: string): void {
+  try {
+    warn(message)
+  } catch {
+    // A throwing warning must not replace the business result.
+  }
+}
+
 async function closeWaiter(handle: PeerAskWaitHandle, warn: (message: string) => void): Promise<void> {
   try {
     await handle.close()
   } catch {
-    try {
-      warn(PEER_ASK_CLOSE_WARNING)
-    } catch {
-      // A throwing warning must not replace the business result.
-    }
+    safeWarn(warn, PEER_ASK_CLOSE_WARNING)
   }
 }
 

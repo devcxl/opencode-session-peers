@@ -220,9 +220,9 @@ export function waiterHarness(
       waits.clear()
     },
   }
+  active.push(harness)
   return harness
 }
-
 
 export interface PortControl {
   readonly port: PeerAskWait
@@ -233,6 +233,7 @@ export interface PortControl {
   releaseOpen(): void
   releaseClose(): void
   setOpenError(error: unknown): void
+  setOpenResult(value: unknown): void
   setCloseError(error: unknown): void
   releaseAll(): void
 }
@@ -245,6 +246,7 @@ export function controllablePort(
   if (options.holdOpen !== true) open.open()
   if (options.holdClose !== true) close.open()
   let openError: unknown
+  let openResult: { readonly value: unknown } | undefined
   let closeError: unknown
   let opens = 0
   let closes = 0
@@ -254,6 +256,7 @@ export function controllablePort(
       open.arrive()
       await open.release
       if (openError !== undefined) throw openError
+      if (openResult !== undefined) return openResult.value as PeerAskWaitHandle
       return {
         async close(): Promise<void> {
           closes += 1
@@ -274,6 +277,9 @@ export function controllablePort(
     releaseClose: close.open,
     setOpenError: (error) => {
       openError = error
+    },
+    setOpenResult: (value) => {
+      openResult = { value }
     },
     setCloseError: (error) => {
       closeError = error
