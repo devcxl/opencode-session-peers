@@ -17,6 +17,7 @@ import {
   type StopOutcome,
 } from "../../harness/instance.ts"
 import type { ScratchLayout } from "../../harness/paths.ts"
+import { InstanceLedger, type TrackState, type TrackedHandle } from "./cleanup.ts"
 
 export interface FormGuardStartOptions {
   readonly layout: ScratchLayout
@@ -110,6 +111,51 @@ export interface FormGuardSpawned {
   readonly child: ChildProcess
   /** Any asynchronous `error` emitted by the child, captured so it cannot crash the runner. */
   readonly spawnError: () => Error | null
+}
+
+export interface TrackedStopSnapshot {
+  /** True only when the process is gone and the port is closed. */
+  readonly confirmed: boolean
+  readonly state: TrackState
+  readonly stopped: boolean
+  readonly portClosed: boolean
+  readonly observed: string
+}
+
+export interface TrackedCleanupResult {
+  readonly tracked: boolean
+  readonly confirmed: boolean
+  /** One entry per stop attempt made by this helper, in order. */
+  readonly rounds: readonly TrackedStopSnapshot[]
+}
+
+const trackState = (record: TrackedHandle<InstanceHandle>): TrackedStopSnapshot => ({
+  confirmed: record.state === "stopped",
+  state: record.state,
+  stopped: record.last?.stopped ?? false,
+  portClosed: record.last?.portClosed ?? false,
+  observed: record.last?.observed ?? "not stopped",
+})
+
+/**
+ * Final cleanup for one phase already registered in the ledger. It retries the
+ * same tracked handle at most once when the first stop is unconfirmed, keeps a
+ * snapshot of every round, and never reaches a handle this run did not track.
+ */
+export async function cleanupTrackedPhase(
+  ledger: InstanceLedger<InstanceHandle>,
+  phase = "candidate",
+): Promise<TrackedCleanupResult> {
+  const record = ledger.records.find((entry) => entry.phase === phase)
+  if (record === undefined) return { tracked: false, confirmed: false, rounds: [] }
+  const rounds: TrackedStopSnapshot[] = []
+  let result = await ledger.stop(record.handle)
+  rounds.push(trackState(record))
+  if (!result.confirmed) {
+    result = await ledger.stop(record.handle)
+    rounds.push(trackState(record))
+  }
+  return { tracked: true, confirmed: result.confirmed, rounds }
 }
 
 export async function spawnFormGuardInstance(

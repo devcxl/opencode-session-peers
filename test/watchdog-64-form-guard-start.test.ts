@@ -10,8 +10,10 @@ import { join } from "node:path"
 
 import { InstanceLedger } from "../scripts/research/watchdog-64/cleanup.ts"
 import type { InstanceHandle } from "../scripts/harness/instance.ts"
+import { finalizeScratch } from "../scripts/research/watchdog-64/form-guard-report.ts"
 import {
   awaitFormGuardBoot,
+  cleanupTrackedPhase,
   spawnFormGuardInstance,
   stopFormGuardInstance,
   type FormGuardStartDeps,
@@ -44,13 +46,16 @@ function deps(overrides: Partial<FormGuardStartDeps> = {}): FormGuardStartDeps {
 describe("the W10 tracked start adapter", () => {
   test("registers the handle before boot and retries the same tracked PID/port after a failed stop", async () => {
     const target = layout()
-    const state = { portOpen: true }
+    let portChecks = 0
     const stopDeps = deps({
       waitBoot: async () => {
         throw new Error("boot-failed")
       },
       isAlive: () => false,
-      isPortOpen: async () => state.portOpen,
+      isPortOpen: async () => {
+        portChecks += 1
+        return portChecks === 1
+      },
     })
     const spawned = await spawnFormGuardInstance(
       { layout: target as never, password: "pw", opencodeBin: "/fake/opencode", bootTimeoutMs: 10, env: {} },
@@ -63,18 +68,114 @@ describe("the W10 tracked start adapter", () => {
     expect(ledger.records[0]?.handle.port).toBe(4567)
 
     await expect(awaitFormGuardBoot(spawned, 10, stopDeps)).rejects.toThrow("boot-failed")
-    const first = await ledger.stopUnconfirmed()
-    expect(first.confirmed).toBe(false)
-    expect(ledger.records[0]?.attempts).toBe(1)
-    expect(ledger.records[0]?.handle.pid).toBe(4242)
-    expect(ledger.records[0]?.handle.port).toBe(4567)
-
-    state.portOpen = false
-    const second = await ledger.stopUnconfirmed()
-    expect(second.confirmed).toBe(true)
+    const cleanup = await cleanupTrackedPhase(ledger, "candidate")
+    expect(cleanup.tracked).toBe(true)
+    expect(cleanup.confirmed).toBe(true)
+    expect(cleanup.rounds).toHaveLength(2)
+    expect(cleanup.rounds[0]).toMatchObject({
+      confirmed: false,
+      state: "unconfirmed",
+      stopped: true,
+      portClosed: false,
+    })
+    expect(cleanup.rounds[1]).toMatchObject({
+      confirmed: true,
+      state: "stopped",
+      stopped: true,
+      portClosed: true,
+    })
     expect(ledger.records[0]?.attempts).toBe(2)
     expect(ledger.records[0]?.handle.pid).toBe(4242)
     expect(ledger.records[0]?.handle.port).toBe(4567)
+  })
+
+  test("two unconfirmed rounds keep the same handle tracked and never claim cleanup", async () => {
+    const target = layout()
+    const stopDeps = deps({
+      isAlive: () => false,
+      isPortOpen: async () => true,
+    })
+    const spawned = await spawnFormGuardInstance(
+      { layout: target as never, password: "pw", opencodeBin: "/fake/opencode", bootTimeoutMs: 10, env: {} },
+      stopDeps,
+    )
+    const ledger = new InstanceLedger<InstanceHandle>((handle) => handle.stop())
+    ledger.add("candidate", spawned.handle)
+
+    const cleanup = await cleanupTrackedPhase(ledger, "candidate")
+    expect(cleanup.tracked).toBe(true)
+    expect(cleanup.confirmed).toBe(false)
+    expect(cleanup.rounds).toHaveLength(2)
+    for (const round of cleanup.rounds) {
+      expect(round).toMatchObject({
+        confirmed: false,
+        state: "unconfirmed",
+        stopped: true,
+        portClosed: false,
+      })
+    }
+    expect(ledger.records[0]?.attempts).toBe(2)
+    expect(ledger.records[0]?.handle.pid).toBe(4242)
+    expect(ledger.records[0]?.handle.port).toBe(4567)
+    expect(ledger.unconfirmed).toHaveLength(1)
+    expect(
+      finalizeScratch({
+        scratchRoot: target.root,
+        confirmed: cleanup.confirmed,
+        keep: false,
+        runOk: cleanup.confirmed,
+      }),
+    ).toMatchObject({ removed: false, retained: true, error: null })
+  })
+
+  test("a first-round confirmed stop is not retried", async () => {
+    let calls = 0
+    const handle = {
+      pid: 4242,
+      port: 4567,
+      url: "http://127.0.0.1:4567",
+      password: "pw",
+      layout: {} as never,
+      log: () => "",
+      stop: async () => {
+        calls += 1
+        return { stopped: true, portClosed: true, observed: "clean" }
+      },
+    } as InstanceHandle
+    const ledger = new InstanceLedger<InstanceHandle>((entry) => entry.stop())
+    ledger.add("candidate", handle)
+
+    const cleanup = await cleanupTrackedPhase(ledger, "candidate")
+    expect(cleanup.confirmed).toBe(true)
+    expect(cleanup.rounds).toHaveLength(1)
+    expect(cleanup.rounds[0]).toMatchObject({ confirmed: true, state: "stopped", portClosed: true })
+    expect(calls).toBe(1)
+  })
+
+  test("the cleanup helper never stops a handle outside the requested tracked phase", async () => {
+    const stopped: number[] = []
+    const handle = (pid: number): InstanceHandle =>
+      ({
+        pid,
+        port: pid,
+        url: `http://127.0.0.1:${pid}`,
+        password: "pw",
+        layout: {} as never,
+        log: () => "",
+        stop: async () => {
+          stopped.push(pid)
+          return { stopped: false, portClosed: false, observed: "synthetic" }
+        },
+      }) as InstanceHandle
+    const ledger = new InstanceLedger<InstanceHandle>((entry) => entry.stop())
+    ledger.add("candidate", handle(4242))
+    ledger.add("other", handle(9999))
+
+    const cleanup = await cleanupTrackedPhase(ledger, "candidate")
+    expect(cleanup.rounds).toHaveLength(2)
+    expect(stopped).toEqual([4242, 4242])
+    expect(ledger.records.find((entry) => entry.phase === "other")?.state).toBe("running")
+    await expect(cleanupTrackedPhase(ledger, "missing")).resolves.toMatchObject({ tracked: false, rounds: [] })
   })
 
   test("no spawn is distinct from a spawned but unconfirmed process", async () => {

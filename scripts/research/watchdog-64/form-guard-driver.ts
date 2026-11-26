@@ -44,7 +44,13 @@ import {
 } from "./form-guard-report.ts"
 import { formGuardPreflight } from "./form-guard-preflight.ts"
 import { createFormGuardRpc, type FormGuardRpc } from "./form-guard-rpc.ts"
-import { FormGuardSpawnError, awaitFormGuardBoot, spawnFormGuardInstance } from "./form-guard-start.ts"
+import {
+  FormGuardSpawnError,
+  awaitFormGuardBoot,
+  cleanupTrackedPhase,
+  spawnFormGuardInstance,
+  type TrackedStopSnapshot,
+} from "./form-guard-start.ts"
 import {
   classifyFormGuard,
   confirmedFormGuardAdmissions,
@@ -195,6 +201,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
   let stopped = false
   let portClosed = false
   let scratchConfirmed = false
+  let finalCleanupRounds: readonly TrackedStopSnapshot[] = []
   let finalDb: ReturnType<typeof inspectFormGuardDb> | null = null
   let pendingDb: ReturnType<typeof inspectFormGuardDb> | null = null
 
@@ -444,11 +451,15 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
   } finally {
     const record = ledger.records.find((entry) => entry.phase === "candidate")
     if (record !== undefined) {
-      const cleanup = await ledger.stopUnconfirmed()
-      stopped = record.state === "stopped"
-      portClosed = record.last?.portClosed === true
+      const cleanup = await cleanupTrackedPhase(ledger, "candidate")
+      finalCleanupRounds = cleanup.rounds
+      const lastRound = cleanup.rounds.at(-1)
+      stopped = lastRound?.stopped ?? false
+      portClosed = lastRound?.portClosed ?? false
       scratchConfirmed = stopped && portClosed
       checks.add("isolation.finalCleanup", cleanup.confirmed, {
+        rounds: cleanup.rounds,
+        attempts: record.attempts,
         unconfirmed: ledger.unconfirmed.map((entry) => entry.phase),
       })
       if (!cleanup.confirmed) scenarioError ??= "candidate-server-not-stopped"
@@ -668,6 +679,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       candidateSpawned: spawnState === "tracked",
       tracked: ledger.records.length,
       cleanupConfirmed: scratchConfirmed,
+      finalCleanupRounds,
       servers: ledger.records.map((entry) => ({
         phase: entry.phase,
         pid: entry.handle.pid,
