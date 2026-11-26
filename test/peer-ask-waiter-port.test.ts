@@ -343,8 +343,8 @@ describe("private peer-ask waiter port", () => {
   test("tools rejects explicit malformed capabilities, while absent port stays ordinary", async () => {
     const secret = "SECRET_WAITER_GETTER"
     const malformed = [
-      { experimentalPeerAskWait: null },
-      { experimentalPeerAskWait: { open: "not-a-function" } },
+      toolCall({ experimentalPeerAskWait: null }),
+      toolCall({ experimentalPeerAskWait: { open: "not-a-function" } }),
       (() => {
         const call = toolCall()
         Object.defineProperty(call, "experimentalPeerAskWait", {
