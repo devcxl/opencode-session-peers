@@ -1683,9 +1683,9 @@ Report: `/tmp/opencode/opencode/watch64-W10-form-guard-report.6b24fdaf-7606-4ddb
   `form="unsupported"`, `global="unsupported"`,
   `reason="not-research-session"`; guarded admission was
   `unknown`/`not-research-session`. It had no guard row.
-- Prepared a real pending permission (`effect="ask"`, listed on the same
-  session). Before and after the guarded admission the same permission stayed
-  listed; both reads stayed `status="ok"`, `guard="valid"`, `guardVersion=2`,
+- Prepared a real pending permission (listed on the same session). Before and
+  after the guarded admission the same permission stayed listed; both reads
+  stayed `status="ok"`, `guard="valid"`, `guardVersion=2`,
   `permission="pending"`, `permissionOpenCount=1`, `inboxPending=0`,
   `markers=0`. Guarded admission was `blocked`/`wait-pending`. The permission
   was then rejected.
