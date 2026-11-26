@@ -7,27 +7,21 @@
  * credentials or the live service.
  */
 
-import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync } from "node:fs"
 import { join } from "node:path"
 
 import { readLiveService, MISSING } from "../../harness/isolation.ts"
-import { prepareScratch, sleep, startInstance, type InstanceHandle } from "../../harness/instance.ts"
+import { prepareScratch, sleep, type InstanceHandle } from "../../harness/instance.ts"
 import { candidateLayout } from "../watchdog-61/candidate-layout.ts"
 import { defaultScratchRoot, serviceJsonPath } from "../../harness/paths.ts"
 import { confirmationIssue } from "./artifact.ts"
 import { Checks } from "./checks.ts"
 import { InstanceLedger, stopOrThrow } from "./cleanup.ts"
-import { probeEnvironment, versionEnvironment } from "./environment.ts"
+import { probeEnvironment } from "./environment.ts"
 import { createHostApi, type HostApi, type PermissionRule } from "./host-api.ts"
 import { hashFile } from "./guarded-admission-artifact.ts"
-import {
-  FORM_GUARD_ARTIFACT,
-  FORM_GUARD_PREVIOUS,
-  artifactPinIssue,
-  candidateArtifactIssue,
-} from "./form-guard-artifact.ts"
+import { FORM_GUARD_ARTIFACT, FORM_GUARD_PREVIOUS } from "./form-guard-artifact.ts"
 import {
   decodeAdmit,
   decodeCreated,
@@ -41,10 +35,14 @@ import {
   type FormGuardRead,
 } from "./form-guard-contract.ts"
 import { inspectFormGuardDb } from "./form-guard-db.ts"
+import { exclusiveReportPath, finalizeScratch, writeReportExclusive } from "./form-guard-report.ts"
+import { formGuardPreflight } from "./form-guard-preflight.ts"
 import { createFormGuardRpc, type FormGuardRpc } from "./form-guard-rpc.ts"
+import { awaitFormGuardBoot, spawnFormGuardInstance } from "./form-guard-start.ts"
 import {
   classifyFormGuard,
   confirmedFormGuardAdmissions,
+  type PublicInboxItemFact,
   type W10ExperimentFacts,
   type W10Result,
 } from "./form-guard-verdict.ts"
@@ -70,11 +68,19 @@ const expectedCapability = (): FormGuardCapability => ({
 const sameCapability = (value: FormGuardCapability | null): boolean =>
   JSON.stringify(value) === JSON.stringify(expectedCapability())
 
-const normalizeVersion = (text: string): string =>
-  text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0) ?? ""
+function inboxFacts(items: readonly { readonly id: string; readonly type: string; readonly delivery: string }[]): {
+  readonly count: number
+  readonly item: PublicInboxItemFact | null
+} {
+  const first = items[0]
+  return {
+    count: items.length,
+    item:
+      items.length === 1 && first !== undefined && first.type === "user" && first.delivery === "queue"
+        ? { id: first.id, type: "user", delivery: "queue" }
+        : null,
+  }
+}
 
 async function waitHello(rpc: FormGuardRpc): Promise<FormGuardHello | null> {
   const deadline = Date.now() + HELLO_TIMEOUT_MS
@@ -124,47 +130,31 @@ const blockedReport = (reason: string, extra: Record<string, unknown> = {}): Rec
 export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): Promise<Record<string, unknown>> {
   const confirmation = confirmationIssue(env)
   if (confirmation !== undefined) return blockedReport("confirmation-required", { detail: confirmation })
-  const pinIssue = candidateArtifactIssue()
-  if (pinIssue !== null) return blockedReport(pinIssue)
-  if (FORM_GUARD_ARTIFACT === null) return blockedReport("candidate-artifact-not-pinned")
-
+  const preflight = await formGuardPreflight(FORM_GUARD_ARTIFACT)
+  if (!preflight.ok) return blockedReport(preflight.reason)
   const candidatePath = FORM_GUARD_ARTIFACT.absolutePath
-  const candidateHashBefore = await hashFile(candidatePath)
-  const previousW9HashBefore = await hashFile(FORM_GUARD_PREVIOUS.w9.absolutePath)
-  const previousW8HashBefore = await hashFile(FORM_GUARD_PREVIOUS.w8.absolutePath)
-  const frozenHashBefore = await hashFile(FORM_GUARD_PREVIOUS.frozen.absolutePath)
-  let candidateVersionOutput = ""
-  try {
-    candidateVersionOutput = normalizeVersion(
-      execFileSync(candidatePath, ["--version"], {
-        encoding: "utf8",
-        timeout: 15_000,
-        env: versionEnvironment(env),
-      }),
-    )
-  } catch {
-    return blockedReport("artifact-version-unavailable")
-  }
-  const pin = artifactPinIssue(FORM_GUARD_ARTIFACT, {
-    sha256: candidateHashBefore,
-    versionOutput: candidateVersionOutput,
-  })
-  if (pin !== null) return blockedReport(pin)
-  if (
-    previousW9HashBefore !== FORM_GUARD_PREVIOUS.w9.sha256 ||
-    previousW8HashBefore !== FORM_GUARD_PREVIOUS.w8.sha256 ||
-    frozenHashBefore !== FORM_GUARD_PREVIOUS.frozen.sha256
-  ) {
-    return blockedReport("previous-artifact-hash-mismatch")
-  }
+  const candidateHashBefore = preflight.candidateHash
+  const previousW9HashBefore = preflight.previousW9Hash
+  const previousW8HashBefore = preflight.previousW8Hash
+  const frozenHashBefore = preflight.frozenHash
+  const candidateVersionOutput = preflight.versionOutput
+  const previousW9VersionOutput = preflight.previousW9VersionOutput
+  const previousW8VersionOutput = preflight.previousW8VersionOutput
 
   const checks = new Checks()
-  const scratchRoot = mkdtempSync(join(ensureScratchRoot(), "watchdog-64-form-guard-"))
-  const layout = candidateLayout(scratchRoot, "form-guard", FORM_GUARD_ARTIFACT.channel)
-  mkdirSync(join(layout.root, "home"), { recursive: true, mode: 0o700 })
-  mkdirSync(join(layout.root, "tmp"), { recursive: true, mode: 0o700 })
-  prepareScratch(layout, { plugins: [{ package: PLUGIN_DIR, options: {} }] })
-  const baseEnvironment = probeEnvironment(env, layout.root, join(layout.root, "form-guard-probe.jsonl"))
+  let scratchRoot: string
+  let layout: ReturnType<typeof candidateLayout>
+  let baseEnvironment: NodeJS.ProcessEnv
+  try {
+    scratchRoot = mkdtempSync(join(ensureScratchRoot(), "watchdog-64-form-guard-"))
+    layout = candidateLayout(scratchRoot, "form-guard", FORM_GUARD_ARTIFACT.channel)
+    mkdirSync(join(layout.root, "home"), { recursive: true, mode: 0o700 })
+    mkdirSync(join(layout.root, "tmp"), { recursive: true, mode: 0o700 })
+    prepareScratch(layout, { plugins: [{ package: PLUGIN_DIR, options: {} }] })
+    baseEnvironment = probeEnvironment(env, layout.root, join(layout.root, "form-guard-probe.jsonl"))
+  } catch {
+    return blockedReport("scratch-preparation-failed")
+  }
   const liveServicePath = serviceJsonPath(env)
   const liveBefore = readLiveService(liveServicePath)
   const ledger = new InstanceLedger<InstanceHandle>((handle) => handle.stop())
@@ -173,6 +163,8 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
   let rpc: FormGuardRpc | undefined
   let api: HostApi | undefined
   let scenarioError: string | null = null
+  let stage = "setup"
+  let candidateSpawned = false
   let result: W10Result | null = null
   let stopped = false
   let portClosed = false
@@ -194,26 +186,34 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
   let foreignRead: FormGuardRead | null = null
   let foreignAdmit: FormGuardAdmit | null = null
   let permissionPendingListed = false
+  let permissionPendingListedAfter = false
   let permissionPendingRead: FormGuardRead | null = null
+  let permissionPendingReadAfter: FormGuardRead | null = null
   let permissionPendingAdmit: FormGuardAdmit | null = null
   let formPendingListed = false
+  let formPendingListedAfter = false
   let formPendingRead: FormGuardRead | null = null
+  let formPendingReadAfter: FormGuardRead | null = null
   let formPendingAdmit: FormGuardAdmit | null = null
   let formPendingInbox: number | null = null
   let formPendingMarkers: number | null = null
   let formCancelledResult: FormGuardAdmit | null = null
   let formCancelledRead: FormGuardRead | null = null
   let formCancelledInbox: number | null = null
+  let formCancelledInboxItem: PublicInboxItemFact | null = null
   let newFormPendingRead: FormGuardRead | null = null
   let newFormPendingPromote: FormGuardPromote | null = null
   let newFormPendingInbox: number | null = null
+  let newFormPendingInboxItem: PublicInboxItemFact | null = null
   let formDeliveryResult: FormGuardPromote | null = null
   let formDeliveryRead: FormGuardRead | null = null
   let formDeliveryInbox: number | null = null
+  let deliveryInboxItem: PublicInboxItemFact | null = null
   let globalFormID: string | null = null
   let globalCancelled = false
   let globalRead: FormGuardRead | null = null
   let globalAdmit: FormGuardAdmit | null = null
+  let globalAttempted = false
   let globalObserved = false
   let globalListedBefore = false
   let globalStillPending = false
@@ -222,14 +222,20 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
 
   try {
     const password = `watch64-${randomUUID()}`
-    instance = await startInstance({
+    stage = "spawn"
+    const spawned = await spawnFormGuardInstance({
       layout,
       password,
       opencodeBin: candidatePath,
       bootTimeoutMs: BOOT_TIMEOUT_MS,
       env: baseEnvironment,
     })
+    candidateSpawned = true
+    instance = spawned.handle
     ledger.add("candidate", instance)
+    stage = "boot"
+    await awaitFormGuardBoot(spawned, BOOT_TIMEOUT_MS)
+    stage = "hello"
     api = createHostApi(instance.url, password)
     rpc = createFormGuardRpc(instance.url, password, layout.projectA)
     await api.loadLocation(layout.projectA)
@@ -247,12 +253,16 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
     }
     createdCapability = research.capability
     researchSessionID = research.sessionID
-    publicDirectory = (await api.getSession(researchSessionID)).directory
+    const researchSession = await api.getSession(researchSessionID)
+    if (researchSession.id !== researchSessionID) throw new Error("research-session-id-mismatch")
+    publicDirectory = researchSession.directory
     initialRead = await callRead(rpc, researchSessionID)
 
     const foreign = await api.createSession({ directory: layout.projectA, title: "W10 public foreign" })
     foreignSessionID = foreign.id
-    foreignDirectory = (await api.getSession(foreignSessionID)).directory
+    const foreignSession = await api.getSession(foreignSessionID)
+    if (foreignSession.id !== foreignSessionID) throw new Error("foreign-session-id-mismatch")
+    foreignDirectory = foreignSession.directory
     foreignRead = await callRead(rpc, foreignSessionID)
     foreignAdmit = await callAdmit(rpc, foreignSessionID, FIXED_TEXT)
 
@@ -262,8 +272,11 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
     }
     formCreatedCapability = form.capability
     formSessionID = form.sessionID
-    formDirectory = (await api.getSession(formSessionID)).directory
+    const formSession = await api.getSession(formSessionID)
+    if (formSession.id !== formSessionID) throw new Error("form-session-id-mismatch")
+    formDirectory = formSession.directory
 
+    stage = "permission"
     await api.setSessionPermissions(researchSessionID, [ASK_RULE], layout.projectA)
     const permission = await api.createPermission(
       researchSessionID,
@@ -275,8 +288,13 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
     )
     permissionPendingRead = await callRead(rpc, researchSessionID)
     permissionPendingAdmit = await callAdmit(rpc, researchSessionID, FIXED_TEXT)
+    permissionPendingReadAfter = await callRead(rpc, researchSessionID)
+    permissionPendingListedAfter = (await api.listPermissions(researchSessionID, layout.projectA)).some(
+      (item) => item.id === permission.id,
+    )
     await api.replyPermission(researchSessionID, permission.id, "reject", layout.projectA)
 
+    stage = "form"
     const firstForm = await api.createForm(
       formSessionID,
       { title: `${FORM_TITLE} pending`, fields: FORM_FIELDS },
@@ -287,13 +305,19 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
     )
     formPendingRead = await callRead(rpc, formSessionID)
     formPendingAdmit = await callAdmit(rpc, formSessionID, FIXED_TEXT)
+    formPendingReadAfter = await callRead(rpc, formSessionID)
+    formPendingListedAfter = (await api.listForms(formSessionID, layout.projectA)).some(
+      (item) => item.id === firstForm.id,
+    )
     formPendingInbox = (await api.inbox(formSessionID)).length
     formPendingMarkers = formPendingRead.markers
     await api.cancelForm(formSessionID, firstForm.id, layout.projectA)
 
     formCancelledResult = await callAdmit(rpc, formSessionID, FIXED_TEXT)
     formCancelledRead = await callRead(rpc, formSessionID)
-    formCancelledInbox = (await api.inbox(formSessionID)).length
+    const formCancelledItems = await api.inbox(formSessionID)
+    formCancelledInbox = formCancelledItems.length
+    formCancelledInboxItem = inboxFacts(formCancelledItems).item
     const inboxID = formCancelledResult.inboxID
     if (formCancelledResult.status !== "admitted" || inboxID === undefined) {
       throw new Error("form-admission-not-admitted")
@@ -309,7 +333,10 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
     }
     newFormPendingRead = await callRead(rpc, formSessionID)
     newFormPendingPromote = await callPromote(rpc, formSessionID)
-    newFormPendingInbox = (await api.inbox(formSessionID)).length
+    const newFormPendingItems = await api.inbox(formSessionID)
+    newFormPendingInbox = newFormPendingItems.length
+    newFormPendingInboxItem = inboxFacts(newFormPendingItems).item
+    stage = "db"
     pendingDb = inspectFormGuardDb(layout.database, {
       researchSessionID,
       foreignSessionID: foreignSessionID!,
@@ -321,10 +348,14 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
 
     formDeliveryResult = await callPromote(rpc, formSessionID)
     formDeliveryRead = await callRead(rpc, formSessionID)
-    formDeliveryInbox = (await api.inbox(formSessionID)).length
+    const formDeliveryItems = await api.inbox(formSessionID)
+    formDeliveryInbox = formDeliveryItems.length
+    deliveryInboxItem = inboxFacts(formDeliveryItems).item
 
+    stage = "global"
     // Global form route. If the public route cannot create/list it, record not-observed.
     try {
+      globalAttempted = true
       const global = await api.createForm("global", { title: `${FORM_TITLE} global`, fields: FORM_FIELDS }, layout.projectA)
       globalFormID = global.id
       globalListedBefore = (await api.listForms("global", layout.projectA)).some((item) => item.id === global.id)
@@ -346,6 +377,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       if (globalFormID !== null && !globalCancelled && api !== undefined) {
         try {
           await api.cancelForm("global", globalFormID, layout.projectA)
+          globalCancelled = true
         } catch {
           // A leftover global form is reported as not fully cleaned; the verdict
           // remains non-green through the observed coverage/cleanup facts.
@@ -353,6 +385,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       }
     }
 
+    stage = "stop"
     if (instance !== undefined) {
       await stopOrThrow(ledger, instance, "candidate")
       const record = ledger.records.find((entry) => entry.phase === "candidate")
@@ -368,6 +401,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       formCancelledResult !== null &&
       formCancelledResult.inboxID !== undefined
     ) {
+      stage = "db-final"
       finalDb = inspectFormGuardDb(layout.database, {
         researchSessionID,
         foreignSessionID,
@@ -377,7 +411,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       })
     }
   } catch (error) {
-    scenarioError = error instanceof Error ? error.name : "unknown"
+    scenarioError = safeStageError(stage, error)
   } finally {
     const cleanup = await ledger.stopUnconfirmed()
     const record = ledger.records.find((entry) => entry.phase === "candidate")
@@ -393,13 +427,25 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
     if (!cleanup.confirmed) scenarioError ??= "candidate-server-not-stopped"
   }
 
+  stage = "hashes"
   const liveAfter = readLiveService(liveServicePath)
-  const candidateHashAfter = await hashFile(candidatePath)
-  const previousW9HashAfter = await hashFile(FORM_GUARD_PREVIOUS.w9.absolutePath)
-  const previousW8HashAfter = await hashFile(FORM_GUARD_PREVIOUS.w8.absolutePath)
-  const frozenHashAfter = await hashFile(FORM_GUARD_PREVIOUS.frozen.absolutePath)
+  let candidateHashAfter = ""
+  let previousW9HashAfter = ""
+  let previousW8HashAfter = ""
+  let frozenHashAfter = ""
+  let hashAfterFailed = false
+  try {
+    candidateHashAfter = await hashFile(candidatePath)
+    previousW9HashAfter = await hashFile(FORM_GUARD_PREVIOUS.w9.absolutePath)
+    previousW8HashAfter = await hashFile(FORM_GUARD_PREVIOUS.w8.absolutePath)
+    frozenHashAfter = await hashFile(FORM_GUARD_PREVIOUS.frozen.absolutePath)
+  } catch {
+    hashAfterFailed = true
+    scenarioError ??= "hashes:hash-after-error"
+  }
   const liveUntouched = liveBefore.digest === liveAfter.digest
   const artifactsUnchanged =
+    !hashAfterFailed &&
     candidateHashAfter === candidateHashBefore &&
     previousW9HashAfter === previousW9HashBefore &&
     previousW8HashAfter === previousW8HashBefore &&
@@ -422,12 +468,16 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
     foreign: { read: foreignRead, admit: foreignAdmit, guardRow: finalDb?.foreignGuardRow ?? null },
     permissionPending: {
       listed: permissionPendingListed,
+      listedAfter: permissionPendingListedAfter,
       read: permissionPendingRead,
+      readAfterAdmit: permissionPendingReadAfter,
       admit: permissionPendingAdmit,
     },
     formPending: {
       listed: formPendingListed,
+      listedAfter: formPendingListedAfter,
       read: formPendingRead,
+      readAfterAdmit: formPendingReadAfter,
       admit: formPendingAdmit,
       inboxPending: formPendingInbox,
       markers: formPendingMarkers,
@@ -436,22 +486,27 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       result: formCancelledResult,
       read: formCancelledRead,
       publicInbox: formCancelledInbox,
+      publicInboxItem: formCancelledInboxItem,
     },
     newFormPending: {
       read: newFormPendingRead,
       promote: newFormPendingPromote,
       publicInbox: newFormPendingInbox,
+      publicInboxItem: newFormPendingInboxItem,
       db: pendingDb,
     },
     formCancelledDelivery: {
       result: formDeliveryResult,
       read: formDeliveryRead,
       publicInbox: formDeliveryInbox,
+      publicInboxItem: deliveryInboxItem,
       db: finalDb,
     },
     global: {
+      attempted: globalAttempted,
       observed: globalObserved,
       listedBefore: globalListedBefore,
+      cancelled: globalCancelled,
       stillPending: globalStillPending,
       publicInboxBefore: globalInboxBefore,
       publicInboxAfter: globalInboxAfter,
@@ -479,11 +534,23 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
   checks.equal("participatingScope", result.participatingScope, "participating-permission+form")
   checks.equal("globalFormCoverage", result.globalFormCoverage, "observed")
 
+  const baseOk = checks.failed.length === 0 && scenarioError === null && result.green
+  const keepScratch = env["WATCH64_KEEP_SCRATCH"] === "1"
+  const scratchFinal = finalizeScratch({
+    scratchRoot,
+    confirmed: scratchConfirmed,
+    keep: keepScratch,
+    runOk: baseOk,
+  })
+  if (scratchFinal.error !== null) {
+    checks.add("isolation.scratchRemoved", false, scratchFinal)
+  } else if (!keepScratch && baseOk) {
+    checks.add("isolation.scratchRemoved", scratchFinal.removed, scratchFinal)
+  }
   const failed = checks.failed
   const ok = failed.length === 0 && scenarioError === null && result.green
-  const keepScratch = env["WATCH64_KEEP_SCRATCH"] === "1"
-  const retained = keepScratch || !ok
-  const reportPath = join(ensureScratchRoot(env), `watch64-W10-form-guard-report.${randomUUID().slice(0, 6)}.json`)
+  const retained = scratchFinal.retained
+  const reportPath = exclusiveReportPath(ensureScratchRoot(env))
   const report = {
     ok,
     failure: scenarioError ?? (failed.length === 0 ? null : `failed checks: ${failed.map((entry) => entry.name).join(", ")}`),
@@ -511,6 +578,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
           path: FORM_GUARD_PREVIOUS.w9.absolutePath,
           sha256Before: previousW9HashBefore,
           sha256After: previousW9HashAfter,
+          versionOutput: previousW9VersionOutput,
           version: FORM_GUARD_PREVIOUS.w9.version,
           channel: FORM_GUARD_PREVIOUS.w9.channel,
         },
@@ -518,6 +586,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
           path: FORM_GUARD_PREVIOUS.w8.absolutePath,
           sha256Before: previousW8HashBefore,
           sha256After: previousW8HashAfter,
+          versionOutput: previousW8VersionOutput,
           version: FORM_GUARD_PREVIOUS.w8.version,
           channel: FORM_GUARD_PREVIOUS.w8.channel,
         },
@@ -533,6 +602,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       liveServiceDigestAfter: liveAfter.digest,
       liveServiceUntouched: liveUntouched,
       serviceJsonState: liveBefore.digest === MISSING ? "missing" : "present",
+      candidateSpawned,
       servers: ledger.records.map((entry) => ({
         phase: entry.phase,
         pid: entry.handle.pid,
@@ -551,6 +621,7 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       serverLog: layout.serverLog,
       retained,
       scratchConfirmed,
+      scratchFinal,
     },
     measured: {
       hello: { seamAvailable, capability },
@@ -588,7 +659,8 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
       externalModelEndpointMeasured: false,
       publicPermissionApi: true,
       publicFormApi: true,
-      publicGlobalFormRouteAttempted: globalObserved,
+      publicGlobalFormRouteAttempted: facts.global.attempted,
+      publicGlobalFormCancelSucceeded: facts.global.cancelled,
       researchOnlySeam: true,
       modelUsed: false,
       credentialsRead: false,
@@ -606,12 +678,25 @@ export async function runFormGuardProbe(env: NodeJS.ProcessEnv = process.env): P
     scenarioError,
     reportPath,
   }
-  writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 })
+  try {
+    writeReportExclusive(reportPath, report)
+  } catch {
+    console.error("report-write-failed")
+    process.exitCode = 1
+    return report
+  }
   console.log(JSON.stringify(report, null, 2))
   if (!ok) process.exitCode = 1
-  if (!retained && scratchConfirmed) rmSync(scratchRoot, { recursive: true, force: true })
   return report
 }
+
+function safeStageError(stage: string, error: unknown): string {
+  const name = error instanceof Error ? error.name : ""
+  const safe =
+    name === "HostApiError" || name === "ProbeRpcError" || name === "GuardedDbError" ? name : "host-error"
+  return `${stage}:${safe}`
+}
+
 
 function ensureScratchRoot(env: NodeJS.ProcessEnv = process.env): string {
   const root = defaultScratchRoot()

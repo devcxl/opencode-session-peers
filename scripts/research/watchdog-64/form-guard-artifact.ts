@@ -36,6 +36,7 @@ export const FORM_GUARD_PREVIOUS = {
     absolutePath:
       "/home/devcxl/Projects/OpenCodePlugins/opencode-session-peers/.worktrees/watchdog-64-host-verification/.host-source-permission-w5/packages/cli/dist-watchdog-lifecycle-permission-v4-w5/cli-linux-x64/bin/opencode",
     sha256: "b9b107da5abb0981b12b63c9a593c685e984bc6b66561f67f125e4d674faf831",
+    versionOutput: "opencode v2.3.0-watchdog-lifecycle-permission.4",
     version: "2.3.0-watchdog-lifecycle-permission.4",
     channel: "watchdog-lifecycle-permission4",
   },
@@ -43,6 +44,7 @@ export const FORM_GUARD_PREVIOUS = {
     absolutePath:
       "/home/devcxl/Projects/OpenCodePlugins/opencode-session-peers/.worktrees/watchdog-64-host-verification/.host-source-permission-w5/packages/cli/dist-watchdog-lifecycle-permission-v3-w5/cli-linux-x64/bin/opencode",
     sha256: "d32a1fd3f4958e164fdc2d7038b074c0f07482fc01108f2f378d7f0aefd85cb4",
+    versionOutput: "opencode v2.3.0-watchdog-lifecycle-permission.3",
     version: "2.3.0-watchdog-lifecycle-permission.3",
     channel: "watchdog-lifecycle-permission3",
   },

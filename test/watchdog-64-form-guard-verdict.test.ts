@@ -167,12 +167,21 @@ function facts(overrides: Partial<W10ExperimentFacts> = {}): W10ExperimentFacts 
     },
     permissionPending: {
       listed: true,
+      listedAfter: true,
       read: read({ permission: "pending", permissionOpenCount: 1 }),
+      readAfterAdmit: read({ permission: "pending", permissionOpenCount: 1 }),
       admit: admit({ status: "blocked", inboxID: undefined, reason: "wait-pending" }),
     },
     formPending: {
       listed: true,
+      listedAfter: true,
       read: read({
+        sessionID: FORM,
+        form: "pending",
+        inboxPending: 0,
+        markers: 0,
+      }),
+      readAfterAdmit: read({
         sessionID: FORM,
         form: "pending",
         inboxPending: 0,
@@ -186,22 +195,27 @@ function facts(overrides: Partial<W10ExperimentFacts> = {}): W10ExperimentFacts 
       result: admit({ sessionID: FORM }),
       read: read({ sessionID: FORM, inboxPending: 1, markers: 1 }),
       publicInbox: 1,
+      publicInboxItem: { id: INBOX, type: "user", delivery: "queue" },
     },
     newFormPending: {
       read: read({ sessionID: FORM, form: "pending", inboxPending: 1, markers: 1 }),
       promote: promote({ status: "blocked", promoted: undefined, reason: "delivery-blocked" }),
       publicInbox: 1,
+      publicInboxItem: { id: INBOX, type: "user", delivery: "queue" },
       db: dbPending(),
     },
     formCancelledDelivery: {
       result: promote(),
       read: read({ sessionID: FORM, inboxPending: 0, markers: 0 }),
       publicInbox: 0,
+      publicInboxItem: null,
       db: dbFinal(),
     },
     global: {
+      attempted: true,
       observed: true,
       listedBefore: true,
+      cancelled: true,
       stillPending: true,
       publicInboxBefore: 0,
       publicInboxAfter: 0,
@@ -397,6 +411,46 @@ describe("the W10 verdict scaffold", () => {
     expect(
       classifyFormGuard(
         facts({
+          permissionPending: {
+            ...facts().permissionPending,
+            listedAfter: false,
+          },
+        }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(
+        facts({
+          permissionPending: {
+            ...facts().permissionPending,
+            readAfterAdmit: read({ permission: "none", permissionOpenCount: 0 }),
+          },
+        }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(
+        facts({
+          formPending: {
+            ...facts().formPending,
+            listedAfter: false,
+          },
+        }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(
+        facts({
+          formPending: {
+            ...facts().formPending,
+            readAfterAdmit: read({ sessionID: FORM, form: "none", inboxPending: 0, markers: 0 }),
+          },
+        }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(
+        facts({
           formPending: { ...facts().formPending, admit: admit({ sessionID: FORM, status: "admitted" }) },
         }),
       ).green,
@@ -404,7 +458,30 @@ describe("the W10 verdict scaffold", () => {
     expect(
       classifyFormGuard(
         facts({
-          formCancelledAdmission: { ...facts().formCancelledAdmission, result: admit({ sessionID: FORM, status: "unknown", reason: "unknown" }) },
+          formCancelledAdmission: {
+            ...facts().formCancelledAdmission,
+            result: admit({ sessionID: FORM, status: "unknown", reason: "unknown" }),
+          },
+        }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(
+        facts({
+          formCancelledAdmission: {
+            ...facts().formCancelledAdmission,
+            publicInboxItem: { id: "msg_other", type: "user", delivery: "queue" },
+          },
+        }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(
+        facts({
+          formCancelledAdmission: {
+            ...facts().formCancelledAdmission,
+            publicInboxItem: { id: INBOX, type: "user", delivery: "steer" as unknown as "queue" },
+          },
         }),
       ).green,
     ).toBe(false)
@@ -464,8 +541,10 @@ describe("the W10 verdict scaffold", () => {
         facts({
           global: {
             ...facts().global,
+            attempted: true,
             observed: false,
             listedBefore: false,
+            cancelled: false,
             read: null,
             admit: null,
           },
@@ -599,6 +678,16 @@ describe("the W10 verdict scaffold", () => {
         }),
       ),
     ).toBe(0)
+    expect(
+      confirmedFormGuardAdmissions(
+        facts({
+          foreign: {
+            ...facts().foreign,
+            admit: admit({ sessionID: FOREIGN }),
+          },
+        }),
+      ),
+    ).toBe(2)
     expect(
       confirmedFormGuardAdmissions(
         facts({

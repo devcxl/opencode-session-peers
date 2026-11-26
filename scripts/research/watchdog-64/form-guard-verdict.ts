@@ -15,6 +15,12 @@ import type {
 export type W10Verdict = "verified-participating-permission-form-guard" | "blocked" | "mismatch" | "failed"
 export type GlobalFormCoverage = "observed" | "not-observed"
 
+export interface PublicInboxItemFact {
+  readonly id: string
+  readonly type: "user"
+  readonly delivery: "queue"
+}
+
 export interface W10ExperimentFacts {
   readonly artifactPinned: boolean
   readonly artifactIssue: string | null
@@ -37,12 +43,16 @@ export interface W10ExperimentFacts {
   }
   readonly permissionPending: {
     readonly listed: boolean
+    readonly listedAfter: boolean
     readonly read: FormGuardRead | null
+    readonly readAfterAdmit: FormGuardRead | null
     readonly admit: FormGuardAdmit | null
   }
   readonly formPending: {
     readonly listed: boolean
+    readonly listedAfter: boolean
     readonly read: FormGuardRead | null
+    readonly readAfterAdmit: FormGuardRead | null
     readonly admit: FormGuardAdmit | null
     readonly inboxPending: number | null
     readonly markers: number | null
@@ -51,22 +61,27 @@ export interface W10ExperimentFacts {
     readonly result: FormGuardAdmit | null
     readonly read: FormGuardRead | null
     readonly publicInbox: number | null
+    readonly publicInboxItem: PublicInboxItemFact | null
   }
   readonly newFormPending: {
     readonly read: FormGuardRead | null
     readonly promote: FormGuardPromote | null
     readonly publicInbox: number | null
+    readonly publicInboxItem: PublicInboxItemFact | null
     readonly db: FormGuardDbFacts | null
   }
   readonly formCancelledDelivery: {
     readonly result: FormGuardPromote | null
     readonly read: FormGuardRead | null
     readonly publicInbox: number | null
+    readonly publicInboxItem: PublicInboxItemFact | null
     readonly db: FormGuardDbFacts | null
   }
   readonly global: {
+    readonly attempted: boolean
     readonly observed: boolean
     readonly listedBefore: boolean
+    readonly cancelled: boolean | null
     readonly stillPending: boolean
     readonly publicInboxBefore: number | null
     readonly publicInboxAfter: number | null
@@ -112,6 +127,7 @@ const result = (
 })
 
 const globalObserved = (facts: W10ExperimentFacts): boolean =>
+  facts.global.attempted &&
   facts.global.observed &&
   facts.global.listedBefore &&
   facts.global.stillPending &&
@@ -270,6 +286,7 @@ export function confirmedFormGuardAdmissions(facts: W10ExperimentFacts): number 
       ? 1
       : 0
   return (
+    check(facts.foreign.admit, facts.foreignSessionID) +
     check(facts.permissionPending.admit, facts.researchSessionID) +
     check(facts.formPending.admit, facts.formSessionID) +
     check(facts.formCancelledAdmission.result, facts.formSessionID) +
@@ -323,6 +340,18 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
 
   if (
     !facts.permissionPending.listed ||
+    !facts.permissionPending.listedAfter ||
+    !readIs(facts.permissionPending.readAfterAdmit, {
+      status: "ok",
+      guard: "valid",
+      permission: "pending",
+      form: "none",
+      global: "none",
+      inbox: 0,
+      markers: 0,
+      permissionOpenCount: 1,
+      guardVersion: 2,
+    }) ||
     !readIs(facts.permissionPending.read, {
       status: "ok",
       guard: "valid",
@@ -340,6 +369,17 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
 
   if (
     !facts.formPending.listed ||
+    !facts.formPending.listedAfter ||
+    !readIs(facts.formPending.readAfterAdmit, {
+      status: "ok",
+      guard: "valid",
+      permission: "none",
+      form: "pending",
+      global: "none",
+      inbox: 0,
+      markers: 0,
+      guardVersion: 2,
+    }) ||
     !readIs(facts.formPending.read, {
       status: "ok",
       guard: "valid",
@@ -371,7 +411,10 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
       markers: 1,
       guardVersion: 2,
     }) ||
-    facts.formCancelledAdmission.publicInbox !== 1
+    facts.formCancelledAdmission.publicInbox !== 1 ||
+    facts.formCancelledAdmission.publicInboxItem?.id !== facts.formCancelledAdmission.result.inboxID ||
+    facts.formCancelledAdmission.publicInboxItem.type !== "user" ||
+    facts.formCancelledAdmission.publicInboxItem.delivery !== "queue"
   ) {
     return result("mismatch", "admission after form cancel did not queue exactly one row", "not-observed")
   }
@@ -390,6 +433,9 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
     facts.newFormPending.promote?.status !== "blocked" ||
     facts.newFormPending.promote.reason !== "delivery-blocked" ||
     facts.newFormPending.publicInbox !== 1 ||
+    facts.newFormPending.publicInboxItem?.id !== facts.formCancelledAdmission.result.inboxID ||
+    facts.newFormPending.publicInboxItem.type !== "user" ||
+    facts.newFormPending.publicInboxItem.delivery !== "queue" ||
     !dbPendingOk(facts.newFormPending.db)
   ) {
     return result("mismatch", "new pending form did not block promote or lost its queue/provenance", "not-observed")
@@ -409,6 +455,7 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
       guardVersion: 2,
     }) ||
     facts.formCancelledDelivery.publicInbox !== 0 ||
+    facts.formCancelledDelivery.publicInboxItem !== null ||
     !dbFinalOk(facts.formCancelledDelivery.db)
   ) {
     return result("mismatch", "form cancel did not deliver exactly one message", "not-observed")
