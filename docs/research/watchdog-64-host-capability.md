@@ -1613,3 +1613,149 @@ controlled hold was used; the host's internal commit barrier was not measured.
 The candidate's offline Deferred barrier remains offline single-connection
 evidence, not a W9 real-host barrier. The form wait is an explicit
 permission-only coverage limitation, not a green global clear.
+
+## W10 private participating permission+form guard probe (.5 candidate)
+
+Status: an independent, opt-in W10 run against the separate `.5` candidate
+passed for the **participating permission+form** guard seam. It is not a
+production tuple, does not fix W6/W7, and does not establish a whole-host clear
+or a complete #64 recovery baseline. The W1–W9 chapters, artifact pins and
+historical reports were not changed.
+
+Pins and preflight (checked before and after; all unchanged):
+
+- candidate `.5`:
+  `.host-source-permission-w5/packages/cli/dist-watchdog-lifecycle-permission-v5-w5/cli-linux-x64/bin/opencode`
+  — `opencode v2.3.0-watchdog-lifecycle-permission.5`, channel
+  `watchdog-lifecycle-permission5`, SHA-256
+  `6320595a80e3544ff3b05e3656ba402546e9748e535d826c8628f0eb3fb3e801`;
+- source final snapshot `91dd9b8`, build HEAD `7d2456b`;
+- previous `.4`:
+  `.host-source-permission-w5/packages/cli/dist-watchdog-lifecycle-permission-v4-w5/cli-linux-x64/bin/opencode`
+  — `opencode v2.3.0-watchdog-lifecycle-permission.4`, SHA-256
+  `b9b107da5abb0981b12b63c9a593c685e984bc6b66561f67f125e4d674faf831`;
+- previous `.3`:
+  `.host-source-permission-w5/packages/cli/dist-watchdog-lifecycle-permission-v3-w5/cli-linux-x64/bin/opencode`
+  — `opencode v2.3.0-watchdog-lifecycle-permission.3`, SHA-256
+  `d32a1fd3f4958e164fdc2d7038b074c0f07482fc01108f2f378d7f0aefd85cb4`;
+- frozen lifecycle hash:
+  `2cf91390578f758cb767e29a55dbfea5506d79c9d1f8053a7c94bec8bae8b203`
+  (hash checked only; not started).
+
+The `.4` and `.3` binaries were hash/version preflight only. No old host was
+started. In particular, the `.4` form-wait admission miss remains historical W9
+evidence (`/tmp/opencode/opencode/watch64-W9-guarded-admission-report.eeb3e5.json`),
+not a W10 re-measurement.
+
+Each W10 instance used a fresh scratch root, fresh HOME/TMPDIR and all four XDG
+directories, the channel-specific database
+(`opencode-watchdog-lifecycle-permission5.db`), a random loopback port and a
+throwaway password. No `.1`–`.4` scratch database was reused.
+
+### Result
+
+Report: `/tmp/opencode/opencode/watch64-W10-form-guard-report.6b24fdaf-7606-4ddb-af92-d174b624ff6e.json`
+— exit 0, `ok=true`, `green=true`, **8 checks / 0 failed**, verdict
+`verified-participating-permission-form-guard`, `productionEligible=false`,
+`claimsWholeHostClear=false`,
+`participatingScope="participating-permission+form"`,
+`globalFormCoverage="observed"`. The 8 checks are probe summary items
+(`hello.available`, `isolation.finalCleanup`, `verdict`, `productionEligible`,
+`claimsWholeHostClear`, `participatingScope`, `globalFormCoverage`,
+`isolation.scratchRemoved`), not 8 test groups.
+
+- `hello` reported `seamAvailable=true` with capability
+  `{version:2, scope:"participating-permission+form",
+  assumption:"participating-writers-assumption", productionEligible:false,
+  researchOnly:true}`. Every read/admit/promote/create response was bound to
+  its research, foreign or form session and carried that exact capability.
+  Research `ses_dea82158cffevBTMgoDt95OeJR`, foreign
+  `ses_dea821582ffeu6sdyfS2wSt9T3` and form
+  `ses_dea82157bffevOgLZ367XSU3sg` were distinct and all bound to the same
+  `project-a` location returned by the public session read; each returned ID
+  and directory matched the request.
+- The seam created a real same-location research Session. Initial read:
+  `status="ok"`, `guard="valid"`, `guardVersion=2`, `permission="none"`,
+  `permissionOpenCount=0`, `form="none"`, `global="none"`,
+  `inboxPending=0`, `markers=0`.
+- A public ordinary Session at the same location read as
+  `status="unknown"`, `guard="missing"`, `permission="unsupported"`,
+  `form="unsupported"`, `global="unsupported"`,
+  `reason="not-research-session"`; guarded admission was
+  `unknown`/`not-research-session`. It had no guard row.
+- Prepared a real pending permission (`effect="ask"`, listed on the same
+  session). Before and after the guarded admission the same permission stayed
+  listed; both reads stayed `status="ok"`, `guard="valid"`, `guardVersion=2`,
+  `permission="pending"`, `permissionOpenCount=1`, `inboxPending=0`,
+  `markers=0`. Guarded admission was `blocked`/`wait-pending`. The permission
+  was then rejected.
+- Prepared a real pending form on the form Session, listed before and after
+  admission. Both reads stayed `status="ok"`, `guard="valid"`,
+  `guardVersion=2`, `permission="none"`, `form="pending"`,
+  `inboxPending=0`, `markers=0`. Guarded admission was
+  `blocked`/`wait-pending`. This is direct `.5` evidence that the form wait
+  blocks admission, unlike the historical `.4` W9 form-wait miss recorded
+  above.
+- After that form was cancelled without an admission, guarded admission
+  returned `status="admitted"` with inbox ID
+  `msg_2157deab2001cGVgM37mvCrYYi`. The public inbox listed exactly one
+  matching `type="user"`, `delivery="queue"` item; read reported
+  `inboxPending=1`, `markers=1`. This is an actual **research-only user queue
+  admission**, not “no enqueue”.
+- A second real form wait was created and listed. With it pending, private
+  `promote` returned `blocked`/`delivery-blocked`; read retained
+  `form="pending"`, `inboxPending=1`, `markers=1`, and the public inbox still
+  listed the same single queued item. A single read-only SQLite snapshot
+  showed message ID/text counts 0/0, inbox 1, marker 1, requirement 1, open
+  form rows > 0, no global form row and no foreign guard row; both the form
+  and research guard rows were version 2 with
+  `participating-permission+form` coverage and `permission_open_count=0`.
+- After cancelling that second form, `promote` returned
+  `delivered`/`promoted=1`; read reported `inboxPending=0`, `markers=0`, and
+  public inbox 0. The final single read-only SQLite snapshot showed exactly one
+  admitted message ID and one fixed text row, zero inbox/marker/requirement
+  rows, zero open form rows and no global form row. The snapshot is sampled
+  read-only evidence, not proof of the host admission/delivery commit instant.
+- The public global form route was actually attempted and observed: the form
+  was listed and stayed pending; research read was `status="unknown"`,
+  `global="pending"`, `guardVersion=2`; guarded admission was
+  `blocked`/`guard-unknown`. The research public inbox was 0 before and 0 after,
+  so the global attempt added no inbox row. The global form cancel succeeded.
+  Global form ownership/attribution is not established.
+- Confirmed research-only admissions counted by the report: 1 (the post-cancel
+  form admission). Unknown/blocked responses are not counted as admissions or
+  as proof of non-admission.
+
+Isolation and artifacts: candidate PID 2282559 / port 44059 stopped after
+SIGTERM with the port closed; an independent check found the PID gone and the
+port refusing connections. The live `service.json` digest was
+`de70de84742f9f7b5a82a6299ace0377` before and after, and the existing developer
+service was not touched. The fresh scratch tree
+(`watchdog-64-form-guard-OZpEwp`) was actually removed; no W10 process or
+scratch remained. The `.5`, `.4`, `.3` and frozen SHA-256 values were unchanged;
+the candidate, `.4` and `.3` version outputs matched their pins.
+
+The report manifest records `publicSessionPromptCalls=0` and
+`promptAdmission="no-public-session-prompt"`, so no public
+`session.prompt/generate/interrupt/steer` was called. It also records
+`modelUsed=false`, `credentialsRead=false`, `modelRequestMeasured=false` and
+`externalModelEndpointMeasured=false`. This does not claim that all external
+network traffic was monitored; it only records what the code path did and did
+not measure. No real runner was started.
+
+### Scope and non-claims
+
+This is participating evidence for the same scratch DB, the participating
+`permission+form` journal writer, and the experiment marker inbox row. It is
+not a whole-host clear, a production entry/tuple/whitelist result, or a trusted
+recovery claim.
+
+- A simultaneous loss of both the guard marker and provenance could still let a
+  writer be treated as unguarded; this run does not close that residual path.
+- Peer ask, no-journal / old / mixed-version writers, global form ownership,
+  cross-process and multi-connection wake/admission races, and the
+  delivery-commit-to-real-runner-start window remain unknown/not fixed.
+- W6/W7 races, automatic correction/recovery, the host internal commit barrier
+  and the production observation tuple are not covered or repaired.
+- The W10 focused host tests are offline evidence. They are separate from this
+  real-host measurement and are not counted as W10 real-run checks.
