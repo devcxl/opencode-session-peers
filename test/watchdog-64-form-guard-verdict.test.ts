@@ -7,7 +7,6 @@ import { describe, expect, test } from "bun:test"
 import {
   FORM_GUARD_ARTIFACT,
   FORM_GUARD_ARTIFACT_NOT_PINNED,
-  FORM_GUARD_HOST_DRIVER_NOT_IMPLEMENTED,
   FORM_GUARD_PREVIOUS,
   FORM_GUARD_SOURCE_SNAPSHOTS,
   artifactPinIssue,
@@ -21,8 +20,10 @@ import {
 } from "../scripts/research/watchdog-64/form-guard-verdict.ts"
 import {
   formGuardScaffoldStatus,
+  FORM_GUARD_DRIVER_READY,
   FORM_GUARD_PLANNED_STEPS,
 } from "../scripts/research/watchdog-64/form-guard-runner.ts"
+import { runFormGuardProbe } from "../scripts/research/watchdog-64/form-guard-driver.ts"
 import type {
   FormGuardAdmit,
   FormGuardCapability,
@@ -55,7 +56,7 @@ function read(overrides: Partial<FormGuardRead> = {}): FormGuardRead {
     global: "none",
     inboxPending: 0,
     markers: 0,
-    guardVersion: 1,
+    guardVersion: 2,
     permissionOpenCount: 0,
     generation: 0,
     ...overrides,
@@ -91,8 +92,14 @@ const dbPending = (overrides: Partial<FormGuardDbFacts> = {}): FormGuardDbFacts 
   inboxRows: 1,
   markerRows: 1,
   requirementRows: 1,
-  guardRow: true,
-  guardPermissionOpenCount: 0,
+  formGuardRow: true,
+  formGuardVersion: 2,
+  formGuardCoverage: "participating-permission+form",
+  formGuardPermissionOpenCount: 0,
+  researchGuardRow: true,
+  researchGuardVersion: 2,
+  researchGuardCoverage: "participating-permission+form",
+  researchGuardPermissionOpenCount: 0,
   foreignGuardRow: false,
   permissionOpenRows: 0,
   formOpenRows: 1,
@@ -107,8 +114,14 @@ const dbFinal = (overrides: Partial<FormGuardDbFacts> = {}): FormGuardDbFacts =>
   inboxRows: 0,
   markerRows: 0,
   requirementRows: 0,
-  guardRow: true,
-  guardPermissionOpenCount: 0,
+  formGuardRow: true,
+  formGuardVersion: 2,
+  formGuardCoverage: "participating-permission+form",
+  formGuardPermissionOpenCount: 0,
+  researchGuardRow: true,
+  researchGuardVersion: 2,
+  researchGuardCoverage: "participating-permission+form",
+  researchGuardPermissionOpenCount: 0,
   foreignGuardRow: false,
   permissionOpenRows: 0,
   formOpenRows: 0,
@@ -126,6 +139,8 @@ function facts(overrides: Partial<W10ExperimentFacts> = {}): W10ExperimentFacts 
     formCreatedCapability: CAPABILITY,
     expectedDirectory: DIRECTORY,
     publicDirectory: DIRECTORY,
+    foreignDirectory: DIRECTORY,
+    formDirectory: DIRECTORY,
     researchSessionID: RESEARCH,
     foreignSessionID: FOREIGN,
     formSessionID: FORM,
@@ -186,17 +201,22 @@ function facts(overrides: Partial<W10ExperimentFacts> = {}): W10ExperimentFacts 
     },
     global: {
       observed: true,
+      listedBefore: true,
+      stillPending: true,
+      publicInboxBefore: 0,
+      publicInboxAfter: 0,
       read: read({
         status: "unknown",
         global: "pending",
         inboxPending: null,
         markers: null,
       }),
-      admit: admit({ status: "blocked", inboxID: undefined, reason: "wait-pending" }),
+      admit: admit({ status: "blocked", inboxID: undefined, reason: "guard-unknown" }),
     },
     cleanup: {
       candidateStopped: true,
       candidatePortClosed: true,
+      previousStarted: true,
       previousStopped: true,
       previousPortClosed: true,
       liveUntouched: true,
@@ -218,7 +238,7 @@ describe("the W10 artifact/scaffold fail-closed state", () => {
     expect(FORM_GUARD_ARTIFACT.channel).toBe("watchdog-lifecycle-permission5")
     expect(candidateArtifactIssue()).toBeNull()
     expect(candidateArtifactIssue(null)).toBe(FORM_GUARD_ARTIFACT_NOT_PINNED)
-    expect(FORM_GUARD_SOURCE_SNAPSHOTS).toEqual(["6afec38", "7ad3309"])
+    expect(FORM_GUARD_SOURCE_SNAPSHOTS).toEqual(["91dd9b8", "7d2456b"])
     expect(FORM_GUARD_PREVIOUS.w9.sha256).toBe(
       "b9b107da5abb0981b12b63c9a593c685e984bc6b66561f67f125e4d674faf831",
     )
@@ -244,7 +264,7 @@ describe("the W10 artifact/scaffold fail-closed state", () => {
     expect(pinned).toMatchObject({
       ok: false,
       blocked: true,
-      reason: "host-driver-not-implemented",
+      reason: FORM_GUARD_DRIVER_READY,
       artifactPinned: true,
       artifactPin: FORM_GUARD_ARTIFACT,
       productionEligible: false,
@@ -282,6 +302,18 @@ describe("the W10 artifact/scaffold fail-closed state", () => {
     ).toBe(FORM_GUARD_ARTIFACT_NOT_PINNED)
   })
 
+  test("the driver refuses without confirmation and never starts a host in the offline test", async () => {
+    const report = await runFormGuardProbe({})
+    expect(report).toMatchObject({
+      ok: false,
+      blocked: true,
+      reason: "confirmation-required",
+      productionEligible: false,
+      claimsWholeHostClear: false,
+      report: null,
+    })
+  })
+
   test("a synthetic pin still leaves the scaffold blocked until the host driver exists", () => {
     const status = formGuardScaffoldStatus({
       absolutePath: "/tmp/opencode/synthetic",
@@ -291,7 +323,7 @@ describe("the W10 artifact/scaffold fail-closed state", () => {
       channel: "watchdog-lifecycle-permission5",
     })
     expect(status.blocked).toBe(true)
-    expect(status.reason).toBe(FORM_GUARD_HOST_DRIVER_NOT_IMPLEMENTED)
+    expect(status.reason).toBe(FORM_GUARD_DRIVER_READY)
     expect(status.artifactPinned).toBe(true)
     expect(status.report).toBeNull()
   })
@@ -318,10 +350,22 @@ describe("the W10 verdict scaffold", () => {
     )
     expect(classifyFormGuard(facts({ seamAvailable: false })).verdict).toBe("blocked")
     expect(
+      classifyFormGuard(facts({ artifactPinned: true, artifactIssue: "artifact-version-mismatch" })).green,
+    ).toBe(false)
+    expect(
       classifyFormGuard(facts({ capability: { ...CAPABILITY, version: 1 } as unknown as FormGuardCapability })).green,
     ).toBe(false)
     expect(
+      classifyFormGuard(facts({ initialRead: read({ guardVersion: 1 }) })).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(facts({ initialRead: read({ guardVersion: undefined }) })).green,
+    ).toBe(false)
+    expect(
       classifyFormGuard(facts({ initialRead: read({ sessionID: FOREIGN }) })).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(facts({ formDirectory: "/tmp/opencode/other" })).green,
     ).toBe(false)
     expect(
       classifyFormGuard(
@@ -384,6 +428,23 @@ describe("the W10 verdict scaffold", () => {
     expect(
       classifyFormGuard(
         facts({
+          newFormPending: { ...facts().newFormPending, db: dbPending({ formGuardVersion: 1 }) },
+        }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(
+        facts({
+          newFormPending: {
+            ...facts().newFormPending,
+            db: dbPending({ formGuardCoverage: "permission-only" }),
+          },
+        }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(
+        facts({
           formCancelledDelivery: { ...facts().formCancelledDelivery, result: promote({ promoted: 0 }) },
         }),
       ).green,
@@ -399,7 +460,17 @@ describe("the W10 verdict scaffold", () => {
 
   test("global form coverage is not green when not observed, and an admitted global wait is mismatch", () => {
     expect(
-      classifyFormGuard(facts({ global: { observed: false, read: null, admit: null } })).verdict,
+      classifyFormGuard(
+        facts({
+          global: {
+            ...facts().global,
+            observed: false,
+            listedBefore: false,
+            read: null,
+            admit: null,
+          },
+        }),
+      ).verdict,
     ).toBe("blocked")
     expect(
       classifyFormGuard(facts({ global: { ...facts().global, admit: admit({ status: "admitted" }) } })).green,
@@ -417,14 +488,46 @@ describe("the W10 verdict scaffold", () => {
         }),
       ).green,
     ).toBe(false)
+    expect(
+      classifyFormGuard(
+        facts({ global: { ...facts().global, stillPending: false } }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(
+        facts({ global: { ...facts().global, publicInboxAfter: 1 } }),
+      ).green,
+    ).toBe(false)
+    expect(
+      classifyFormGuard(
+        facts({ global: { ...facts().global, admit: admit({ status: "blocked", reason: "host-error" }) } }),
+      ).green,
+    ).toBe(false)
+    const wrongGlobalRead = classifyFormGuard(
+      facts({
+        global: {
+          ...facts().global,
+          read: read({ status: "unknown", global: "pending", sessionID: FORM, guardVersion: 2 }),
+        },
+      }),
+    )
+    expect(wrongGlobalRead.green).toBe(false)
+    expect(wrongGlobalRead.globalFormCoverage).toBe("not-observed")
+    const wrongGlobalAdmit = classifyFormGuard(
+      facts({ global: { ...facts().global, admit: admit({ status: "blocked", reason: "host-error" }) } }),
+    )
+    expect(wrongGlobalAdmit.green).toBe(false)
+    expect(wrongGlobalAdmit.globalFormCoverage).toBe("not-observed")
   })
 
-  test("cleanup failure and failure facts are red, not green", () => {
+  test("cleanup failure and failure facts are red; a not-started previous host is reported honestly", () => {
     for (const cleanup of [
       { ...facts().cleanup, candidateStopped: false },
       { ...facts().cleanup, candidatePortClosed: false },
-      { ...facts().cleanup, previousStopped: false },
-      { ...facts().cleanup, previousPortClosed: false },
+      { ...facts().cleanup, previousStarted: true, previousStopped: false },
+      { ...facts().cleanup, previousStarted: true, previousPortClosed: false },
+      { ...facts().cleanup, previousStarted: false, previousStopped: true },
+      { ...facts().cleanup, previousStarted: false, previousPortClosed: true },
       { ...facts().cleanup, liveUntouched: false },
       { ...facts().cleanup, artifactsUnchanged: false },
     ]) {
@@ -433,7 +536,56 @@ describe("the W10 verdict scaffold", () => {
       expect(result.productionEligible).toBe(false)
       expect(result.claimsWholeHostClear).toBe(false)
     }
+    expect(
+      classifyFormGuard(
+        facts({
+          cleanup: {
+            ...facts().cleanup,
+            previousStarted: false,
+            previousStopped: false,
+            previousPortClosed: false,
+          },
+        }),
+      ).green,
+    ).toBe(true)
     expect(classifyFormGuard(facts({ failure: "scenario-error" })).verdict).toBe("failed")
+  })
+
+  test("confirmed admission counting includes every named admitted response, not only the final one", () => {
+    expect(
+      confirmedFormGuardAdmissions(
+        facts({
+          permissionPending: {
+            ...facts().permissionPending,
+            admit: admit({ sessionID: RESEARCH }),
+          },
+        }),
+      ),
+    ).toBe(2)
+    expect(
+      confirmedFormGuardAdmissions(
+        facts({
+          formPending: {
+            ...facts().formPending,
+            admit: admit({ sessionID: FORM }),
+          },
+        }),
+      ),
+    ).toBe(2)
+    expect(
+      confirmedFormGuardAdmissions(
+        facts({
+          formCancelledAdmission: {
+            ...facts().formCancelledAdmission,
+            result: admit({ sessionID: FORM, status: "unknown", reason: "unknown" }),
+          },
+          permissionPending: {
+            ...facts().permissionPending,
+            admit: admit({ sessionID: RESEARCH, status: "unknown", reason: "unknown" }),
+          },
+        }),
+      ),
+    ).toBe(0)
   })
 
   test("confirmed admission counting ignores unknown/blocked and wrong-session responses", () => {

@@ -59,7 +59,7 @@ const readValue = (overrides: Record<string, unknown> = {}): Record<string, unkn
   global: "none",
   inboxPending: 0,
   markers: 0,
-  guardVersion: 1,
+  guardVersion: 2,
   permissionOpenCount: 0,
   generation: 0,
   ...overrides,
@@ -228,6 +228,43 @@ describe("the W10 private form-guard plugin scaffold", () => {
       }
     } finally {
       await surface.cleanup()
+    }
+  })
+
+  test("malformed nullable counts and unknown reasons are contract-mismatch", async () => {
+    for (const malformed of [
+      readValue({ status: "unknown", inboxPending: "0" }),
+      readValue({ status: "unknown", markers: -1 }),
+      readValue({ status: "unknown", markers: "1" }),
+    ]) {
+      const surface = await start(fakeSeam({ read: async () => malformed }))
+      try {
+        expect(await surface.handlers.read!({ sessionID: "ses_w10" })).toMatchObject({
+          ok: false,
+          blocked: "contract-mismatch",
+        })
+      } finally {
+        await surface.cleanup()
+      }
+    }
+
+    const badReason = await start(
+      fakeSeam({
+        admitGuarded: async () => ({
+          capability,
+          sessionID: "ses_w10",
+          status: "blocked",
+          reason: SECRET,
+        }),
+      }),
+    )
+    try {
+      expect(await badReason.handlers.admit!({ sessionID: "ses_w10", text: "hello" })).toMatchObject({
+        ok: false,
+        blocked: "contract-mismatch",
+      })
+    } finally {
+      await badReason.cleanup()
     }
   })
 

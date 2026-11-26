@@ -24,6 +24,8 @@ export interface W10ExperimentFacts {
   readonly formCreatedCapability: FormGuardCapability | null
   readonly expectedDirectory: string
   readonly publicDirectory: string | null
+  readonly foreignDirectory: string | null
+  readonly formDirectory: string | null
   readonly researchSessionID: string | null
   readonly foreignSessionID: string | null
   readonly formSessionID: string | null
@@ -64,12 +66,17 @@ export interface W10ExperimentFacts {
   }
   readonly global: {
     readonly observed: boolean
+    readonly listedBefore: boolean
+    readonly stillPending: boolean
+    readonly publicInboxBefore: number | null
+    readonly publicInboxAfter: number | null
     readonly read: FormGuardRead | null
     readonly admit: FormGuardAdmit | null
   }
   readonly cleanup: {
     readonly candidateStopped: boolean
     readonly candidatePortClosed: boolean
+    readonly previousStarted: boolean
     readonly previousStopped: boolean
     readonly previousPortClosed: boolean
     readonly liveUntouched: boolean
@@ -105,7 +112,21 @@ const result = (
 })
 
 const globalObserved = (facts: W10ExperimentFacts): boolean =>
-  facts.global.observed && facts.global.read !== null && facts.global.admit !== null
+  facts.global.observed &&
+  facts.global.listedBefore &&
+  facts.global.stillPending &&
+  facts.global.publicInboxBefore !== null &&
+  facts.global.publicInboxAfter !== null &&
+  facts.global.publicInboxBefore === facts.global.publicInboxAfter &&
+  facts.global.read !== null &&
+  facts.global.read.sessionID === facts.researchSessionID &&
+  capabilityOk(facts.global.read.capability) &&
+  readIs(facts.global.read, { status: "unknown", global: "pending", guardVersion: 2 }) &&
+  facts.global.admit !== null &&
+  facts.global.admit.sessionID === facts.researchSessionID &&
+  capabilityOk(facts.global.admit.capability) &&
+  facts.global.admit.status === "blocked" &&
+  facts.global.admit.reason === "guard-unknown"
 
 function capabilityOk(capability: FormGuardCapability | null): boolean {
   return (
@@ -127,6 +148,7 @@ interface ReadExpectation {
   readonly inbox?: number
   readonly markers?: number
   readonly permissionOpenCount?: number
+  readonly guardVersion?: number
 }
 
 function readIs(read: FormGuardRead | null, expected: ReadExpectation): read is FormGuardRead {
@@ -141,6 +163,7 @@ function readIs(read: FormGuardRead | null, expected: ReadExpectation): read is 
   if (expected.permissionOpenCount !== undefined && read.permissionOpenCount !== expected.permissionOpenCount) {
     return false
   }
+  if (expected.guardVersion !== undefined && read.guardVersion !== expected.guardVersion) return false
   return true
 }
 
@@ -153,8 +176,14 @@ function dbPendingOk(db: FormGuardDbFacts | null): boolean {
     db.inboxRows === 1 &&
     db.markerRows === 1 &&
     db.requirementRows === 1 &&
-    db.guardRow &&
-    db.guardPermissionOpenCount === 0 &&
+    db.formGuardRow &&
+    db.formGuardVersion === 2 &&
+    db.formGuardCoverage === "participating-permission+form" &&
+    db.formGuardPermissionOpenCount === 0 &&
+    db.researchGuardRow &&
+    db.researchGuardVersion === 2 &&
+    db.researchGuardCoverage === "participating-permission+form" &&
+    db.researchGuardPermissionOpenCount === 0 &&
     !db.foreignGuardRow &&
     db.permissionOpenRows === 0 &&
     db.formOpenRows > 0 &&
@@ -171,8 +200,14 @@ function dbFinalOk(db: FormGuardDbFacts | null): boolean {
     db.inboxRows === 0 &&
     db.markerRows === 0 &&
     db.requirementRows === 0 &&
-    db.guardRow &&
-    db.guardPermissionOpenCount === 0 &&
+    db.formGuardRow &&
+    db.formGuardVersion === 2 &&
+    db.formGuardCoverage === "participating-permission+form" &&
+    db.formGuardPermissionOpenCount === 0 &&
+    db.researchGuardRow &&
+    db.researchGuardVersion === 2 &&
+    db.researchGuardCoverage === "participating-permission+form" &&
+    db.researchGuardPermissionOpenCount === 0 &&
     !db.foreignGuardRow &&
     db.permissionOpenRows === 0 &&
     db.formOpenRows === 0 &&
@@ -187,6 +222,8 @@ function identitiesOk(facts: W10ExperimentFacts): string | null {
   if (research === null || foreign === null || form === null) return "a named session is missing"
   if (new Set([research, foreign, form]).size !== 3) return "research, foreign and form sessions are not distinct"
   if (facts.publicDirectory !== facts.expectedDirectory) return "the research session is not at the requested location"
+  if (facts.foreignDirectory !== facts.expectedDirectory) return "the foreign session is not at the requested location"
+  if (facts.formDirectory !== facts.expectedDirectory) return "the form session is not at the requested location"
 
   const entries: ReadonlyArray<{
     readonly name: string
@@ -233,19 +270,19 @@ export function confirmedFormGuardAdmissions(facts: W10ExperimentFacts): number 
       ? 1
       : 0
   return (
+    check(facts.permissionPending.admit, facts.researchSessionID) +
+    check(facts.formPending.admit, facts.formSessionID) +
     check(facts.formCancelledAdmission.result, facts.formSessionID) +
-    (facts.global.admit?.status === "admitted" &&
-    facts.global.admit.sessionID === facts.researchSessionID &&
-    capabilityOk(facts.global.admit.capability) &&
-    typeof facts.global.admit.inboxID === "string"
-      ? 1
-      : 0)
+    check(facts.global.admit, facts.researchSessionID)
   )
 }
 
 export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
   if (!facts.artifactPinned) {
     return result("blocked", facts.artifactIssue ?? "candidate-artifact-not-pinned", "not-observed")
+  }
+  if (facts.artifactIssue !== null) {
+    return result("mismatch", facts.artifactIssue, "not-observed")
   }
   if (facts.failure !== null) return result("failed", facts.failure, globalObserved(facts) ? "observed" : "not-observed")
   if (!facts.seamAvailable) return result("blocked", "the permissionWaitGuard seam is unavailable", "not-observed")
@@ -263,8 +300,8 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
       inbox: 0,
       markers: 0,
       permissionOpenCount: 0,
-    }) ||
-    facts.initialRead.guardVersion !== undefined && facts.initialRead.guardVersion !== 1
+      guardVersion: 2,
+    })
   ) {
     return result("mismatch", "the initial read is not valid/empty", "not-observed")
   }
@@ -311,6 +348,7 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
       global: "none",
       inbox: 0,
       markers: 0,
+      guardVersion: 2,
     }) ||
     facts.formPending.admit?.status !== "blocked" ||
     facts.formPending.admit.reason !== "wait-pending" ||
@@ -331,6 +369,7 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
       global: "none",
       inbox: 1,
       markers: 1,
+      guardVersion: 2,
     }) ||
     facts.formCancelledAdmission.publicInbox !== 1
   ) {
@@ -346,6 +385,7 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
       global: "none",
       inbox: 1,
       markers: 1,
+      guardVersion: 2,
     }) ||
     facts.newFormPending.promote?.status !== "blocked" ||
     facts.newFormPending.promote.reason !== "delivery-blocked" ||
@@ -366,6 +406,7 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
       global: "none",
       inbox: 0,
       markers: 0,
+      guardVersion: 2,
     }) ||
     facts.formCancelledDelivery.publicInbox !== 0 ||
     !dbFinalOk(facts.formCancelledDelivery.db)
@@ -373,26 +414,23 @@ export function classifyFormGuard(facts: W10ExperimentFacts): W10Result {
     return result("mismatch", "form cancel did not deliver exactly one message", "not-observed")
   }
 
-  if (!facts.global.observed) {
+  if (!facts.global.observed || !facts.global.listedBefore) {
     return result("blocked", "global form wait was not observed; this is not a green clear", "not-observed")
   }
-  if (
-    !readIs(facts.global.read, { status: "unknown", global: "pending" }) ||
-    facts.global.admit === null ||
-    (facts.global.admit.status !== "blocked" && facts.global.admit.status !== "unknown")
-  ) {
+  if (!globalObserved(facts)) {
     return result(
       "mismatch",
-      "global form wait did not make the research read unknown with a blocked/unknown admission",
-      "observed",
+      "the observed global form wait did not match the required read/admission/inbox facts",
+      "not-observed",
     )
   }
 
   if (
     !facts.cleanup.candidateStopped ||
     !facts.cleanup.candidatePortClosed ||
-    !facts.cleanup.previousStopped ||
-    !facts.cleanup.previousPortClosed ||
+    (facts.cleanup.previousStarted
+      ? !facts.cleanup.previousStopped || !facts.cleanup.previousPortClosed
+      : facts.cleanup.previousStopped || facts.cleanup.previousPortClosed) ||
     !facts.cleanup.liveUntouched ||
     !facts.cleanup.artifactsUnchanged
   ) {

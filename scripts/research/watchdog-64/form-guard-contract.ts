@@ -138,11 +138,8 @@ export function decodeCapability(value: unknown): FormGuardCapability | null {
   }
 }
 
-export function safeReason(value: unknown): FormGuardReason {
-  return typeof value === "string" && SAFE_REASONS.has(value) ? (value as FormGuardReason) : "unknown"
-}
-
-function strictReason(value: unknown): FormGuardReason | undefined | null {
+/** Strict decoder: unknown reasons are rejected, never remapped to a safe code. */
+export function readReason(value: unknown): FormGuardReason | undefined | null {
   if (value === undefined) return undefined
   return typeof value === "string" && SAFE_REASONS.has(value) ? (value as FormGuardReason) : null
 }
@@ -172,7 +169,7 @@ export function decodeCreated(value: unknown): FormGuardCreated | null {
   const sessionID = value["sessionID"] === null ? null : nonEmpty(value["sessionID"])
   if (value["sessionID"] !== null && sessionID === null) return null
   if (status === "created" && sessionID === null) return null
-  const reason = strictReason(value["reason"])
+  const reason = readReason(value["reason"])
   if (reason === null) return null
   return { ok: true, capability, sessionID, status, ...(reason === undefined ? {} : { reason }) }
 }
@@ -218,7 +215,7 @@ export function decodeRead(value: unknown): FormGuardRead | null {
     if (parsed === null) return null
     generation = parsed
   }
-  const reason = strictReason(value["reason"])
+  const reason = readReason(value["reason"])
   if (reason === null) return null
   return {
     ok: true,
@@ -252,7 +249,7 @@ export function decodeAdmit(value: unknown): FormGuardAdmit | null {
     inboxID = parsed
   }
   if (status === "admitted" && inboxID === undefined) return null
-  const reason = strictReason(value["reason"])
+  const reason = readReason(value["reason"])
   if (reason === null) return null
   return {
     ok: true,
@@ -278,7 +275,7 @@ export function decodePromote(value: unknown): FormGuardPromote | null {
     promoted = parsed
   }
   if (status === "delivered" && promoted === undefined) return null
-  const reason = strictReason(value["reason"])
+  const reason = readReason(value["reason"])
   if (reason === null) return null
   return {
     ok: true,

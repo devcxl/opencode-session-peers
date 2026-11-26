@@ -12,7 +12,7 @@ import {
   decodeCapability,
   FORM_GUARD_CONTRACT_VERSION,
   FORM_GUARD_RPC_ID,
-  safeReason,
+  readReason,
   type FormGuardAdmit,
   type FormGuardBlocked,
   type FormGuardBlockedResponse,
@@ -40,10 +40,10 @@ const nonEmpty = (value: unknown): string | null =>
 const integer = (value: unknown, minimum = 0): number | null =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= minimum ? value : null
 
-const nullableInteger = (value: unknown): number | null | undefined => {
+const nullableInteger = (value: unknown): number | null | undefined | "invalid" => {
   if (value === null) return null
   if (value === undefined) return undefined
-  return integer(value)
+  return integer(value) ?? "invalid"
 }
 
 function inputRecord(value: unknown, allowed: readonly string[]): Record<string, unknown> {
@@ -133,7 +133,8 @@ export async function setupFormGuard(context: Plugin.Context): Promise<() => Pro
         const sessionID = result["sessionID"] === null ? null : nonEmpty(result["sessionID"])
         if (result["sessionID"] !== null && sessionID === null) return blocked("contract-mismatch", resultCapability)
         if (status === "created" && sessionID === null) return blocked("contract-mismatch", resultCapability)
-        const reason = result["reason"] === undefined ? undefined : safeReason(result["reason"])
+        const reason = readReason(result["reason"])
+        if (reason === null) return blocked("contract-mismatch", resultCapability)
         const created: FormGuardCreated = {
           ok: true,
           capability: resultCapability,
@@ -178,7 +179,9 @@ export async function setupFormGuard(context: Plugin.Context): Promise<() => Pro
         }
         const inboxPending = nullableInteger(result["inboxPending"])
         const markers = nullableInteger(result["markers"])
-        if (inboxPending === undefined || markers === undefined) return blocked("contract-mismatch", resultCapability)
+        if (inboxPending === undefined || inboxPending === "invalid" || markers === undefined || markers === "invalid") {
+          return blocked("contract-mismatch", resultCapability)
+        }
         if (status === "ok" && (inboxPending === null || markers === null)) {
           return blocked("contract-mismatch", resultCapability)
         }
@@ -200,7 +203,8 @@ export async function setupFormGuard(context: Plugin.Context): Promise<() => Pro
           if (parsed === null) return blocked("contract-mismatch", resultCapability)
           generation = parsed
         }
-        const reason = result["reason"] === undefined ? undefined : safeReason(result["reason"])
+        const reason = readReason(result["reason"])
+        if (reason === null) return blocked("contract-mismatch", resultCapability)
         const read: FormGuardRead = {
           ok: true,
           capability: resultCapability,
@@ -249,7 +253,8 @@ export async function setupFormGuard(context: Plugin.Context): Promise<() => Pro
           inboxID = parsed
         }
         if (status === "admitted" && inboxID === undefined) return blocked("contract-mismatch", resultCapability)
-        const reason = result["reason"] === undefined ? undefined : safeReason(result["reason"])
+        const reason = readReason(result["reason"])
+        if (reason === null) return blocked("contract-mismatch", resultCapability)
         const admitted: FormGuardAdmit = {
           ok: true,
           capability: resultCapability,
@@ -286,7 +291,8 @@ export async function setupFormGuard(context: Plugin.Context): Promise<() => Pro
           promoted = parsed
         }
         if (status === "delivered" && promoted === undefined) return blocked("contract-mismatch", resultCapability)
-        const reason = result["reason"] === undefined ? undefined : safeReason(result["reason"])
+        const reason = readReason(result["reason"])
+        if (reason === null) return blocked("contract-mismatch", resultCapability)
         const response: FormGuardPromote = {
           ok: true,
           capability: resultCapability,

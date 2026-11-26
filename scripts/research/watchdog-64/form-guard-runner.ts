@@ -1,21 +1,23 @@
 /**
- * W10 offline scaffold entry. It deliberately cannot start a host yet.
+ * W10 isolated host driver scaffold for the pinned `.5` candidate.
  *
- * The final `.5` binary has no parent-verified SHA. This program performs no
- * host discovery, no service start and no environment/CLI artifact override; it
- * returns `candidate-artifact-not-pinned` until a later pin instruction fills
- * `form-guard-artifact.ts` and the host driver.
+ * The artifact is pinned (source 91dd9b8, build HEAD 7d2456b), but this driver
+ * has not been run in the offline batch. It is opt-in through
+ * `WATCH64_PROBE_CONFIRM=1`, has no env/CLI artifact override, and never touches
+ * the live service or credentials.
  */
 
+import { confirmationIssue } from "./artifact.ts"
 import {
   FORM_GUARD_ARTIFACT,
   FORM_GUARD_ARTIFACT_NOT_PINNED,
-  FORM_GUARD_HOST_DRIVER_NOT_IMPLEMENTED,
   FORM_GUARD_PREVIOUS,
   FORM_GUARD_SOURCE_SNAPSHOTS,
   candidateArtifactIssue,
   type FormGuardArtifactPin,
 } from "./form-guard-artifact.ts"
+
+export const FORM_GUARD_DRIVER_READY = "driver-ready-confirmation-required"
 
 export const FORM_GUARD_PLANNED_STEPS = [
   "fresh scratch + single local-only .5 host; no runner/model/public prompt/generate/interrupt/steer",
@@ -31,7 +33,7 @@ export const FORM_GUARD_PLANNED_STEPS = [
 ] as const
 
 export const FORM_GUARD_NOT_IMPLEMENTED = [
-  "host driver/scenario orchestration is gated on the future .5 artifact SHA pin",
+  "the driver has not been executed in this offline batch",
   "public global-form creation has not been exercised; global coverage may be not-observed",
   "real runner/model startup after delivery commit and cross-process/multi-connection races are out of scope",
   "DB provenance/table shape must be revalidated against the final .5 build before a real run",
@@ -40,7 +42,7 @@ export const FORM_GUARD_NOT_IMPLEMENTED = [
 export interface FormGuardScaffoldStatus {
   readonly ok: false
   readonly blocked: true
-  readonly reason: typeof FORM_GUARD_ARTIFACT_NOT_PINNED | typeof FORM_GUARD_HOST_DRIVER_NOT_IMPLEMENTED
+  readonly reason: typeof FORM_GUARD_ARTIFACT_NOT_PINNED | typeof FORM_GUARD_DRIVER_READY
   readonly artifactPinned: boolean
   readonly artifactPin: FormGuardArtifactPin | null
   readonly productionEligible: false
@@ -59,7 +61,7 @@ export function formGuardScaffoldStatus(
   return {
     ok: false,
     blocked: true,
-    reason: issue === null ? FORM_GUARD_HOST_DRIVER_NOT_IMPLEMENTED : FORM_GUARD_ARTIFACT_NOT_PINNED,
+    reason: issue === null ? FORM_GUARD_DRIVER_READY : FORM_GUARD_ARTIFACT_NOT_PINNED,
     artifactPinned: issue === null,
     artifactPin: pin,
     productionEligible: false,
@@ -73,7 +75,19 @@ export function formGuardScaffoldStatus(
 }
 
 if (import.meta.main) {
-  const status = formGuardScaffoldStatus()
-  console.log(JSON.stringify(status, null, 2))
-  process.exitCode = 2
+  const status = formGuardScaffoldStatus(FORM_GUARD_ARTIFACT)
+  if (status.reason === FORM_GUARD_ARTIFACT_NOT_PINNED) {
+    console.log(JSON.stringify(status, null, 2))
+    process.exitCode = 2
+  } else {
+    const confirmation = confirmationIssue(process.env)
+    if (confirmation !== undefined) {
+      console.log(JSON.stringify({ ...status, reason: "confirmation-required", detail: confirmation }, null, 2))
+      process.exitCode = 2
+    } else {
+      const { runFormGuardProbe } = await import("./form-guard-driver.ts")
+      const report = await runFormGuardProbe(process.env)
+      if (report["ok"] !== true) process.exitCode = 1
+    }
+  }
 }

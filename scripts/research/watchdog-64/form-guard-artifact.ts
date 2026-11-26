@@ -1,17 +1,16 @@
 /**
- * W10 research pin scaffold for the future `.5` participating permission+form
- * guard candidate.
+ * W10 research pin for the `.5` participating permission+form guard candidate.
  *
- * The final binary has not been built or SHA-verified by the parent yet. There
- * is deliberately no path, version or hash here and no environment/CLI/model
- * override: the probe must fail closed with `candidate-artifact-not-pinned`
- * until a later parent-issued pin replaces this module.
+ * Source final snapshot: 91dd9b8. Build HEAD: 7d2456b. The binary is pinned and
+ * independently hash/version checked; this module does not grant an env/CLI/model
+ * override. The W10 real driver has not been run in this offline batch.
  */
 
 export const FORM_GUARD_ARTIFACT_NOT_PINNED = "candidate-artifact-not-pinned"
-export const FORM_GUARD_HOST_DRIVER_NOT_IMPLEMENTED = "host-driver-not-implemented"
 
-export const FORM_GUARD_SOURCE_SNAPSHOTS = ["6afec38", "7ad3309"] as const
+export const FORM_GUARD_SOURCE_SNAPSHOT = "91dd9b8" as const
+export const FORM_GUARD_BUILD_HEAD = "7d2456b" as const
+export const FORM_GUARD_SOURCE_SNAPSHOTS = [FORM_GUARD_SOURCE_SNAPSHOT, FORM_GUARD_BUILD_HEAD] as const
 
 export interface FormGuardArtifactPin {
   readonly absolutePath: string

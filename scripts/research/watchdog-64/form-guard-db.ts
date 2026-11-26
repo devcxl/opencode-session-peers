@@ -1,7 +1,7 @@
 /**
- * Read-only W10 DB facts scaffold. It reuses the W9 strict count parser and
- * one explicit read-only SQLite transaction. Missing/unknown counts are errors,
- * never zero.
+ * Read-only W10 DB facts. All counts and guard rows are read inside one
+ * read-only SQLite transaction. The form admission/message facts are bound to
+ * the form session; permission facts are bound to the research session.
  */
 
 import { Database } from "bun:sqlite"
@@ -14,10 +14,15 @@ export interface FormGuardDbFacts {
   readonly textCount: number
   readonly inboxRows: number
   readonly markerRows: number
-  /** Durable provenance row for the guarded admission. */
   readonly requirementRows: number
-  readonly guardRow: boolean
-  readonly guardPermissionOpenCount: number | null
+  readonly formGuardRow: boolean
+  readonly formGuardVersion: number | null
+  readonly formGuardCoverage: string | null
+  readonly formGuardPermissionOpenCount: number | null
+  readonly researchGuardRow: boolean
+  readonly researchGuardVersion: number | null
+  readonly researchGuardCoverage: string | null
+  readonly researchGuardPermissionOpenCount: number | null
   readonly foreignGuardRow: boolean
   readonly permissionOpenRows: number
   readonly formOpenRows: number
@@ -54,8 +59,35 @@ export function inspectFormGuardDb(databasePath: string, input: FormGuardDbInput
     try {
       database?.close()
     } catch {
-      // Best effort; the caller turns a failed inspection red.
+      // Best effort; a failed inspection must be red at the caller.
     }
+  }
+}
+
+interface GuardFacts {
+  readonly row: boolean
+  readonly version: number | null
+  readonly coverage: string | null
+  readonly permissionOpenCount: number | null
+}
+
+function readGuard(database: Database, sessionID: string): GuardFacts {
+  const row = database
+    .query("SELECT version, coverage, permission_open_count FROM session_wait_guard WHERE session_id = ?")
+    .get(sessionID) as { version?: unknown; coverage?: unknown; permission_open_count?: unknown } | null | undefined
+  if (row === undefined || row === null) {
+    return { row: false, version: null, coverage: null, permissionOpenCount: null }
+  }
+  const version = parseSafeCount(row.version)
+  const permissionOpenCount = parseSafeCount(row.permission_open_count)
+  if (version === null || permissionOpenCount === null || typeof row.coverage !== "string") {
+    throw new GuardedDbError("db-guard-invalid")
+  }
+  return {
+    row: true,
+    version,
+    coverage: row.coverage,
+    permissionOpenCount,
   }
 }
 
@@ -66,17 +98,9 @@ function readFacts(database: Database, input: FormGuardDbInput): FormGuardDbFact
     if (value === null) throw new GuardedDbError("db-count-invalid")
     return value
   }
-  const guard = database
-    .query("SELECT permission_open_count FROM session_wait_guard WHERE session_id = ?")
-    .get(input.researchSessionID) as { permission_open_count?: unknown } | undefined
-  let guardRow = false
-  let guardPermissionOpenCount: number | null = null
-  if (guard !== undefined) {
-    guardRow = true
-    const parsed = parseSafeCount(guard.permission_open_count)
-    if (parsed === null) throw new GuardedDbError("db-guard-invalid")
-    guardPermissionOpenCount = parsed
-  }
+  const formGuard = readGuard(database, input.formSessionID)
+  const researchGuard = readGuard(database, input.researchSessionID)
+  const foreignGuard = readGuard(database, input.foreignSessionID)
   const formOpen = (sessionID: string): number =>
     count(
       `SELECT COUNT(*) AS n FROM session_form_journal AS o
@@ -92,23 +116,37 @@ function readFacts(database: Database, input: FormGuardDbInput): FormGuardDbFact
     messageIDCount: count(
       "SELECT COUNT(*) AS n FROM session_message WHERE id = ? AND session_id = ?",
       input.inboxID,
-      input.researchSessionID,
+      input.formSessionID,
     ),
     textCount: count(
       "SELECT COUNT(*) AS n FROM session_message WHERE session_id = ? AND instr(data, ?) > 0",
-      input.researchSessionID,
+      input.formSessionID,
       input.text,
     ),
-    inboxRows: count("SELECT COUNT(*) AS n FROM session_inbox WHERE id = ?", input.inboxID),
-    markerRows: count("SELECT COUNT(*) AS n FROM session_inbox_guard WHERE inbox_id = ?", input.inboxID),
-    requirementRows: count(
-      "SELECT COUNT(*) AS n FROM session_inbox_guard_requirement WHERE inbox_id = ?",
+    inboxRows: count(
+      "SELECT COUNT(*) AS n FROM session_inbox WHERE id = ? AND session_id = ?",
       input.inboxID,
+      input.formSessionID,
     ),
-    guardRow,
-    guardPermissionOpenCount,
-    foreignGuardRow:
-      count("SELECT COUNT(*) AS n FROM session_wait_guard WHERE session_id = ?", input.foreignSessionID) > 0,
+    markerRows: count(
+      "SELECT COUNT(*) AS n FROM session_inbox_guard WHERE inbox_id = ? AND session_id = ?",
+      input.inboxID,
+      input.formSessionID,
+    ),
+    requirementRows: count(
+      "SELECT COUNT(*) AS n FROM session_inbox_guard_requirement WHERE inbox_id = ? AND session_id = ?",
+      input.inboxID,
+      input.formSessionID,
+    ),
+    formGuardRow: formGuard.row,
+    formGuardVersion: formGuard.version,
+    formGuardCoverage: formGuard.coverage,
+    formGuardPermissionOpenCount: formGuard.permissionOpenCount,
+    researchGuardRow: researchGuard.row,
+    researchGuardVersion: researchGuard.version,
+    researchGuardCoverage: researchGuard.coverage,
+    researchGuardPermissionOpenCount: researchGuard.permissionOpenCount,
+    foreignGuardRow: foreignGuard.row,
     permissionOpenRows: count(
       `SELECT COUNT(*) AS n FROM session_permission_journal AS o
        WHERE o.session_id = ? AND o.op = 'open'
