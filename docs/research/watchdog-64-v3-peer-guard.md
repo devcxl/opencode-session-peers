@@ -73,3 +73,38 @@ No new authorization entry, allowlist, config or env force was added.
 Not proven: old/no-journal writers, cross-process or restart behavior, hot
 reload, double-record loss, physical network dispatch, or the runner
 post-promote/pre-model TOCTOU window.
+
+## Later local test-only start-claim experiment
+
+The v3 research above still pins host local commit `943e3fe8...`. A later,
+separate local host commit `4054345f8187dcdf383feb2fff773514eec82c05` adds a
+test-only start-claim experiment; it does not exist at the older pin and has no
+upstream guarantee. All paths are relative to the same host worktree above:
+
+- `docs/research/watchdog-64-v3-start-claim.md`
+- `packages/core/test/fixture/session-start-claim-v3.ts`
+- `packages/core/test/session-start-claim-v3.test.ts`
+
+It uses hand-seeded research start/requirement rows and one `BEGIN IMMEDIATE`
+transaction to check the real v3 guard plus the participating permission/form/
+global/peer journals. It is not an `InboxDelivered` transaction credential and is
+not wired to a real runner.
+
+Observed scope: real permission/form/peer opens made before the claim are
+`pending`; unsupported journals, global-form pending and guard-count mismatch are
+`unknown` before pending; one normal claim succeeds exactly once and a repeat is
+`unknown`; an injected post-update failure rolls back; interruption stays an
+interruption; a peer open after the committed claim still succeeds and stays
+pending. `FormJournal.Writer.enabled` is a caller-passed boolean obtained from
+the real enabled service in tests, not authentication.
+
+Counts: focused **16 pass / 0 fail / 100 expects**; combined targeted regression
+**49 pass / 2 skips / 0 fail / 465 expects**. The two skips are the fixed-plugin
+joint plugin-skill cases, which were not rerun as passing here; the earlier
+`943e3fe` joint run separately recorded `2 pass / 0 fail / 61 expects`.
+
+This does not prove a complete runner, real network, cross-process behavior, v3
+two-connection lock competition, crash/restart, old writers, double-record loss,
+or post-claim no-wait safety: a later wait may still precede physical sending.
+No source/auth/config/env/tuple entry changed; production observation allowlist
+and the `.5` artifact are unchanged; #64 remains incomplete.
