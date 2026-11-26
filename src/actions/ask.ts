@@ -22,7 +22,7 @@ import type { ActionResult, AskRecord } from "../domain/types.ts"
 import type { Config } from "../config.ts"
 import type { SessionLookup } from "../host/session.ts"
 import type { PluginStorage } from "../host/storage.ts"
-import type { ToolCall } from "../host/tools.ts"
+import type { PeerAskWaitHandle, ToolCall } from "../host/tools.ts"
 import type { Roster } from "../peers/roster.ts"
 import { readAsks, replyPollMs, waitForReply, type LocalAskWaits, type ReplyWait } from "../ask/handshake.ts"
 import { deliverTo, refusal } from "./delivery.ts"
@@ -105,104 +105,159 @@ export async function askAction(deps: AskDeps, call: ToolCall, input: unknown): 
   const canStart = canStartAsk({ askInFlight: inFlight.length > 0, targetAskToUs: targetAskedUs })
   if (!canStart.ok) return refusal(failure(canStart.code, peer.title), { sessionID: peer.sessionID })
 
-  const askID = randomUUID()
-  const ask: AskRecord = {
-    askID,
-    askerSessionID: call.sessionID,
-    askerInstanceID: view.self.instanceID,
-    askerTitle: view.self.title,
-    targetSessionID: peer.sessionID,
-    question: message.value.message,
-    createdAt: now,
-    expiresAt: now + deps.config.askTimeoutMs,
-  }
-  try {
-    await storage.asks.write(askID, ask)
-  } catch (error) {
-    return refusal(failure("E_NOT_CONNECTED", describeError(error)))
-  }
-
-  // A question is the one message shape that expects a reply, so it is the one
-  // that carries the instruction on how to answer; even here `replyHint: false`
-  // takes it away.
-  const attempt = await deliverTo(deps, {
-    from: view.self,
-    to: peer,
-    body: { text: message.value.message, attachments: message.value.attachments },
-    exchange: true,
-    expectsReply: true,
-    detail: target,
-  })
-  if (attempt.kind === "refused") {
-    // No question was asked, so no record may be left waiting for an answer.
-    const cleanupError = await clearRecords(storage, askID)
-    return withDetail(attempt.refusal, "cleanupError", cleanupError)
-  }
-  if (attempt.kind === "unknown") {
-    const recordError = await endWait(storage, ask)
-    return {
-      text: attempt.result.text,
-      details: { ...attempt.result.details, askID, ...(recordError === undefined ? {} : { recordError }) },
+  const port = call.peerAskWait
+  let handle: PeerAskWaitHandle | undefined
+  if (port !== undefined) {
+    try {
+      handle = await port.open()
+    } catch {
+      // Static and opaque: the caller must not infer that no ask/journal write
+      // happened, and no error, session, key or owner is exposed.
+      return refusal(failure("E_NOT_CONNECTED"))
+    }
+    if (handle === undefined || typeof handle.close !== "function") return refusal(failure("E_NOT_CONNECTED"))
+    if (call.signal.aborted) {
+      await closeWaiter(handle, deps.warn)
+      return refusal(failure("E_NOT_CONNECTED"))
     }
   }
 
-  let wait: ReplyWait
-  const cancellation = new AbortController()
-  deps.waits.set(askID, { sessionID: call.sessionID, controller: cancellation })
-  try {
-    wait = await waitForReply({
-      replies: storage.replies,
+  const complete = async (): Promise<ActionResult> => {
+    const askID = randomUUID()
+    const ask: AskRecord = {
       askID,
-      expiresAt: ask.expiresAt,
-      pollMs: replyPollMs(deps.config.askTimeoutMs),
-      signal: AbortSignal.any([call.signal, cancellation.signal]),
+      askerSessionID: call.sessionID,
+      askerInstanceID: view.self.instanceID,
+      askerTitle: view.self.title,
+      targetSessionID: peer.sessionID,
+      question: message.value.message,
+      createdAt: now,
+      expiresAt: now + deps.config.askTimeoutMs,
+    }
+    try {
+      await storage.asks.write(askID, ask)
+    } catch (error) {
+      return refusal(failure("E_NOT_CONNECTED", describeError(error)))
+    }
+
+    // A question is the one message shape that expects a reply, so it is the one
+    // that carries the instruction on how to answer; even here `replyHint: false`
+    // takes it away.
+    const attempt = await deliverTo(deps, {
+      from: view.self,
+      to: peer,
+      body: { text: message.value.message, attachments: message.value.attachments },
+      exchange: true,
+      expectsReply: true,
+      detail: target,
     })
-  } catch (error) {
-    // The host stopped answering our reads of the reply slot. The question is
-    // delivered, so the wait ends the way a timeout does: nobody is listening
-    // any more, so a late answer has to arrive as an ordinary message.
-    const recordError = await endWait(storage, ask)
-    const stopped = failure("E_NOT_CONNECTED", describeError(error))
-    return {
-      text: stopped.reason,
-      details: {
-        answered: false,
-        delivered: true,
-        outcome: "accepted",
-        delivery: attempt.delivery,
-        code: stopped.code,
-        reason: stopped.reason,
+    if (attempt.kind === "refused") {
+      // No question was asked, so no record may be left waiting for an answer.
+      const cleanupError = await clearRecords(storage, askID)
+      return withDetail(attempt.refusal, "cleanupError", cleanupError)
+    }
+    if (attempt.kind === "unknown") {
+      const recordError = await endWait(storage, ask)
+      return {
+        text: attempt.result.text,
+        details: { ...attempt.result.details, askID, ...(recordError === undefined ? {} : { recordError }) },
+      }
+    }
+
+    let wait: ReplyWait
+    const cancellation = new AbortController()
+    deps.waits.set(askID, { sessionID: call.sessionID, controller: cancellation })
+    try {
+      wait = await waitForReply({
+        replies: storage.replies,
         askID,
-        ...(recordError === undefined ? {} : { recordError }),
-        ...peerDetails(peer, call.sessionID),
-      },
+        expiresAt: ask.expiresAt,
+        pollMs: replyPollMs(deps.config.askTimeoutMs),
+        signal: AbortSignal.any([call.signal, cancellation.signal]),
+      })
+    } catch (error) {
+      // The host stopped answering our reads of the reply slot. The question is
+      // delivered, so the wait ends the way a timeout does: nobody is listening
+      // any more, so a late answer has to arrive as an ordinary message.
+      const recordError = await endWait(storage, ask)
+      const stopped = failure("E_NOT_CONNECTED", describeError(error))
+      return {
+        text: stopped.reason,
+        details: {
+          answered: false,
+          delivered: true,
+          outcome: "accepted",
+          delivery: attempt.delivery,
+          code: stopped.code,
+          reason: stopped.reason,
+          askID,
+          ...(recordError === undefined ? {} : { recordError }),
+          ...peerDetails(peer, call.sessionID),
+        },
+      }
+    } finally {
+      deps.waits.delete(askID)
     }
-  } finally {
-    deps.waits.delete(askID)
-  }
 
-  if (wait.kind === "replied") {
-    const cleanupError = await clearRecords(storage, askID)
-    return withDetail(
-      {
-        text: replyResult(wait.reply.fromTitle, {
-          text: wait.reply.text,
-          attachments: wait.reply.attachments,
-        }),
-        details: { answered: true, askID, ...peerDetails(peer, call.sessionID) },
-      },
-      "cleanupError",
-      cleanupError,
-    )
-  }
+    if (wait.kind === "replied") {
+      const cleanupError = await clearRecords(storage, askID)
+      return withDetail(
+        {
+          text: replyResult(wait.reply.fromTitle, {
+            text: wait.reply.text,
+            attachments: wait.reply.attachments,
+          }),
+          details: { answered: true, askID, ...peerDetails(peer, call.sessionID) },
+        },
+        "cleanupError",
+        cleanupError,
+      )
+    }
 
-  if (wait.kind === "timeout") {
-    const stop = askTimeout({
-      target: peer.title,
-      askID,
-      timeoutMs: deps.config.askTimeoutMs,
-      delivery: attempt.delivery,
-    })
+    if (wait.kind === "timeout") {
+      const stop = askTimeout({
+        target: peer.title,
+        askID,
+        timeoutMs: deps.config.askTimeoutMs,
+        delivery: attempt.delivery,
+      })
+      return {
+        text: stop.reason,
+        details: {
+          answered: false,
+          delivered: true,
+          outcome: "accepted",
+          delivery: attempt.delivery,
+          code: stop.code,
+          reason: stop.reason,
+          retryable: false,
+          askID,
+          ...peerDetails(peer, call.sessionID),
+        },
+      }
+    }
+
+    if (cancellation.signal.aborted) {
+      const recordError = await endWait(storage, ask)
+      return {
+        text: `Local wait for ${askID} was cancelled. The question was not withdrawn; the recipient may still act on it.`,
+        details: {
+          answered: false,
+          cancelled: true,
+          delivered: true,
+          outcome: "accepted",
+          code: "E_ASK_CANCELLED",
+          askID,
+          ...(recordError === undefined ? {} : { recordError }),
+          ...peerDetails(peer, call.sessionID),
+        },
+      }
+    }
+
+    // Interrupted: the wait is over, so the record must stop saying otherwise —
+    // a reply that arrives afterwards is delivered as an ordinary message.
+    const recordError = await endWait(storage, ask)
+    const stop = askInterrupted({ target: peer.title, askID })
     return {
       text: stop.reason,
       details: {
@@ -212,47 +267,19 @@ export async function askAction(deps: AskDeps, call: ToolCall, input: unknown): 
         delivery: attempt.delivery,
         code: stop.code,
         reason: stop.reason,
-        retryable: false,
-        askID,
-        ...peerDetails(peer, call.sessionID),
-      },
-    }
-  }
-
-  if (cancellation.signal.aborted) {
-    const recordError = await endWait(storage, ask)
-    return {
-      text: `Local wait for ${askID} was cancelled. The question was not withdrawn; the recipient may still act on it.`,
-      details: {
-        answered: false,
-        cancelled: true,
-        delivered: true,
-        outcome: "accepted",
-        code: "E_ASK_CANCELLED",
         askID,
         ...(recordError === undefined ? {} : { recordError }),
         ...peerDetails(peer, call.sessionID),
       },
     }
   }
-
-  // Interrupted: the wait is over, so the record must stop saying otherwise —
-  // a reply that arrives afterwards is delivered as an ordinary message.
-  const recordError = await endWait(storage, ask)
-  const stop = askInterrupted({ target: peer.title, askID })
-  return {
-    text: stop.reason,
-    details: {
-      answered: false,
-      delivered: true,
-      outcome: "accepted",
-      delivery: attempt.delivery,
-      code: stop.code,
-      reason: stop.reason,
-      askID,
-      ...(recordError === undefined ? {} : { recordError }),
-      ...peerDetails(peer, call.sessionID),
-    },
+  if (handle === undefined) return complete()
+  try {
+    return await complete()
+  } finally {
+    // Close only this local waiter, after the write/deliver/wait/cleanup path
+    // has ended. It says nothing about the tool record or runner idle.
+    await closeWaiter(handle, deps.warn)
   }
 }
 
@@ -283,6 +310,21 @@ async function endWait(storage: PluginStorage, ask: AskRecord): Promise<string |
     return undefined
   } catch (error) {
     return describeError(error)
+  }
+}
+
+/** A close failure warning never carries the exception, session, key or owner. */
+const PEER_ASK_CLOSE_WARNING = "Peer ask waiter close failed."
+
+async function closeWaiter(handle: PeerAskWaitHandle, warn: (message: string) => void): Promise<void> {
+  try {
+    await handle.close()
+  } catch {
+    try {
+      warn(PEER_ASK_CLOSE_WARNING)
+    } catch {
+      // A throwing warning must not replace the business result.
+    }
   }
 }
 
