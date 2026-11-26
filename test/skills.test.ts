@@ -93,8 +93,10 @@ describe("the peers skill", () => {
   test("distinguishes pre-delivery port failures from an accepted interrupted wait", async () => {
     const skill = (await skills()).find((candidate) => candidate.id === "session-peers")!
 
+    expect(skill.content).toContain("Waiter setup returned no usable handle")
     expect(skill.content).toContain("not sent")
     expect(skill.content).toContain("journal state may be unknown")
+    expect(skill.content).not.toContain("could not be opened")
     expect(skill.content).toContain("do not auto-retry")
     expect(skill.content).toContain("host accepted the question but the wait ended")
   })

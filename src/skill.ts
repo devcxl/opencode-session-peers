@@ -287,7 +287,7 @@ const PEERS_SKILL_CONTENT = [
   "| --- | --- | --- |",
   "| `E_DISABLED` | The plugin is off at this location. | Nothing to retry; tell the user. |",
   "| `E_NOT_CONNECTED` | The host did not answer a roster or storage read. | Run `status`; retry once the host is back. |",
-  "| `E_ASK_WAIT_UNAVAILABLE` | The local ask waiter could not be opened; the question was not sent, and its journal state may be unknown. | Tell the user; do not auto-retry or claim rollback. |",
+  "| `E_ASK_WAIT_UNAVAILABLE` | Waiter setup returned no usable handle; the question was not sent, and journal state may be unknown. | Tell the user; do not auto-retry or claim rollback. |",
   "| `E_ASK_ABORTED_BEFORE_DELIVERY` | The turn was aborted before the question was sent. | Do not infer the ask journal was rolled back; do not auto-retry. |",
   "| `E_MESSAGE_EMPTY` / `E_ATTACHMENT_INVALID` | No text or attachment, or an attachment is missing `type`, `name`, or `content`. | Fix the call. |",
   "| `E_SELF_TARGET` | `to` resolves to this session, including by title or prefix. | Pick another peer from `list`. |",
