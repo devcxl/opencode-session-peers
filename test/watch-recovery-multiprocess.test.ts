@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { spawn } from "node:child_process"
 import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
 
@@ -29,7 +30,7 @@ function worker(path: string, confirm: Confirm) {
     cwd: import.meta.dir,
     stdio: ["pipe", "pipe", "pipe"],
     // No host discovery, inherited plugin configuration or provider credentials.
-    env: { PATH: "/usr/bin:/bin", TMPDIR: "/tmp/opencode" },
+    env: { PATH: "/usr/bin:/bin", TMPDIR: tmpdir() },
   })
   const lines = createInterface({ input: child.stdout })
   let markReady!: (pid: number) => void
@@ -144,7 +145,7 @@ function seed(ledger: WatchLedger) {
 
 describeProcesses("recovery across real ledger processes", () => {
   test("two released processes consume one challenge only once and keep the paused task", async () => {
-    const root = mkdtempSync("/tmp/opencode/watch-recovery-process-")
+    const root = mkdtempSync(join(tmpdir(), "watch-recovery-process-"))
     const path = join(root, "watch-ledger.sqlite3")
     const ledger = open(path)
     const workers: ReturnType<typeof worker>[] = []
@@ -185,7 +186,7 @@ describeProcesses("recovery across real ledger processes", () => {
   }, 15_000)
 
   test("SIGKILL before confirm leaves ownership and audit unchanged; reopen can consume the durable challenge", async () => {
-    const root = mkdtempSync("/tmp/opencode/watch-recovery-kill-")
+    const root = mkdtempSync(join(tmpdir(), "watch-recovery-kill-"))
     const path = join(root, "watch-ledger.sqlite3")
     let ledger = open(path)
     const workers: ReturnType<typeof worker>[] = []

@@ -45,6 +45,16 @@ afterEach(() => {
   for (const directory of scratch.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
 
+// The executor's send path settles after the scheduler tick returns; wait for
+// the observed outcome instead of assuming it finishes inside a fixed sleep.
+async function until(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for executor outcome")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
 const WATCH_OPTIONS = {
   idleMs: 2_000,
   runningSilentMs: 10_000,
@@ -184,6 +194,7 @@ describeObserver("observer + executor candidate path", () => {
         await host.advance(1_000)
         await new Promise((resolve) => setTimeout(resolve, 5))
       }
+      await until(() => sent.length >= 1)
       const final = app.show({ sessionID: CALLER_SESSION_ID })
       expect(sent).toHaveLength(1)
       expect(final.task?.correction.history.map((item) => item.phase)).toEqual(["accepted"])
@@ -303,6 +314,7 @@ describeObserver("bounded policy through the observer and executor", () => {
         await host.advance(1_000)
         await new Promise((resolve) => setTimeout(resolve, 5))
       }
+      await until(() => sent.length >= 1)
       expect(sent).toHaveLength(1)
       const first = sent[0]
       if (first === undefined) throw new Error("missing first send")
@@ -346,6 +358,7 @@ describeObserver("bounded policy through the observer and executor", () => {
         await host.advance(1_000)
         await new Promise((resolve) => setTimeout(resolve, 5))
       }
+      await until(() => sent.length >= 1)
       expect(sent).toHaveLength(1)
 
       const current = app.show({ sessionID: CALLER_SESSION_ID, taskID })
@@ -371,6 +384,7 @@ describeObserver("bounded policy through the observer and executor", () => {
         await host.advance(1_000)
         await new Promise((resolve) => setTimeout(resolve, 5))
       }
+      await until(() => sent.length >= 2)
       expect(sent).toHaveLength(2)
       const after = app.show({ sessionID: CALLER_SESSION_ID, taskID })
       expect(after.task?.correction.attempts.used).toBe(2)
