@@ -50,6 +50,7 @@ describe("the peers skill", () => {
       "cancel",
       "handover",
       "status",
+      "watch",
     ]) {
       expect(skill.content).toContain(`\`${action}\``)
     }
@@ -78,6 +79,9 @@ describe("the peers skill", () => {
       "E_ASK_IN_FLIGHT",
       "E_MUTUAL_ASK",
       "E_ASK_UNANSWERED",
+      "E_ASK_INTERRUPTED",
+      "E_ASK_ABORTED_BEFORE_DELIVERY",
+      "E_ASK_WAIT_UNAVAILABLE",
       "E_ASK_CANCELLED",
       "E_CANCEL_AMBIGUOUS",
       "E_HANDOVER_",
@@ -86,9 +90,41 @@ describe("the peers skill", () => {
     }
   })
 
+  test("distinguishes pre-delivery port failures from an accepted interrupted wait", async () => {
+    const skill = (await skills()).find((candidate) => candidate.id === "session-peers")!
+
+    expect(skill.content).toContain("Waiter setup returned no usable handle")
+    expect(skill.content).toContain("not sent")
+    expect(skill.content).toContain("journal state may be unknown")
+    expect(skill.content).not.toContain("could not be opened")
+    expect(skill.content).toContain("do not auto-retry")
+    expect(skill.content).toContain("host accepted the question but the wait ended")
+  })
+
   test("points at the file the text lives in", async () => {
     const skill = (await skills()).find((candidate) => candidate.id === "session-peers")!
 
     expect(skill.path).toBe(new URL("../src/skill.ts", import.meta.url).pathname)
+  })
+
+  test("explains explicit self-watch reporting without waking or replaying work", async () => {
+    const skill = (await skills()).find((candidate) => candidate.id === "session-peers")!
+
+    expect(skill.description).toContain("watched task")
+    for (const phrase of [
+      'operation: "enroll"',
+      'operation: "show"',
+      'operation: "report"',
+      "expectedVersion",
+      "alert-only",
+      "normal turn",
+      "completion ends supervision",
+      "E_WATCH_STALE",
+      "E_WATCH_UNAVAILABLE",
+      "E_WATCH_UNSUPPORTED",
+      "E_WATCH_NOT_FOUND",
+    ]) {
+      expect(skill.content).toContain(phrase)
+    }
   })
 })

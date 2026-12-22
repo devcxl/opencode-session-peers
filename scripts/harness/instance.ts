@@ -30,6 +30,8 @@ const HOSTNAME = "127.0.0.1"
 export interface ScratchContents {
   /** Entries declared in both projects' `.opencode/opencode.json`. */
   plugins: readonly PluginEntry[]
+  /** Extra project-config keys, such as a permission rule the probe needs. */
+  projectSettings?: Readonly<Record<string, unknown>>
   /** Copied into the instance's data dir for the run; never committed, never printed. */
   authSource?: string
   /** Install the stub provider plugin, so the instance can offer the stub model. */
@@ -45,7 +47,7 @@ export function prepareScratch(layout: ScratchLayout, contents: ScratchContents)
   mkdirSync(join(layout.projectB, ".opencode"), { recursive: true })
 
   writeFileSync(join(layout.config, "opencode", "opencode.json"), globalConfigText())
-  const projectConfig = projectConfigText(contents.plugins)
+  const projectConfig = projectConfigText(contents.plugins, contents.projectSettings)
   writeFileSync(join(layout.projectA, ".opencode", "opencode.json"), projectConfig)
   writeFileSync(join(layout.projectB, ".opencode", "opencode.json"), projectConfig)
 

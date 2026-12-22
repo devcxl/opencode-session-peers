@@ -107,11 +107,22 @@ export type PluginEntry = string | { readonly package: string; readonly options:
  * A project-scoped config. Both the plugin under test and the probe are
  * declared here, which is the installation mechanism every later ticket uses.
  */
-export function projectConfigText(plugins: readonly PluginEntry[]): string {
+export function projectConfigText(
+  plugins: readonly PluginEntry[],
+  settings: Readonly<Record<string, unknown>> = {},
+): string {
+  // Fixed isolation keys and the plugin list are not caller-controlled. A
+  // probe setting must not be able to turn sharing on or replace the schema.
+  for (const reserved of ["$schema", "share", "plugins"]) {
+    if (Object.prototype.hasOwnProperty.call(settings, reserved)) {
+      throw new Error(`projectSettings may not override ${reserved}`)
+    }
+  }
   return `${JSON.stringify(
     {
       $schema: "https://opencode.ai/config.json",
       share: "disabled",
+      ...settings,
       plugins: [...plugins],
     },
     null,

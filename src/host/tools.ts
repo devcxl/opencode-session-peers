@@ -11,12 +11,31 @@ import type { Plugin } from "@opencode/plugin"
 
 import type { ActionResult, SessionID } from "../domain/types.ts"
 
+/**
+ * Private research-only peer-ask waiter port. It is passed by the host on a
+ * tool call, never through the tool input or result. A plain object can fake it;
+ * this is not authentication.
+ */
+export interface PeerAskWaitHandle {
+  close(): Promise<void>
+}
+
+export interface PeerAskWait {
+  open(): Promise<PeerAskWaitHandle>
+}
+
+/** Internal sentinel: the property exists but is not a usable capability. */
+export const invalidPeerAskWait = Symbol("PeerAskWaitInvalid")
+export type PeerAskWaitSelection = PeerAskWait | typeof invalidPeerAskWait
+
 /** One tool call, as the host reports it. */
 export interface ToolCall {
   /** The session that invoked the tool. */
   readonly sessionID: SessionID
   /** Cancelled when the invoking turn is interrupted. */
   readonly signal: AbortSignal
+  /** Optional private host seam; absent leaves ordinary ask behavior unchanged. */
+  readonly peerAskWait?: PeerAskWaitSelection
 }
 
 /** A tool as this plugin defines it. */
@@ -42,7 +61,12 @@ export function toolRegistrar(tool: Pick<Plugin.Context["tool"], "transform">): 
           input: spec.input,
           options: { codemode: false },
           async execute(input, call) {
-            const result = await spec.handle(input, { sessionID: call.sessionID, signal: call.signal })
+            const peerAskWait = privatePeerAskWait(call)
+            const result = await spec.handle(input, {
+              sessionID: call.sessionID,
+              signal: call.signal,
+              ...(peerAskWait === undefined ? {} : { peerAskWait }),
+            })
             const metadata = deliverable(result.details) as Readonly<Record<string, unknown>>
             return {
               content: [{ type: "text" as const, text: result.text }],
@@ -52,6 +76,20 @@ export function toolRegistrar(tool: Pick<Plugin.Context["tool"], "transform">): 
         })
       })
     },
+  }
+}
+
+/** The host's optional private property is read through one narrow shape. */
+function privatePeerAskWait(call: unknown): PeerAskWaitSelection | undefined {
+  try {
+    const value = (call as { readonly experimentalPeerAskWait?: unknown }).experimentalPeerAskWait
+    if (value === undefined) return undefined
+    if (typeof value !== "object" || value === null) return invalidPeerAskWait
+    const open = (value as { readonly open?: unknown }).open
+    if (typeof open !== "function") return invalidPeerAskWait
+    return value as PeerAskWait
+  } catch {
+    return invalidPeerAskWait
   }
 }
 
