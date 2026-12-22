@@ -601,4 +601,56 @@ describeReceipt("correction receipt surface", () => {
       await unload()
     }
   })
+
+  test("a waiting or blocked report before the receipt withholds the continue permit", async () => {
+    for (const kind of ["waiting", "blocked"] as const) {
+      const state = stateDirectory()
+      const { host, unload } = await loaded({ options: { watch: WATCH_OPTIONS } }, state)
+      try {
+        const seededAttempt = await currentPermit(host, state, `${kind}-attempt`)
+        const shown = await show(host)
+        const task = shown.task
+        if (task === null) throw new Error("task missing")
+        const evidence =
+          kind === "waiting"
+            ? {
+                waitKind: "human",
+                waitFor: "reviewer",
+                reason: "needs review",
+                reference: "wait-before-receipt",
+                waitID: "wait-before-receipt-id",
+                waitUntil: host.now() + 60_000,
+              }
+            : { reason: "blocked on a decision" }
+        const reported = await host.call(
+          "peers",
+          {
+            action: "watch",
+            watch: {
+              operation: "report",
+              taskID: task.taskID,
+              expectedVersion: task.version,
+              reportId: `${kind}-before-receipt`,
+              kind,
+              evidence,
+            },
+          },
+          CALLER_SESSION_ID,
+        )
+        expect((reported.details as { watch: { ok: boolean } }).watch.ok).toBe(true)
+        const result = await receipt(host, seededAttempt)
+        expect((result.details as { watch: Record<string, unknown> }).watch).toMatchObject({
+          ok: true,
+          continuePermit: false,
+          duplicate: false,
+          seen: true,
+          refusalReason: `task-${kind}`,
+        })
+        expect(result.text).toContain("no continue permit")
+        expect(host.prompts).toEqual([])
+      } finally {
+        await unload()
+      }
+    }
+  })
 })

@@ -1194,6 +1194,23 @@ describeCorrection("correction ledger", () => {
         },
       })
       expect(oldWait.ok).toBe(true)
+      const afterOldWait = ledger.show({ taskID: task.taskID, sessionID: "ses_a" })
+      if (!afterOldWait.ok || afterOldWait.value === null) throw new Error("task missing")
+      clock.value += 1
+      const clearedOldWait = ledger.report({
+        taskId: task.taskID,
+        callerSessionId: "ses_a",
+        expectedVersion: afterOldWait.value.version,
+        reportId: "clear-old-wait",
+        kind: "progress",
+        evidence: {
+          summary: "old wait cleared",
+          reference: "resume-before-receipt",
+          clearsWaitID: "old-wait",
+          clearEvidence: "old reviewer answered",
+        },
+      })
+      expect(clearedOldWait.ok).toBe(true)
       clock.value += 10
       ledger.recordCorrectionReceipt({
         taskId: task.taskID,

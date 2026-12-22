@@ -3365,15 +3365,19 @@ class SqliteWatchLedger implements WatchLedger {
           ? `task-${task.watch_state}`
           : task.task_state === "completed"
             ? "task-completed"
-            : stopping !== null
-              ? `executor-${stopping.state}`
-              : input.authorityRefusalReason !== undefined
-                ? input.authorityRefusalReason
-                : originalGrantOk
-                  ? delegated.ok
-                    ? null
-                    : "delegation-changed"
-                  : "grant-changed"
+            : task.task_state === "waiting"
+              ? "task-waiting"
+              : task.task_state === "blocked"
+                ? "task-blocked"
+                : stopping !== null
+                  ? `executor-${stopping.state}`
+                  : input.authorityRefusalReason !== undefined
+                    ? input.authorityRefusalReason
+                    : originalGrantOk
+                      ? delegated.ok
+                        ? null
+                        : "delegation-changed"
+                      : "grant-changed"
       const permitAt = refusal === null ? input.at : null
       try {
         this.db
