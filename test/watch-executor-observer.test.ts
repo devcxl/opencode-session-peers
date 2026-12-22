@@ -55,6 +55,16 @@ async function until(check: () => boolean, timeoutMs = 2_000): Promise<void> {
   }
 }
 
+// Let each observer tick's executor run finish before advancing to the next
+// tick; otherwise a slow CI runner can interleave a recheck with the next sample.
+async function advanceTicks(host: FakeHost, executor: CorrectionExecutor, ticks: number): Promise<void> {
+  for (let tick = 0; tick < ticks; tick += 1) {
+    await host.advance(1_000)
+    await executor.settle()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
 const WATCH_OPTIONS = {
   idleMs: 2_000,
   runningSilentMs: 10_000,
@@ -190,10 +200,7 @@ describeObserver("observer + executor candidate path", () => {
       })
       expect(confirmed.ok).toBe(true)
 
-      for (let tick = 0; tick < 6; tick += 1) {
-        await host.advance(1_000)
-        await new Promise((resolve) => setTimeout(resolve, 5))
-      }
+      await advanceTicks(host, executor, 6)
       await until(() => sent.length >= 1)
       const final = app.show({ sessionID: CALLER_SESSION_ID })
       expect(sent).toHaveLength(1)
@@ -251,10 +258,7 @@ describeObserver("observer + executor candidate path", () => {
         deployment: "single-host-same-location",
       })
       expect(confirmed.ok).toBe(true)
-      for (let tick = 0; tick < 6; tick += 1) {
-        await host.advance(1_000)
-        await new Promise((resolve) => setTimeout(resolve, 5))
-      }
+      await advanceTicks(host, executor, 6)
       const final = app.show({ sessionID: CALLER_SESSION_ID })
       expect(sent).toHaveLength(0)
       expect(final.task?.correction.history.map((item) => item.phase)).toEqual(["aborted"])
@@ -310,10 +314,7 @@ describeObserver("bounded policy through the observer and executor", () => {
       })
       if (!confirmed.ok) throw new Error("confirm failed")
 
-      for (let tick = 0; tick < 6; tick += 1) {
-        await host.advance(1_000)
-        await new Promise((resolve) => setTimeout(resolve, 5))
-      }
+      await advanceTicks(host, executor, 6)
       await until(() => sent.length >= 1)
       expect(sent).toHaveLength(1)
       const first = sent[0]
@@ -354,10 +355,7 @@ describeObserver("bounded policy through the observer and executor", () => {
       expect(closed.task?.correction.attempts.used).toBe(1)
       expect(closed.task?.correction.policy.windowStartedAt).toBeNull()
 
-      for (let tick = 0; tick < 3; tick += 1) {
-        await host.advance(1_000)
-        await new Promise((resolve) => setTimeout(resolve, 5))
-      }
+      await advanceTicks(host, executor, 3)
       await until(() => sent.length >= 1)
       expect(sent).toHaveLength(1)
 
@@ -380,10 +378,7 @@ describeObserver("bounded policy through the observer and executor", () => {
       expect(cleared.ok).toBe(true)
       expect(cleared.task?.correction.last?.recovery).toBeNull()
 
-      for (let tick = 0; tick < 6; tick += 1) {
-        await host.advance(1_000)
-        await new Promise((resolve) => setTimeout(resolve, 5))
-      }
+      await advanceTicks(host, executor, 6)
       await until(() => sent.length >= 2)
       expect(sent).toHaveLength(2)
       const after = app.show({ sessionID: CALLER_SESSION_ID, taskID })
@@ -484,10 +479,7 @@ describeObserver("bounded policy through the observer and executor", () => {
       }
       expect(app.show({ sessionID: CALLER_SESSION_ID, taskID }).task?.attempts.used).toBe(3)
 
-      for (let tick = 0; tick < 6; tick += 1) {
-        await host.advance(1_000)
-        await new Promise((resolve) => setTimeout(resolve, 5))
-      }
+      await advanceTicks(host, executor, 6)
       expect(sent).toHaveLength(0)
       expect(app.show({ sessionID: CALLER_SESSION_ID, taskID }).task?.correction.attempts.used).toBe(3)
       const alerts = app.alertsFor(taskID)

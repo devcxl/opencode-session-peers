@@ -239,6 +239,16 @@ async function pump(host: FakeHost, ms: number): Promise<void> {
   }
 }
 
+// The executor runs after the observer tick returns; wait for the observed
+// outcome instead of assuming it settled inside a fixed sleep.
+async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for the automatic correction")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
 function correctionIDs(text: string): { readonly attemptID: string; readonly correlation: string } {
   const match = /attemptID ([^;]+); correlation ([^.\s]+)\./.exec(text)
   const attemptID = match?.[1]
@@ -272,6 +282,7 @@ describePolicy("public automatic correction through the plugin entry", () => {
       expect(corrections()).toHaveLength(0)
 
       await pump(host, 6_000)
+      await waitFor(() => corrections().length >= 1)
       expect(corrections()).toHaveLength(1)
       expect(corrections()[0]?.delivery).toBe("queue")
 
@@ -311,6 +322,7 @@ describePolicy("public automatic correction through the plugin entry", () => {
 
         host.setIdle(CALLER_SESSION_ID, host.now())
         await pump(host, 300_000)
+        await waitFor(() => corrections().length >= (round < 3 ? round + 1 : 3))
         if (round < 3) {
           expect(corrections()).toHaveLength(round + 1)
         } else {
@@ -328,6 +340,7 @@ describePolicy("public automatic correction through the plugin entry", () => {
       ])
       host.setIdle(CALLER_SESSION_ID, host.now())
       await pump(host, 300_000)
+      await new Promise((resolve) => setTimeout(resolve, 100))
       expect(corrections()).toHaveLength(3)
       expect(corrections().every((prompt) => prompt.delivery === "queue")).toBe(true)
       expect(host.generations).toHaveLength(0)
