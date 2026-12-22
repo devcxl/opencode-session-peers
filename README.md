@@ -233,14 +233,12 @@ not proof that no other service exists, and the same-OS-user boundary is not aut
 model can request that the user review a grant; it cannot confirm one.
 
 Ownership transfer is a separate controlled review. The model-facing/direct `transfer` and `resume`
-actions remain unavailable. The TUI recovery flow can prepare and confirm an alert-mode
-`transfer-only` for the same task; it requires the old executor's closed stop proof, no unresolved
-attempt or receipt, current scope/authorization and an explicit review. It preserves the current
-watch state (it is not an automatic resume), there is no force or clear-unknown control, and it
-never resets the cumulative three-attempt budget. The alert-mode transfer-only review does not check
-target waits or host inbox state and does not prove them clear; it does not establish that no target
-wait is pending or that the inbox is clear. `resume-monitoring` and limited recovery remain unavailable in
-production because no observation runtime tuple is verified.
+actions remain unavailable. The TUI recovery flow opens the review for the same task, but in this
+build alert-mode `transfer-only` is refused before prepare: no trusted wait-ownership proof exists to
+exclude a new pending wait, so the review is read-only and changes no owner, generation, task, grant
+or cumulative attempt budget. `resume-monitoring` and limited recovery remain unavailable in
+production because no observation runtime tuple is verified. There is no force or clear-unknown
+control.
 
 Each correction round persists its start, deadline and effective policy at the first reservation.
 `watch.correctionObservationMs` defaults to 300000 ms (5 minutes between attempts; range
@@ -294,7 +292,8 @@ check and the host enqueue are not atomic, and an already admitted message canno
 Reload does not inherit correction authority: a new activation observes and shows a safety pause,
 an old receipt is recorded as seen but issues no permit, and reload itself invents no quiescence
 proof or ownership takeover. A later controlled recovery review still needs the old executor's real
-closed stop proof. Manual pause/end and safety pause never interrupt the business session.
+closed stop proof; in this build alert-mode transfer-only is refused before prepare by the
+wait-ownership gate. Manual pause/end and safety pause never interrupt the business session.
 A general `/peers-watch` command and the panel share the same application path.
 
 The plugin registers two skills, both loaded on demand. `session-peers` covers how to use the tool

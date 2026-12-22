@@ -564,9 +564,10 @@ export interface WatchAlertsView {
  * it is not inferred from the selected mode. Direct-child enrollment requires
  * its own controlled grant. Direct/model-facing correction, ownership
  * transfer and resume remain unavailable; a separate controlled recovery
- * review can transfer alert-mode watch ownership through its own stop-proof,
- * scope, authorization, explicit-review and confirmation gates. Safety pause
- * is a displayed state rather than a resume/takeover capability.
+ * review exists for the same task, but in this build alert-mode transfer-only
+ * is refused before prepare because no trusted wait-ownership proof exists,
+ * and resume/limited recovery have no verified observation baseline. Safety
+ * pause is a displayed state rather than a resume/takeover capability.
  */
 export interface WatchCapability {
   readonly mode: WatchMode
@@ -660,11 +661,11 @@ export const DELEGATION_UNAVAILABLE_REASON =
 export const DIRECT_CHILD_DELEGATION_REASON =
   "Direct-child enrollment requires a controlled delegation grant, verified one-hop host parentID, same location and known matching plugin scope. This capability does not grant authority or bypass correction gates."
 export const TRANSFER_UNAVAILABLE_REASON =
-  "Direct/model-facing watch ownership transfer is unavailable; the transfer action is refused. An eligible alert-mode task may be reviewed through the controlled recovery review as a transfer-only. It requires the old executor's closed stop proof (quiescence record), no unresolved attempt, current scope/authorization, explicit review and confirmation; that review does not check target waits or host inbox state and does not prove them clear; there is no force or clear-unknown control, and it does not reset the cumulative attempt budget."
+  "Direct/model-facing watch ownership transfer is unavailable; the transfer action is refused. A separate controlled recovery review exists for the same task, but this build refuses alert-mode transfer-only prepare and confirm because no trusted wait-ownership proof excludes a new pending wait. The review is read-only: it changes no owner, generation, task, grant or cumulative attempt budget, and there is no force or clear-unknown control."
 export const RECOVERY_UNAVAILABLE_REASON =
-  "Direct/model-facing supervision resume and ownership takeover are unavailable. Production has no verified fresh observation baseline, so resume-monitoring and limited recovery remain unsupported. A correction receipt followed by new progress and a new result reference can confirm recovery evidence for an existing attempt, but it does not resume a session or transfer ownership. A separate controlled recovery review can transfer alert-mode watch ownership (transfer-only) after its own stop-proof and authorization gates; that review does not check target waits or host inbox state and does not prove them clear, and there is no force or clear-unknown control or cumulative attempt reset."
+  "Direct/model-facing supervision resume and ownership takeover are unavailable. Production has no verified fresh observation baseline, so resume-monitoring and limited recovery remain unsupported. A correction receipt followed by new progress and a new result reference can confirm recovery evidence for an existing attempt, but it does not resume a session or transfer ownership. A separate controlled recovery review exists, but this build refuses alert-mode transfer-only and has no verified baseline for resume-monitoring or limited recovery; the review is read-only and there is no force, clear-unknown control or cumulative attempt reset."
 export const SAFETY_PAUSE_UNAVAILABLE_REASON =
-  "A safety pause is a displayed state, not a resume control; automatic resume and automatic ownership takeover remain unavailable. The separate controlled recovery review can transfer alert-mode watch ownership only after the old executor's closed stop proof (quiescence record), with no unresolved attempt, current scope/authorization, explicit review and confirmation; that review does not check target waits or host inbox state and does not prove them clear. Manual pause/end remain the direct controls."
+  "A safety pause is a displayed state, not a resume control; automatic resume and automatic ownership takeover remain unavailable. The controlled recovery review is read-only in this build: alert-mode transfer-only is refused because no trusted wait-ownership proof exists, and resume-monitoring or limited recovery require a verified observation baseline that this build does not have. Manual pause/end remain the direct controls."
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
 const WAIT_KINDS: readonly WatchWaitKind[] = ["human", "peer", "permission", "form", "child", "other"]
