@@ -514,6 +514,40 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     return run
   }
 
+  /**
+   * Re-read the task after an await. A sample may only store facts or resolve
+   * alerts while the same owner/generation/version is still current; a late
+   * sample from an old binding must not clear the new binding's alerts.
+   */
+  const currentBinding = (
+    task: WatchTaskRecord,
+    sampleEpoch: number,
+    sampleRevision: number,
+  ): WatchTaskRecord | undefined => {
+    if (disposed || sampleEpoch !== epoch || taskFenced(task)) return undefined
+    if ((sessionRevisions.get(task.targetSessionID) ?? 0) !== sampleRevision) return undefined
+    const fresh = deps.store.liveTasks().find((candidate) => candidate.taskID === task.taskID)
+    if (
+      fresh === undefined ||
+      fresh.watchState !== "active" ||
+      taskFenced(fresh) ||
+      fresh.version !== task.version ||
+      fresh.ownerActivation !== task.ownerActivation ||
+      fresh.generation !== task.generation
+    ) {
+      return undefined
+    }
+    const stillBound = taskBindings.get(task.taskID)
+    if (
+      stillBound === undefined ||
+      stillBound.ownerActivation !== task.ownerActivation ||
+      stillBound.generation !== task.generation
+    ) {
+      return undefined
+    }
+    return fresh
+  }
+
   const sampleOnce = async (
     taskInput: WatchTaskRecord,
     now: number,
@@ -572,16 +606,17 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     try {
       session = await deps.sessions.get(task.targetSessionID)
     } catch (error) {
-      if (disposed || sampleEpoch !== epoch || taskFenced(task)) return
+      const fresh = currentBinding(task, sampleEpoch, sampleRevision)
+      if (fresh === undefined) return
       const observation = unknownObservation(now, `the session is not readable: ${describeError(error)}`, waits.items, waits.partial, thresholdsOf())
       observations.set(task.taskID, {
         observation,
         activity: activityOf(current),
         revision: sessionRevisions.get(task.targetSessionID) ?? 0,
         epoch: sampleEpoch,
-        taskVersion: task.version,
+        taskVersion: fresh.version,
       })
-      resolveConditionAlerts(task.taskID, ["idle", "running-silent"], now)
+      if (sideEffects) resolveConditionAlerts(task.taskID, ["idle", "running-silent"], now)
       return
     }
 
@@ -602,25 +637,8 @@ export function createWatchObserver(deps: WatchObserverDeps): WatchObserver {
     if (current.clearedOverflow) waits.partial = true
     if (disposed || sampleEpoch !== epoch || taskFenced(task)) return
     if ((sessionRevisions.get(task.targetSessionID) ?? 0) !== sampleRevision) return
-    const fresh = deps.store.liveTasks().find((candidate) => candidate.taskID === task.taskID)
-    if (
-      fresh === undefined ||
-      fresh.watchState !== "active" ||
-      taskFenced(fresh) ||
-      fresh.version !== task.version ||
-      fresh.ownerActivation !== task.ownerActivation ||
-      fresh.generation !== task.generation
-    ) {
-      return
-    }
-    const stillBound = taskBindings.get(task.taskID)
-    if (
-      stillBound === undefined ||
-      stillBound.ownerActivation !== task.ownerActivation ||
-      stillBound.generation !== task.generation
-    ) {
-      return
-    }
+    const fresh = currentBinding(task, sampleEpoch, sampleRevision)
+    if (fresh === undefined) return
     task = fresh
 
     waits.items.sort((left, right) => waitPriority(left) - waitPriority(right))
