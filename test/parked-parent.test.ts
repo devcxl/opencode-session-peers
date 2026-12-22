@@ -19,7 +19,7 @@ import { parentParking } from "../src/domain/parked-parent.ts"
 import type { ToolCallRecord } from "../src/domain/types.ts"
 import plugin from "../src/index.ts"
 import { fakeHost, type FakeSession } from "./fake-host.ts"
-import type { FakeStorage } from "./fake-storage.ts"
+import { settle, stored } from "./support.ts"
 
 const PARENT: FakeSession = { id: "ses_pppp0001", title: "Main task" }
 const CHILD: FakeSession = { id: "ses_cccc0002", title: "Fibre probe", parentID: PARENT.id }
@@ -78,11 +78,6 @@ async function family(options: {
 
 type Family = Awaited<ReturnType<typeof family>>
 
-/** Let the plugin's subscription and the work it started run to a stop. */
-async function settle(): Promise<void> {
-  for (let turn = 0; turn < 3; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0))
-}
-
 /** Wait for a message the plugin hands to a session; fail loudly if it never does. */
 async function waitForMessage(host: { prompts: readonly unknown[] }): Promise<void> {
   for (let turn = 0; turn < 400; turn += 1) {
@@ -90,18 +85,6 @@ async function waitForMessage(host: { prompts: readonly unknown[] }): Promise<vo
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
   throw new Error("timed out waiting for the plugin to hand a message to the host")
-}
-
-/** Every value stored under one prefix, the way another instance would read it. */
-async function stored(storage: FakeStorage, prefix: string): Promise<unknown[]> {
-  const values: unknown[] = []
-  let after: string | undefined
-  for (;;) {
-    const page = await storage.scan(after === undefined ? { prefix } : { prefix, after })
-    values.push(...page.entries.map((entry) => entry.value))
-    if (page.next === undefined || page.next === after) return values
-    after = page.next
-  }
 }
 
 async function unload(instance: Family): Promise<void> {

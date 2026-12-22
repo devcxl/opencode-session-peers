@@ -7,12 +7,11 @@
  * prefix is the target it will write back.
  */
 
-import { describeError } from "../domain/errors.ts"
 import { rosterRow } from "../domain/format.ts"
 import type { ActionResult } from "../domain/types.ts"
 import type { ToolCall } from "../host/tools.ts"
 import type { Roster } from "../peers/roster.ts"
-import { failed, peerDetails, readRoster } from "./roster-view.ts"
+import { rosterListing } from "./roster-view.ts"
 
 export interface ListDeps {
   /** Absent while the plugin is disabled: a disabled instance publishes nothing. */
@@ -20,11 +19,7 @@ export interface ListDeps {
 }
 
 export async function listAction(deps: ListDeps, call: ToolCall): Promise<ActionResult> {
-  const { roster } = deps
-  if (roster === undefined) return failed("E_DISABLED")
-
-  try {
-    const view = await readRoster(roster, call.sessionID)
+  return rosterListing(deps.roster, call, (view) => {
     const selfRow = rosterRow(view.self, { self: true, sameDirectory: false })
     const others = view.peers
       .filter((peer) => peer.sessionID !== view.self.sessionID)
@@ -41,14 +36,7 @@ export async function listAction(deps: ListDeps, call: ToolCall): Promise<Action
         // "Other sessions" block to head.
         others.length > 0 ? `**Other sessions:**\n${others.join("\n")}` : "No other sessions connected.",
       ].join("\n"),
-      details: {
-        roster: {
-          peers: view.peers.map((peer) => peerDetails(peer, call.sessionID)),
-          total: view.peers.length,
-        },
-      },
+      peers: view.peers,
     }
-  } catch (error) {
-    return failed("E_NOT_CONNECTED", describeError(error))
-  }
+  })
 }

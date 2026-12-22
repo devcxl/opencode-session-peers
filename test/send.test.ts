@@ -13,32 +13,19 @@ import { describe, expect, test } from "bun:test"
 
 import { peerKey } from "../src/host/storage.ts"
 import type { Peer } from "../src/domain/types.ts"
-import plugin from "../src/index.ts"
-import { fakeHost, type FakeHostOptions } from "./fake-host.ts"
-import { fakeStorage, type FakeStorage } from "./fake-storage.ts"
+import type { FakeHostOptions } from "./fake-host.ts"
+import type { FakeStorage } from "./fake-storage.ts"
+import {
+  ALPHA,
+  BETA,
+  loaded,
+  peerRecord as basePeerRecord,
+  settle,
+  twoLocations,
+  unloadAll,
+} from "./support.ts"
 
-const ALPHA = { id: "ses_aaaa1111", title: "Payments API" }
-const BETA = { id: "ses_bbbb2222", title: "Docs site" }
 const TWIN = { id: "ses_bbbb3333", title: "Docs site" }
-
-/** Load the plugin into a fake host, as the host would, and keep the unload. */
-async function loaded(options: FakeHostOptions) {
-  const host = fakeHost(options)
-  const cleanup = await plugin.setup(host.context)
-  return {
-    host,
-    async unload() {
-      if (typeof cleanup === "function") await cleanup()
-    },
-  }
-}
-
-type Instance = Awaited<ReturnType<typeof loaded>>
-
-/** Let the plugin's subscription and the work it started run to a stop. */
-async function settle(): Promise<void> {
-  for (let turn = 0; turn < 3; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0))
-}
 
 /**
  * Two locations on one machine: alpha in one directory, beta in the other, both
@@ -48,35 +35,7 @@ async function settle(): Promise<void> {
 async function twoDirectories(
   options: { alpha?: FakeHostOptions; beta?: FakeHostOptions } = {},
 ) {
-  const storage = fakeStorage()
-  const alpha = await loaded({
-    location: "/work/alpha",
-    caller: ALPHA.id,
-    storage,
-    sessions: [ALPHA],
-    ...options.alpha,
-  })
-  const beta = await loaded({
-    location: "/work/beta",
-    caller: BETA.id,
-    storage,
-    sessions: [BETA],
-    ...options.beta,
-  })
-
-  // Beta has been created and has not started anything: idle, so a message to
-  // it starts its own turn unless a test says otherwise.
-  beta.host.emit("session.created", { sessionID: BETA.id })
-  await settle()
-
-  // Both sides are addressable only once they are on the roster.
-  await alpha.host.call("peers", { action: "list" })
-  await beta.host.call("peers", { action: "list" })
-  return { alpha, beta, storage }
-}
-
-async function unloadAll(...instances: Instance[]): Promise<void> {
-  for (const instance of instances) await instance.unload()
+  return twoLocations(options)
 }
 
 /** The roster record of one session, whoever wrote it. */
@@ -89,17 +48,9 @@ function recordFor(storage: FakeStorage, sessionID: string): Peer | undefined {
 
 /** A record as another instance would have published it. */
 function peerRecord(overrides: Partial<Peer> & { sessionID: string }): Peer {
-  return {
-    title: "peer session",
-    directory: "/work/elsewhere",
-    scope: "default",
-    // Every live instance publishes a declaration, so a crafted record carries
-    // one unless a test is about a record that predates the field.
-    inboundTrigger: "always",
-    instanceID: "instance-other",
-    updatedAt: Date.now(),
-    ...overrides,
-  }
+  // Every live instance publishes a declaration, so a crafted record carries
+  // one unless a test is about a record that predates the field.
+  return basePeerRecord({ inboundTrigger: "always", ...overrides })
 }
 
 describe("delivering a message", () => {

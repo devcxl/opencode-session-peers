@@ -78,7 +78,6 @@ const NOW = 1_700_000_000_000
 function ask(overrides: Partial<AskRecord> & { askID: string }): AskRecord {
   return {
     askerSessionID: "ses_asker",
-    askerInstanceID: "instance-a",
     askerTitle: "Payments API",
     targetSessionID: "ses_us",
     question: "Why is the API frozen?",

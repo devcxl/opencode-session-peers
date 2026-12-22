@@ -16,7 +16,6 @@ import { randomUUID } from "node:crypto"
 
 import { askInterrupted, askTimeout, describeError, failure } from "../domain/errors.ts"
 import { replyResult } from "../domain/format.ts"
-import { resolvePeer } from "../domain/addressing.ts"
 import { admitInbound, canStartAsk, outstandingAsksFrom } from "../domain/policy.ts"
 import type { ActionResult, AskRecord } from "../domain/types.ts"
 import type { Config } from "../config.ts"
@@ -28,7 +27,7 @@ import { readAsks, replyPollMs, waitForReply, type LocalAskWaits, type ReplyWait
 import { deliverTo, refusal } from "./delivery.ts"
 import { readMessage, readText } from "./input.ts"
 import { probeParent } from "./parked-parent.ts"
-import { readRoster, peerDetails, type RosterView } from "./roster-view.ts"
+import { peerDetails, readRosterOrFailure, resolveTarget } from "./roster-view.ts"
 
 export interface AskDeps {
   readonly config: Config
@@ -49,24 +48,13 @@ export async function askAction(deps: AskDeps, call: ToolCall, input: unknown): 
   if (!message.ok) return refusal(message.failure)
   const target = readText(input, "to")
 
-  let view: RosterView
-  try {
-    view = await readRoster(roster, call.sessionID)
-  } catch (error) {
-    return refusal(failure("E_NOT_CONNECTED", describeError(error)))
-  }
+  const read = await readRosterOrFailure(roster, call.sessionID)
+  if (!read.ok) return refusal(read.failure)
+  const view = read.view
 
-  const resolution = resolvePeer(target, view.peers, call.sessionID)
-  if (resolution.kind === "self") return refusal(failure("E_SELF_TARGET"))
-  if (resolution.kind === "not-found") return refusal(failure("E_TARGET_NOT_FOUND", target))
-  if (resolution.kind === "ambiguous") {
-    return refusal(failure("E_TARGET_AMBIGUOUS", target), {
-      candidates: resolution.candidates.map((peer) => peer.sessionID),
-    })
-  }
-
-  const peer = resolution.peer
-  if (peer.sessionID === call.sessionID) return refusal(failure("E_SELF_TARGET"))
+  const resolved = resolveTarget(view, target, call.sessionID)
+  if (!resolved.ok) return resolved.result
+  const peer = resolved.peer
 
   // A question is one direction of an ask/reply exchange, so a peer that
   // accepts messages only as replies still admits it.
@@ -78,16 +66,16 @@ export async function askAction(deps: AskDeps, call: ToolCall, input: unknown): 
   // after the wait for it had ended. Refuse before anything is written or
   // delivered, and say what to do with the question instead. A parent whose
   // transcript cannot be read is asked, not refused.
-  const probe = await probeParent({
+  const parking = await probeParent({
     sessions: deps.sessions,
     parentID: view.self.parentID,
     targetID: peer.sessionID,
     warn: deps.warn,
   })
-  if (probe.parking === "parked") {
+  if (parking === "parked") {
     return refusal(failure("E_TARGET_UNREACHABLE", peer.title), {
       sessionID: peer.sessionID,
-      parentProbe: probe.parking,
+      parentProbe: parking,
     })
   }
 
@@ -109,7 +97,6 @@ export async function askAction(deps: AskDeps, call: ToolCall, input: unknown): 
   const ask: AskRecord = {
     askID,
     askerSessionID: call.sessionID,
-    askerInstanceID: view.self.instanceID,
     askerTitle: view.self.title,
     targetSessionID: peer.sessionID,
     question: message.value.message,

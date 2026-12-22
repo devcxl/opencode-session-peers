@@ -4,9 +4,10 @@
  */
 
 import { describe, expect, test } from "bun:test"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { UsageError, modelLabel, parseArgs, scratchId, wantsHelp } from "../scripts/harness/args.ts"
-import { REPO_ROOT, defaultScratchRoot } from "../scripts/harness/paths.ts"
+import { REPO_ROOT } from "../scripts/harness/paths.ts"
 
 const CWD = "/tmp/harness-cwd"
 
@@ -19,7 +20,7 @@ describe("harness arguments", () => {
     expect(options.stub).toBe(false)
     expect(options.turnTimeoutMs).toBeGreaterThan(0)
     expect(options.bootTimeoutMs).toBeGreaterThan(0)
-    expect(options.scratchRoot).toBe(defaultScratchRoot())
+    expect(options.scratchRoot).toBe(join(tmpdir(), "opencode"))
     expect(options.keep).toBe(false)
     expect(options.json).toBe(false)
   })

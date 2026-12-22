@@ -22,7 +22,7 @@ import { PEERS_SKILL, SUPERVISOR_SKILL } from "./skill.ts"
 import { rosterPayload } from "./surface.ts"
 import { peersTool } from "./tool.ts"
 
-export const PLUGIN_ID = "session-peers"
+const PLUGIN_ID = "session-peers"
 
 export default {
   id: PLUGIN_ID,

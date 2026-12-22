@@ -12,7 +12,6 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { UsageError, drivenModel, parseArgs } from "../scripts/harness/args.ts"
-import { createClient, type SessionInfo, type SessionMessage } from "../scripts/harness/client.ts"
 import { instanceEnvironment, prepareScratch } from "../scripts/harness/instance.ts"
 import {
   STUB_KEY_ENV,
@@ -37,6 +36,7 @@ import {
   sendPrompt,
   startStubModel,
 } from "../scripts/harness/stub/model-server.ts"
+import { fakeClient, sessionInfo, toolMessage, type FakeSession } from "./harness-fake.ts"
 
 const WORK = mkdtempSync(join(tmpdir(), "session-peers-stub-"))
 afterAll(() => rmSync(WORK, { recursive: true, force: true }))
@@ -223,7 +223,6 @@ describe("the provider plugin and its environment", () => {
 describe("the offline command line", () => {
   test("the stub is test-only, and the package payload says so", () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as { files: string[] }
-    expect(pkg.files).not.toContain("scripts/")
     expect(pkg.files.some((entry) => entry.startsWith("scripts"))).toBe(false)
   })
 
@@ -249,25 +248,6 @@ describe("the offline command line", () => {
   })
 })
 
-interface FakeSession {
-  id: string
-  directory: string
-  title: string
-  messages: SessionMessage[]
-}
-
-const BEGIN = { created: 0, updated: 0 }
-
-function sessionInfo(session: FakeSession): SessionInfo {
-  return {
-    id: session.id,
-    title: session.title,
-    time: BEGIN,
-    location: { directory: session.directory },
-    outcome: "succeeded",
-  }
-}
-
 /**
  * A fake instance that answers a scripted turn the way the stub plus the real
  * plugin would: a roster ask returns a roster naming both sessions, a send
@@ -279,23 +259,19 @@ function sessionInfo(session: FakeSession): SessionInfo {
  */
 function fakeInstance(deliver: boolean, hint: boolean, plan: AskPlan) {
   const sessions = new Map<string, FakeSession>([
-    ["ses_a", { id: "ses_a", directory: "/scratch/project-a", title: "harness-a", messages: [] }],
-    ["ses_b", { id: "ses_b", directory: "/scratch/project-b", title: "harness-b", messages: [] }],
+    ["ses_a", { id: "ses_a", directory: "/scratch/project-a", title: "harness-a", outcome: "succeeded", messages: [] }],
+    ["ses_b", { id: "ses_b", directory: "/scratch/project-b", title: "harness-b", outcome: "succeeded", messages: [] }],
   ])
   const peer = sessions.get("ses_b")!
 
-  const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url)
-    const json = (body: unknown) => new Response(JSON.stringify({ data: body }), { status: 200 })
-    if (url.pathname === "/api/model") return json([{ providerID: STUB_PROVIDER_ID, id: STUB_MODEL_ID }])
+  return fakeClient(({ path, sessionID, body }) => {
+    if (path === "/api/model") return [{ providerID: STUB_PROVIDER_ID, id: STUB_MODEL_ID }]
+    if (sessionID === undefined) throw new Error(`the fake instance does not serve ${path}`)
+    const session = sessions.get(sessionID)
+    if (session === undefined) throw new Error(`no such session ${sessionID}`)
 
-    const match = /^\/api\/session\/([^/]+)(\/prompt|\/context)?$/.exec(url.pathname)
-    if (match === null) throw new Error(`the fake instance does not serve ${url.pathname}`)
-    const session = sessions.get(match[1]!)
-    if (session === undefined) throw new Error(`no such session ${match[1]}`)
-
-    if (url.pathname.endsWith("/prompt")) {
-      const text = (JSON.parse(String(init?.body)) as { text: string }).text
+    if (path.endsWith("/prompt")) {
+      const text = String(body?.["text"])
       session.messages.push({ id: "msg_user", type: "user", text })
       if (text === LIST_PROMPT) {
         session.messages.push(toolMessage({ action: "list" }, "harness-a (ses_a) … harness-b (ses_b)", {}))
@@ -335,33 +311,11 @@ function fakeInstance(deliver: boolean, hint: boolean, plan: AskPlan) {
           })
         }
       }
-      return json(sessionInfo(session))
+      return sessionInfo(session)
     }
-    if (url.pathname.endsWith("/context")) return json(session.messages)
-    return json(sessionInfo(session))
-  }
-
-  return createClient("http://instance.invalid", "fake-password", fetchImpl as typeof fetch)
-}
-
-function toolMessage(
-  input: unknown,
-  text: string,
-  metadata: Readonly<Record<string, unknown>>,
-  time?: { ran: number; completed: number },
-): SessionMessage {
-  return {
-    id: "msg_tool",
-    type: "assistant",
-    content: [
-      {
-        type: "tool",
-        name: "peers",
-        state: { status: "completed", input, content: [{ type: "text", text }], metadata },
-        ...(time === undefined ? {} : { time }),
-      },
-    ],
-  }
+    if (path.endsWith("/context")) return session.messages
+    return sessionInfo(session)
+  })
 }
 
 function summaries(): SessionSummary[] {

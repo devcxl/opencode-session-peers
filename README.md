@@ -21,7 +21,8 @@ both cases.
 
 opencode loads a plugin from a local directory or from a package it installs itself. Only an
 opencode v2 server is needed: the plugin is TypeScript source with no build step and no runtime
-dependencies. It is developed and measured against opencode 2.0.29; `docs/research/README.md`
+dependencies. The CI harness pins opencode 2.0.29; the runtime was also measured on opencode 2.2.5
+(stage one), and this repository's `@opencode/plugin` dev dependency is 2.6.4. `docs/research/README.md`
 records the pinned versions and the host drift behind each measurement.
 
 The directory form below is what works today, before the first npm release:

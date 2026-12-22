@@ -10,10 +10,11 @@
 
 import { describe, expect, test } from "bun:test"
 import { type HarnessOptions, parseArgs } from "../scripts/harness/args.ts"
-import { createClient, type SessionMessage, type SessionToolPart } from "../scripts/harness/client.ts"
+import type { SessionMessage, SessionToolPart } from "../scripts/harness/client.ts"
 import type { Expectation, SessionSummary } from "../scripts/harness/report.ts"
 import { UNANSWERED_QUESTION, driveAskPass, type AskPlan } from "../scripts/harness/stub/ask.ts"
 import { STUB_ANSWER_TEXT, STUB_REPLY_DIRECTIVE, askPrompt } from "../scripts/harness/stub/model-server.ts"
+import { fakeClient, toolMessage, userMessage } from "./harness-fake.ts"
 
 const CWD = "/tmp/harness-cwd"
 
@@ -47,25 +48,6 @@ function timeoutText(within: string): string {
   )
 }
 
-function toolCall(
-  input: unknown,
-  text: string,
-  metadata: Readonly<Record<string, unknown>>,
-  time?: { ran: number; completed: number },
-): SessionMessage {
-  const part: SessionToolPart = {
-    type: "tool",
-    name: "peers",
-    state: { status: "completed", input, content: [{ type: "text", text }], metadata },
-    ...(time === undefined ? {} : { time }),
-  }
-  return { id: "msg_tool", type: "assistant", content: [part] }
-}
-
-function userMessage(text: string): SessionMessage {
-  return { id: "msg_user", type: "user", text }
-}
-
 /**
  * The smallest instance API the phases use: a transcript per session, and a
  * queue of scripted turns per session. A prompt with no queued turn is a test
@@ -79,29 +61,21 @@ function fakeInstance(initial: Record<string, SessionMessage[]>, script: Record<
   ])
   const queued = new Map<string, Turn[]>(Object.entries(script).map(([id, turns]) => [id, [...turns]]))
 
-  const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url)
-    const json = (body: unknown) => new Response(JSON.stringify({ data: body }), { status: 200 })
-    const match = /^\/api\/session\/([^/]+)(\/prompt|\/context)?$/.exec(url.pathname)
-    if (match === null) throw new Error(`the fake instance does not serve ${url.pathname}`)
+  return fakeClient(({ path, sessionID, body }) => {
+    if (sessionID === undefined) throw new Error(`the fake instance does not serve ${path}`)
+    const session = sessions.get(sessionID)
+    if (session === undefined) throw new Error(`no such session ${sessionID}`)
 
-    const id = match[1]!
-    const session = sessions.get(id)
-    if (session === undefined) throw new Error(`no such session ${id}`)
-
-    if (url.pathname.endsWith("/prompt")) {
-      const text = (JSON.parse(String(init?.body)) as { text: string }).text
+    if (path.endsWith("/prompt")) {
+      const text = String(body?.["text"])
       session.push(userMessage(text))
-      const turns = queued.get(id) ?? []
+      const turns = queued.get(sessionID) ?? []
       const index = turns.findIndex((turn) => turn.prompt === text)
-      if (index === -1) throw new Error(`the fake instance has no turn for ${id}: ${text}`)
+      if (index === -1) throw new Error(`the fake instance has no turn for ${sessionID}: ${text}`)
       session.push(...turns.splice(index, 1)[0]!.messages)
-      return json(session)
     }
-    return json(session)
-  }
-
-  return createClient("http://instance.invalid", "fake-password", fetchImpl as typeof fetch)
+    return session
+  })
 }
 
 /** The host's record of a wait; `null` makes the transcript carry none. */
@@ -120,7 +94,7 @@ function askScript(plan: AskPlan, within: string, hostTimings: Timings): Record<
       {
         prompt: askPrompt("harness-b", UNANSWERED_QUESTION),
         messages: [
-          toolCall(
+          toolMessage(
             { action: "ask", to: "harness-b", message: UNANSWERED_QUESTION },
             timeoutText(within),
             { answered: false, code: "E_ASK_TIMEOUT" },
@@ -131,7 +105,7 @@ function askScript(plan: AskPlan, within: string, hostTimings: Timings): Record<
       {
         prompt: askPrompt("harness-b", STUB_REPLY_DIRECTIVE),
         messages: [
-          toolCall(
+          toolMessage(
             { action: "ask", to: "harness-b", message: STUB_REPLY_DIRECTIVE },
             `**Reply from harness-b:**\n${STUB_ANSWER_TEXT}`,
             { answered: true },
@@ -147,7 +121,7 @@ function askScript(plan: AskPlan, within: string, hostTimings: Timings): Record<
 function peerTranscript(): SessionMessage[] {
   return [
     userMessage(`**From harness-a** (/scratch/project-a)\nTo reply: peers({ action: "reply", message: "..." })\n\n${UNANSWERED_QUESTION}`),
-    toolCall({ action: "reply", message: STUB_ANSWER_TEXT }, "Reply sent to harness-a", { delivered: true }),
+    toolMessage({ action: "reply", message: STUB_ANSWER_TEXT }, "Reply sent to harness-a", { delivered: true }),
   ]
 }
 

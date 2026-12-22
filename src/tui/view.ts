@@ -179,8 +179,6 @@ export const COLUMNS: readonly TableCell[] = [
 /** The header's second line: the reason this table is not the whole machine. */
 export const HEADER_LIMIT = "only sessions loading this plugin appear"
 
-
-
 function scopeLine(scope: string): string {
   return `scope: ${scope}`
 }

@@ -11,7 +11,6 @@
  */
 
 import { describeError, failure } from "../domain/errors.ts"
-import { resolvePeer } from "../domain/addressing.ts"
 import {
   buildHandoverPrompt,
   checkHandoverShape,
@@ -25,7 +24,7 @@ import type { HandoverSupport } from "../host/handover.ts"
 import type { SessionLookup } from "../host/session.ts"
 import type { ToolCall } from "../host/tools.ts"
 import type { Roster } from "../peers/roster.ts"
-import { peerDetails, readRoster, type RosterView } from "./roster-view.ts"
+import { peerDetails, readRosterOrFailure, resolveTarget } from "./roster-view.ts"
 import { deliverTo, refusal } from "./delivery.ts"
 
 export interface HandoverDeps {
@@ -53,25 +52,13 @@ export async function handoverAction(
   const shape = checkHandoverShape(parsed)
   if (!shape.ok) return refusal(failure(shape.code))
 
-  let view: RosterView
-  try {
-    view = await readRoster(roster, call.sessionID)
-  } catch (error) {
-    return refusal(failure("E_NOT_CONNECTED", describeError(error)))
-  }
+  const read = await readRosterOrFailure(roster, call.sessionID)
+  if (!read.ok) return refusal(read.failure)
+  const view = read.view
 
-  const resolution = resolvePeer(parsed.target, view.peers, call.sessionID)
-  if (resolution.kind === "self") return refusal(failure("E_SELF_TARGET"))
-  if (resolution.kind === "not-found") return refusal(failure("E_TARGET_NOT_FOUND", parsed.target))
-  if (resolution.kind === "ambiguous") {
-    return refusal(failure("E_TARGET_AMBIGUOUS", parsed.target), {
-      candidates: resolution.candidates.map((peer) => peer.sessionID),
-    })
-  }
-
-  const peer = resolution.peer
-  // The same check catches a target that names the caller by title or prefix.
-  if (peer.sessionID === call.sessionID) return refusal(failure("E_SELF_TARGET"))
+  const resolved = resolveTarget(view, parsed.target, call.sessionID)
+  if (!resolved.ok) return resolved.result
+  const peer = resolved.peer
 
   // A handover is a new message, never part of an ask/reply exchange, so the
   // recipient's declaration is read exactly as `send` reads it.

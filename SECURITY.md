@@ -16,7 +16,7 @@ What follows from that:
 - **No credential is read.** The plugin never opens `~/.local/state/opencode/service.json` (the
   host's password file), `auth.json`, or any other credential store, and it holds no credential of
   its own. It calls only the host APIs it runs inside: session lookup and prompting, plugin storage,
-  the event stream, tool registration and skill registration.
+  the event stream, tool, command, skill and RPC registration.
 - **Nothing leaves the machine.** The plugin makes no network requests.
 - **No peer authentication exists.** A peer is not proven to be anything. A session is addressable
   because the host says it exists and because a record for it is in the user's own plugin storage;
@@ -50,8 +50,9 @@ These are decisions, not omissions. See `docs/adr/0004-same-os-user-trust-bounda
   not an authorisation, and any session in the same scope may message any other.
 - **No cross-user isolation.** Two operating-system users are two separate opencode states; nothing
   is attempted across that line.
-- **No human-facing confirmation.** There is no UI, no approval prompt and no queue for a human to
-  review. A refusal is reported to the calling model, which is the only actor this plugin talks to.
+- **No human-facing approval or confirmation flow.** There is no approval prompt and no queue for a
+  human to review; the only UI is the read-only roster dialog. A refusal is reported to the calling
+  model, which is the only actor this plugin talks to.
 
 ## Reporting
 

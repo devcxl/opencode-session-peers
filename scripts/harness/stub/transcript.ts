@@ -13,6 +13,7 @@
 import type { HarnessOptions } from "../args.ts"
 import type { HarnessClient, SessionMessage, SessionToolPart } from "../client.ts"
 import { sleep } from "../instance.ts"
+import { oneLine } from "../text.ts"
 
 /** How often a transcript is read while waiting; the host offers no watch to subscribe to. */
 const POLL_MS = 500
@@ -30,7 +31,7 @@ export interface ToolCall {
   completedAt?: number
 }
 
-export function toolCalls(messages: readonly SessionMessage[]): ToolCall[] {
+function toolCalls(messages: readonly SessionMessage[]): ToolCall[] {
   return messages.flatMap((message) =>
     (message.content ?? [])
       .filter((part): part is SessionToolPart => part.type === "tool")
@@ -50,7 +51,7 @@ export function toolCalls(messages: readonly SessionMessage[]): ToolCall[] {
 }
 
 /** A terminal call has a result; a running one has nothing to assert on yet. */
-export function isTerminal(call: ToolCall): boolean {
+function isTerminal(call: ToolCall): boolean {
   return call.status === "completed" || call.status === "error"
 }
 
@@ -115,11 +116,6 @@ export async function waitForCall(
 }
 
 /** A call as one line, for an `observed` field. */
-export function describeCall(call: ToolCall): string {
-  return `${call.name} [${call.status}] ${oneLine(call.text)}`
-}
-
-export function oneLine(text: string, limit = 200): string {
-  const flat = text.replace(/\s+/g, " ").trim()
-  return flat.length <= limit ? flat : `${flat.slice(0, limit)}...`
+function describeCall(call: ToolCall): string {
+  return `${call.name} [${call.status}] ${oneLine(call.text, 200)}`
 }

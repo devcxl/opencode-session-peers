@@ -18,7 +18,7 @@ type RawRpc = Pick<Plugin.Context["rpc"], "register">
 type RawRegister = RawRpc["register"]
 
 /** One entry per method of the definition; the host validates both sides. */
-export type RpcHandlers = Parameters<RawRegister>[1]
+type RpcHandlers = Parameters<RawRegister>[1]
 
 export interface RpcRegistration {
   /** Pushes one event to every client subscribed to this definition. */

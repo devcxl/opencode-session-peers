@@ -9,30 +9,11 @@
 
 import { describe, expect, test } from "bun:test"
 
-import type { Peer } from "../src/domain/types.ts"
 import { peerKey } from "../src/host/storage.ts"
-import plugin from "../src/index.ts"
 import { readRosterPayload, SESSION_PEERS_RPC_ID } from "../src/rpc.ts"
 import type { RosterPayload } from "../src/rpc.ts"
-import { fakeHost, type FakeHostOptions } from "./fake-host.ts"
 import { fakeStorage } from "./fake-storage.ts"
-
-/** Load the plugin into a fake host, as the host would, and keep the unload. */
-async function loaded(options: FakeHostOptions = {}) {
-  const host = fakeHost(options)
-  const cleanup = await plugin.setup(host.context)
-  return {
-    host,
-    async unload() {
-      if (typeof cleanup === "function") await cleanup()
-    },
-  }
-}
-
-/** Let the plugin's subscription and the work it started run to a stop. */
-async function settle(): Promise<void> {
-  for (let turn = 0; turn < 3; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0))
-}
+import { ALPHA, BETA, loaded, peerRecord, settle } from "./support.ts"
 
 /** Ask the one registered surface for the roster, as a client would. */
 async function readRoster(
@@ -47,20 +28,6 @@ async function readRoster(
   return payload
 }
 
-/** A record as another instance would have published it. */
-function peerRecord(overrides: Partial<Peer> & { sessionID: string }): Peer {
-  return {
-    title: "peer session",
-    directory: "/work/elsewhere",
-    scope: "default",
-    instanceID: "instance-other",
-    updatedAt: Date.now(),
-    ...overrides,
-  }
-}
-
-const ALPHA = { id: "ses_aaaa1111", title: "Payments API" }
-const BETA = { id: "ses_bbbb2222", title: "Docs site" }
 const SIBLING = { id: "ses_ssss1111", title: "Sibling work" }
 
 describe("the registered surface", () => {

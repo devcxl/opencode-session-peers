@@ -20,10 +20,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net"
 
 /** Marks the prompt whose turn must call `peers` with `send`; written by the harness. */
-export const STUB_SEND_DIRECTIVE = "HARNESS_STUB_SEND"
+const STUB_SEND_DIRECTIVE = "HARNESS_STUB_SEND"
 
 /** Marks the prompt whose turn must call `peers` with `ask`; written by the harness. */
-export const STUB_ASK_DIRECTIVE = "HARNESS_STUB_ASK"
+const STUB_ASK_DIRECTIVE = "HARNESS_STUB_ASK"
 
 /**
  * Marks the question a peer must answer. The harness writes it as the ask's
@@ -33,7 +33,7 @@ export const STUB_ASK_DIRECTIVE = "HARNESS_STUB_ASK"
 export const STUB_REPLY_DIRECTIVE = "HARNESS_STUB_REPLY"
 
 /** Marks a prompt whose turn must ask `peers` for the roster instead. */
-export const STUB_LIST_DIRECTIVE = "HARNESS_STUB_LIST"
+const STUB_LIST_DIRECTIVE = "HARNESS_STUB_LIST"
 
 /** The answer the peer's reply carries; the asker's result must show it. */
 export const STUB_ANSWER_TEXT = "HARNESS_OFFLINE_ANSWER_OK"

@@ -11,91 +11,22 @@ import { describe, expect, test } from "bun:test"
 
 import { askKey } from "../src/host/storage.ts"
 import type { AskRecord } from "../src/domain/types.ts"
-import plugin from "../src/index.ts"
-import { fakeHost, type FakeHostOptions } from "./fake-host.ts"
-import { fakeStorage } from "./fake-storage.ts"
-
-const ALPHA = { id: "ses_aaaa1111", title: "Payments API" }
-const BETA = { id: "ses_bbbb2222", title: "Docs site" }
-const GAMMA = { id: "ses_cccc3333", title: "Release notes" }
-
-/** Load the plugin into a fake host, as the host would, and keep the unload. */
-async function loaded(options: FakeHostOptions & { caller: string }) {
-  const host = fakeHost(options)
-  const cleanup = await plugin.setup(host.context)
-  return {
-    host,
-    id: options.caller,
-    async unload() {
-      if (typeof cleanup === "function") await cleanup()
-    },
-  }
-}
-
-type Instance = Awaited<ReturnType<typeof loaded>>
-
-/** Let the plugin's subscription and the work it started run to a stop. */
-async function settle(): Promise<void> {
-  for (let turn = 0; turn < 3; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0))
-}
-
-/** Wait for something the plugin is doing in the background; fail loudly if it never does. */
-async function waitFor(what: string, condition: () => boolean): Promise<void> {
-  for (let turn = 0; turn < 400; turn += 1) {
-    if (condition()) return
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-  throw new Error(`timed out waiting for ${what}`)
-}
-
-/** Three locations on one machine, each serving one session, all published. */
-async function threeDirectories(
-  options: { alpha?: FakeHostOptions; beta?: FakeHostOptions; gamma?: FakeHostOptions } = {},
-) {
-  const storage = fakeStorage()
-  const askTimeoutMs = 2_000
-  const alpha = await loaded({
-    location: "/work/alpha",
-    caller: ALPHA.id,
-    storage,
-    sessions: [ALPHA],
-    options: { askTimeoutMs },
-    ...options.alpha,
-  })
-  const beta = await loaded({
-    location: "/work/beta",
-    caller: BETA.id,
-    storage,
-    sessions: [BETA],
-    options: { askTimeoutMs },
-    ...options.beta,
-  })
-  const gamma = await loaded({
-    location: "/work/gamma",
-    caller: GAMMA.id,
-    storage,
-    sessions: [GAMMA],
-    options: { askTimeoutMs },
-    ...options.gamma,
-  })
-
-  const instances = [alpha, beta, gamma]
-  for (const instance of instances) instance.host.emit("session.created", { sessionID: instance.id })
-  await settle()
-  for (const instance of instances) await instance.host.call("peers", { action: "list" })
-  return { alpha, beta, gamma, storage }
-}
-
-async function unloadAll(...instances: Instance[]): Promise<void> {
-  for (const instance of instances) await instance.unload()
-}
+import {
+  ALPHA,
+  BETA,
+  GAMMA,
+  loaded,
+  settle,
+  threeDirectories,
+  unloadAll,
+  waitFor,
+} from "./support.ts"
 
 /** A record as another instance would have written it. */
 function askRecord(overrides: Partial<AskRecord> & { askID: string }): AskRecord {
   const now = Date.now()
   return {
     askerSessionID: ALPHA.id,
-    askerInstanceID: "instance-other",
     askerTitle: ALPHA.title,
     targetSessionID: BETA.id,
     question: "Is the payments API frozen?",

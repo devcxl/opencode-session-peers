@@ -30,7 +30,7 @@ export interface EventSource {
 }
 
 /** What the event stream says about a session. */
-export interface SessionActivity {
+interface SessionActivity {
   readonly sessionID: SessionID
   /** The last status the host reported; absent until an event carries one. */
   readonly status?: string

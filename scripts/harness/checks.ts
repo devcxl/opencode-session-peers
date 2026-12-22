@@ -103,10 +103,6 @@ export function checkIsolation(
 }
 
 /**
- * Each driven session must have answered with its own token.
- */
-
-/**
  * The fixture probe proves that a plugin declared in a project's config is
  * discovered and that its `setup` runs once per location; the plugin under test
  * is only asserted about once it has an entrypoint.

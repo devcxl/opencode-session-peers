@@ -8,12 +8,11 @@
  * things in a different directory.
  */
 
-import { describeError } from "../domain/errors.ts"
 import { rosterRow } from "../domain/format.ts"
 import type { ActionResult } from "../domain/types.ts"
 import type { ToolCall } from "../host/tools.ts"
 import type { Roster } from "../peers/roster.ts"
-import { failed, peerDetails, readRoster } from "./roster-view.ts"
+import { rosterListing } from "./roster-view.ts"
 
 export interface ListCwdDeps {
   /** Absent while the plugin is disabled: a disabled instance publishes nothing. */
@@ -21,11 +20,7 @@ export interface ListCwdDeps {
 }
 
 export async function listCwdAction(deps: ListCwdDeps, call: ToolCall): Promise<ActionResult> {
-  const { roster } = deps
-  if (roster === undefined) return failed("E_DISABLED")
-
-  try {
-    const view = await readRoster(roster, call.sessionID)
+  return rosterListing(deps.roster, call, (view) => {
     const directory = view.self.directory
     // No "same cwd" tag: the header already says every row is in this cwd.
     const here = view.peers.filter(
@@ -38,15 +33,8 @@ export async function listCwdAction(deps: ListCwdDeps, call: ToolCall): Promise<
         here.length === 0
           ? "No other sessions in this directory."
           : [`**Other sessions (cwd: ${directory}):**`, ...rows].join("\n"),
-      details: {
-        roster: {
-          peers: here.map((peer) => peerDetails(peer, call.sessionID)),
-          total: here.length,
-          cwd: directory,
-        },
-      },
+      peers: here,
+      extraDetails: { cwd: directory },
     }
-  } catch (error) {
-    return failed("E_NOT_CONNECTED", describeError(error))
-  }
+  })
 }

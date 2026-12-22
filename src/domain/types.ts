@@ -81,7 +81,6 @@ export interface Peer {
   /** Session title; the name peers address each other by. */
   title: string
   directory: string
-  projectID?: string
   model?: string
   status?: string
   /** Visibility partition; peers only resolve within their own scope. */
@@ -111,7 +110,6 @@ export interface Peer {
 export interface AskRecord {
   askID: string
   askerSessionID: SessionID
-  askerInstanceID: string
   askerTitle: string
   targetSessionID: SessionID
   question: string
@@ -121,7 +119,6 @@ export interface AskRecord {
 
 /** The answer to one ask, written where the blocked asker polls for it. */
 export interface ReplyRecord {
-  askID: string
   /** The session that answered; the asker renders its title. */
   fromSessionID: SessionID
   fromTitle: string

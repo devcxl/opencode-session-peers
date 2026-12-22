@@ -15,3 +15,9 @@ Decision: one `peers` tool with an action enum (`list`, `list-cwd`, `send`, `ask
 Considered options: splitting the surface into a read tool and a write tool, or one tool per action.
 Rejected for v1 in favour of keeping `pi-intercom`'s tested prompt and skill text as the mitigation.
 Recorded because changing the surface later breaks the model-facing contract.
+
+## Amendment (2026-12-23): dependency pin
+
+The `@opencode/plugin` dependency is now pinned to **2.6.4** in `package.json` and `bun.lock`; the
+2.0.16 pin recorded above was the version resolvable when the decision was made. The single
+`peers` tool with its action enum and `codemode: false` is unchanged.

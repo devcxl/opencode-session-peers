@@ -11,41 +11,8 @@
 import { describe, expect, test } from "bun:test"
 
 import { askTimeout } from "../src/domain/errors.ts"
-import plugin from "../src/index.ts"
-import { fakeHost, type FakeHostOptions } from "./fake-host.ts"
-import { fakeStorage } from "./fake-storage.ts"
-
-const ALPHA = { id: "ses_aaaa1111", title: "Payments API" }
-const BETA = { id: "ses_bbbb2222", title: "Docs site" }
-
-/** Load the plugin into a fake host, as the host would, and keep the unload. */
-async function loaded(options: FakeHostOptions & { caller: string }) {
-  const host = fakeHost(options)
-  const cleanup = await plugin.setup(host.context)
-  return {
-    host,
-    id: options.caller,
-    async unload() {
-      if (typeof cleanup === "function") await cleanup()
-    },
-  }
-}
-
-type Instance = Awaited<ReturnType<typeof loaded>>
-
-/** Let the plugin's subscription and the work it started run to a stop. */
-async function settle(): Promise<void> {
-  for (let turn = 0; turn < 3; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0))
-}
-
-/** Wait for something the plugin is doing in the background; fail loudly if it never does. */
-async function waitFor(what: string, condition: () => boolean): Promise<void> {
-  for (let turn = 0; turn < 400; turn += 1) {
-    if (condition()) return
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-  throw new Error(`timed out waiting for ${what}`)
-}
+import type { FakeHostOptions } from "./fake-host.ts"
+import { ALPHA, BETA, twoLocations, unloadAll, waitFor } from "./support.ts"
 
 /**
  * Two locations on one machine, each serving one session, both published so
@@ -55,34 +22,11 @@ async function waitFor(what: string, condition: () => boolean): Promise<void> {
 async function twoDirectories(
   options: { alpha?: FakeHostOptions; beta?: FakeHostOptions } = {},
 ) {
-  const storage = fakeStorage()
-  const askTimeoutMs = 2_000
-  const alpha = await loaded({
-    location: "/work/alpha",
-    caller: ALPHA.id,
-    storage,
-    sessions: [ALPHA],
-    options: { askTimeoutMs },
-    ...options.alpha,
+  return twoLocations({
+    ...options,
+    base: { options: { askTimeoutMs: 2_000 } },
+    emitAlpha: true,
   })
-  const beta = await loaded({
-    location: "/work/beta",
-    caller: BETA.id,
-    storage,
-    sessions: [BETA],
-    options: { askTimeoutMs },
-    ...options.beta,
-  })
-
-  const instances = [alpha, beta]
-  for (const instance of instances) instance.host.emit("session.created", { sessionID: instance.id })
-  await settle()
-  for (const instance of instances) await instance.host.call("peers", { action: "list" })
-  return { alpha, beta, storage }
-}
-
-async function unloadAll(...instances: Instance[]): Promise<void> {
-  for (const instance of instances) await instance.unload()
 }
 
 describe("a wait that ends without an answer", () => {

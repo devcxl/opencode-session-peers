@@ -151,9 +151,9 @@ class LiveRoster implements Roster {
       // The record is where a session's scope lives, so a move made before a
       // reload is loaded here rather than being overwritten by the config.
       this.scopes.set(peer.sessionID, peer.scope)
-      // A record whose session is gone is skipped rather than removed: readers
-      // already ignore it past the TTL, and reclaiming records this instance did
-      // not write is a decision the plan has not settled (open question 5).
+      // A record whose session is gone is skipped here rather than removed:
+      // readers already ignore it past the TTL, and the sweep that follows
+      // `seed()` reclaims stale records once the margin has passed.
       await this.adopt(peer.sessionID)
     }
     await this.announce()
@@ -368,7 +368,6 @@ class LiveRoster implements Roster {
       sessionID: session.id,
       title: session.title ?? FALLBACK_TITLE,
       directory: session.directory,
-      projectID: session.projectID,
       model: session.modelID,
       status: this.index.statusOf(session.id),
       scope,

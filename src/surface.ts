@@ -20,7 +20,7 @@ import type { RosterPayload, RosterPeer } from "./rpc.ts"
  */
 const STATUS_UNKNOWN = "not seen running since this instance started"
 
-export interface RosterSurfaceDeps {
+interface RosterSurfaceDeps {
   readonly config: Config
   /** Absent exactly when the plugin is disabled: then nothing was published either. */
   readonly roster?: Roster

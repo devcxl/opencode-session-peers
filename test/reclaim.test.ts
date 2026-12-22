@@ -35,7 +35,6 @@ function ask(askID: string, createdAt: number, expiresAt: number): AskRecord {
   return {
     askID,
     askerSessionID: "ses_asker",
-    askerInstanceID: "instance-1",
     askerTitle: "Asker",
     targetSessionID: "ses_target",
     question: "are you there?",
@@ -90,7 +89,7 @@ describe("a sweep of the shared storage", () => {
   test("reclaims an old question and the reply slot beside it, and leaves a live one alone", async () => {
     const storage = fakePluginStorage(fakeStorage())
     await storage.asks.write("ask-old", ask("ask-old", NOW - 100 * ASK_LIFETIME, NOW - 99 * ASK_LIFETIME))
-    const orphan: ReplyRecord = { askID: "ask-old", fromSessionID: "ses_target", fromTitle: "Target", text: "too late" }
+    const orphan: ReplyRecord = { fromSessionID: "ses_target", fromTitle: "Target", text: "too late" }
     await storage.replies.write("ask-old", orphan)
     await storage.asks.write("ask-live", ask("ask-live", NOW, NOW + ASK_LIFETIME))
 

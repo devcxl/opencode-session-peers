@@ -29,6 +29,9 @@ Consequences, to be treated as open until measured:
 - Every note pinned to `2.0.27` describes a binary that is no longer installed. Facts they assert may
   have changed; the plugin contract (`{ id, setup }`), tool registration with `codemode: false` and
   `ctx.session.prompt` were re-confirmed on `2.0.29` in passing, but nothing else was.
-- The `@opencode/plugin` typings in `~/.config/opencode/node_modules/` are a separate axis: the
-  installed copy stays at **2.0.16** and is what typechecks this repository. Runtime behaviour comes
-  from the binary; types come from there.
+- The `@opencode/plugin` typings are a separate axis from the binary. The notes above were written
+  against the then-installed copy at **2.0.16**; this repository now pins `@opencode/plugin` **2.6.4**
+  in `package.json` and `bun.lock`. Runtime behaviour comes from the host binary; types come from the
+  repository's pinned dependency.
+- The 2.2.5 stage-one note records a later host measurement (2026-11-06). It does not retroactively
+  re-validate the 2.0.27/2.0.29 notes; treat each note's pinned versions as its scope.

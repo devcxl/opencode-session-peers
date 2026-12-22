@@ -18,7 +18,6 @@ export interface SessionRecord {
   readonly title?: string
   /** The directory this session works in; one plugin instance serves one directory. */
   readonly directory: string
-  readonly projectID: string
   readonly parentID?: SessionID
   /** The model id the session runs, if one is selected. */
   readonly modelID?: string
@@ -59,7 +58,6 @@ export function sessionLookup(
         id: record.id,
         title: title !== undefined && title.length > 0 ? title : undefined,
         directory: record.location.directory,
-        projectID: record.projectID,
         parentID: record.parentID,
         modelID: record.model?.id,
       }

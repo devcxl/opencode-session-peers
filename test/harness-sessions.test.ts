@@ -7,44 +7,21 @@
 
 import { describe, expect, test } from "bun:test"
 import { parseArgs } from "../scripts/harness/args.ts"
-import { createClient, type SessionInfo, type SessionMessage } from "../scripts/harness/client.ts"
 import type { Expectation, SessionSummary } from "../scripts/harness/report.ts"
 import { driveTurns, summarizeSession } from "../scripts/harness/sessions.ts"
-
-interface FakeSession {
-  id: string
-  directory: string
-  title: string
-  outcome?: string
-  messages: SessionMessage[]
-}
+import { fakeClient, sessionInfo, type FakeSession } from "./harness-fake.ts"
 
 const REFUSAL = { type: "provider.auth", message: "the host refused this turn" }
-const BEGIN = { created: 0, updated: 0 }
-
-function sessionInfo(session: FakeSession): SessionInfo {
-  return {
-    id: session.id,
-    title: session.title,
-    time: BEGIN,
-    location: { directory: session.directory },
-    ...(session.outcome === undefined ? {} : { outcome: session.outcome }),
-  }
-}
 
 /** The smallest instance API the driving phase uses. */
 function fakeInstance(initial: readonly FakeSession[], refuse: (sessionID: string) => boolean) {
   const sessions = new Map(initial.map((session) => [session.id, session]))
   let created = 0
 
-  const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url)
-    const json = (body: unknown) => new Response(JSON.stringify({ data: body }), { status: 200 })
+  const client = fakeClient(({ method, path, sessionID, body }) => {
+    if (path === "/api/model") return [{ providerID: "fake", id: "model" }]
 
-    if (url.pathname === "/api/model") return json([{ providerID: "fake", id: "model" }])
-    const body = init?.body === undefined ? undefined : (JSON.parse(String(init.body)) as Record<string, unknown>)
-
-    if (init?.method === "POST" && url.pathname === "/api/session") {
+    if (method === "POST" && path === "/api/session") {
       created += 1
       const location = body!["location"] as { directory: string }
       const session: FakeSession = {
@@ -54,16 +31,15 @@ function fakeInstance(initial: readonly FakeSession[], refuse: (sessionID: strin
         messages: [],
       }
       sessions.set(session.id, session)
-      return json(sessionInfo(session))
+      return sessionInfo(session)
     }
 
-    const match = /^\/api\/session\/([^/]+)(\/prompt|\/context)?$/.exec(url.pathname)
-    if (match === null) throw new Error(`the fake instance does not serve ${url.pathname}`)
-    const session = sessions.get(match[1]!)
-    if (session === undefined) throw new Error(`no such session ${match[1]}`)
+    if (sessionID === undefined) throw new Error(`the fake instance does not serve ${path}`)
+    const session = sessions.get(sessionID)
+    if (session === undefined) throw new Error(`no such session ${sessionID}`)
 
-    if (url.pathname.endsWith("/prompt")) {
-      session.messages.push({ id: "msg_user", type: "user", text: (body!["text"] as string) ?? "" })
+    if (path.endsWith("/prompt")) {
+      session.messages.push({ id: "msg_user", type: "user", text: (body?.["text"] as string) ?? "" })
       if (refuse(session.id)) {
         session.outcome = "failed"
         session.messages.push({ id: "msg_refused", type: "assistant", error: REFUSAL })
@@ -71,13 +47,13 @@ function fakeInstance(initial: readonly FakeSession[], refuse: (sessionID: strin
         session.outcome = "succeeded"
         session.messages.push({ id: "msg_answer", type: "assistant", text: "HARNESS_SESSION_A_OK" })
       }
-      return json(sessionInfo(session))
+      return sessionInfo(session)
     }
-    if (url.pathname.endsWith("/context")) return json(session.messages)
-    return json(sessionInfo(session))
-  }
+    if (path.endsWith("/context")) return session.messages
+    return sessionInfo(session)
+  })
 
-  return { client: createClient("http://instance.invalid", "fake-password", fetchImpl as typeof fetch), count: () => created }
+  return { client, count: () => created }
 }
 
 async function drive(refuse: (sessionID: string) => boolean) {

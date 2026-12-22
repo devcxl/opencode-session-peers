@@ -6,6 +6,8 @@
  * every file or process outside its own scratch directory that it touched.
  */
 
+import { oneLine } from "./text.ts"
+
 export type HarnessMode = "drive" | "structural" | "offline"
 
 export interface Expectation {
@@ -145,7 +147,7 @@ export function renderReport(report: HarnessReport): string {
     if (session.error !== undefined) lines.push(`     error ${session.error}`)
     for (const message of session.messages) {
       const parts = [`     ${message.type}`]
-      if (message.text !== undefined && message.text.length > 0) parts.push(oneLine(message.text))
+      if (message.text !== undefined && message.text.length > 0) parts.push(oneLine(message.text, 120))
       if (message.finish !== undefined) parts.push(`finish=${message.finish}`)
       if (message.error !== undefined) parts.push(`error=${message.error}`)
       lines.push(parts.join("  "))
@@ -175,11 +177,6 @@ export function renderReport(report: HarnessReport): string {
   if (cleanup.observed.length > 0) lines.push(`  observed           ${cleanup.observed}`)
 
   return `${lines.join("\n")}\n`
-}
-
-function oneLine(text: string, limit = 120): string {
-  const flat = text.replace(/\s+/g, " ").trim()
-  return flat.length <= limit ? flat : `${flat.slice(0, limit)}...`
 }
 
 /** The header's word for each pass; the three read differently on purpose. */

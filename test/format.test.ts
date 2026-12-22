@@ -85,7 +85,6 @@ describe("pendingAskRow", () => {
     const ask: AskRecord = {
       askID: "ask_1234",
       askerSessionID: "ses_aaaa1111",
-      askerInstanceID: "instance-a",
       askerTitle: "Payments API",
       targetSessionID: "ses_bbbb2222",
       question: "First question,\n   with whitespace",
@@ -101,7 +100,6 @@ describe("pendingAskRow", () => {
     const ask: AskRecord = {
       askID: "ask_1234",
       askerSessionID: "ses_aaaa1111",
-      askerInstanceID: "instance-a",
       askerTitle: "Payments API",
       targetSessionID: "ses_bbbb2222",
       question: "",

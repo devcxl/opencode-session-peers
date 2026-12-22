@@ -15,100 +15,19 @@ import { describe, expect, test } from "bun:test"
 
 import type { AskRecord } from "../src/domain/types.ts"
 import plugin from "../src/index.ts"
-import { fakeHost, type FakeHostOptions } from "./fake-host.ts"
-import { fakeStorage, type FakeStorage } from "./fake-storage.ts"
-
-const ALPHA = { id: "ses_aaaa1111", title: "Payments API" }
-const BETA = { id: "ses_bbbb2222", title: "Docs site" }
-const GAMMA = { id: "ses_cccc3333", title: "Release notes" }
-
-/** Load the plugin into a fake host, as the host would, and keep the unload. */
-async function loaded(options: FakeHostOptions & { caller: string }) {
-  const host = fakeHost(options)
-  const cleanup = await plugin.setup(host.context)
-  return {
-    host,
-    id: options.caller,
-    async unload() {
-      if (typeof cleanup === "function") await cleanup()
-    },
-  }
-}
-
-type Instance = Awaited<ReturnType<typeof loaded>>
-
-/** Let the plugin's subscription and the work it started run to a stop. */
-async function settle(): Promise<void> {
-  for (let turn = 0; turn < 3; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0))
-}
-
-/** Wait for something the plugin is doing in the background; fail loudly if it never does. */
-async function waitFor(what: string, condition: () => boolean): Promise<void> {
-  for (let turn = 0; turn < 400; turn += 1) {
-    if (condition()) return
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-  throw new Error(`timed out waiting for ${what}`)
-}
-
-/**
- * Three locations on one machine, each serving one session, all published so
- * each can address the others. A two-second ask timeout keeps a test that
- * leaves a question waiting bounded, and makes the asker notice an answer
- * within a hundred milliseconds rather than a second.
- */
-async function threeDirectories(
-  options: { alpha?: FakeHostOptions; beta?: FakeHostOptions; gamma?: FakeHostOptions } = {},
-) {
-  const storage = fakeStorage()
-  const askTimeoutMs = 2_000
-  const alpha = await loaded({
-    location: "/work/alpha",
-    caller: ALPHA.id,
-    storage,
-    sessions: [ALPHA],
-    options: { askTimeoutMs },
-    ...options.alpha,
-  })
-  const beta = await loaded({
-    location: "/work/beta",
-    caller: BETA.id,
-    storage,
-    sessions: [BETA],
-    options: { askTimeoutMs },
-    ...options.beta,
-  })
-  const gamma = await loaded({
-    location: "/work/gamma",
-    caller: GAMMA.id,
-    storage,
-    sessions: [GAMMA],
-    options: { askTimeoutMs },
-    ...options.gamma,
-  })
-
-  const instances = [alpha, beta, gamma]
-  for (const instance of instances) instance.host.emit("session.created", { sessionID: instance.id })
-  await settle()
-  for (const instance of instances) await instance.host.call("peers", { action: "list" })
-  return { alpha, beta, gamma, storage }
-}
-
-async function unloadAll(...instances: Instance[]): Promise<void> {
-  for (const instance of instances) await instance.unload()
-}
-
-/** Every value stored under one prefix, the way another instance would read it. */
-async function stored(storage: FakeStorage, prefix: string): Promise<Record<string, unknown>[]> {
-  const values: Record<string, unknown>[] = []
-  let after: string | undefined
-  for (;;) {
-    const page = await storage.scan(after === undefined ? { prefix } : { prefix, after })
-    values.push(...page.entries.map((entry) => entry.value as Record<string, unknown>))
-    if (page.next === undefined || page.next === after) return values
-    after = page.next
-  }
-}
+import { fakeHost } from "./fake-host.ts"
+import type { FakeStorage } from "./fake-storage.ts"
+import {
+  ALPHA,
+  BETA,
+  GAMMA,
+  loaded,
+  settle,
+  stored,
+  threeDirectories,
+  unloadAll,
+  waitFor,
+} from "./support.ts"
 
 /** The question in the shared storage, whoever is blocked on it. */
 async function askRecordFor(storage: FakeStorage): Promise<AskRecord> {
@@ -230,7 +149,6 @@ describe("a question that is answered", () => {
     // Exactly what the answering instance's `reply` writes, by hand: if the
     // asker resolved anything but this, this test would hang.
     await storage.set(`v1/replies/${ask.askID}`, {
-      askID: ask.askID,
       fromSessionID: BETA.id,
       fromTitle: "Docs site",
       text: "A different instance wrote this.",

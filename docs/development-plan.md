@@ -1,8 +1,8 @@
 # Development plan
 
-Status: implemented. Tickets #2–#8 are merged and CI-verified (see the issue tracker); what remains is
-publish readiness (#9). This document is the design of record; where a measurement contradicted it, the
-measurement won and the ADR carries an amendment — reconcile the two before trusting a paragraph here.
+Status: implemented. Tickets #2–#9 are merged and CI-verified (see the issue tracker). This document
+is the design of record; where a measurement contradicted it, the measurement won and the ADR carries
+an amendment — reconcile the two before trusting a paragraph here.
 
 ## What we are building
 
@@ -25,7 +25,8 @@ internal store, which ADR-0001 and ADR-0004 reject.
 ## Module boundaries and dependency direction
 
 ```
-index.ts                 package entry — Plugin.define({ id, setup }); wiring only
+index.ts                 package entry — re-exports src/index.ts
+src/index.ts             plugin definition — { id, setup } checked with satisfies Plugin.Plugin; wiring only
 src/config.ts            plugin options: parse, validate, defaults; invalid config fails closed
 src/domain/              pure rules; imports nothing outside itself
   types.ts               Message, PeerRecord, AskRecord, DeliveryOutcome
@@ -42,12 +43,13 @@ src/host/                the only place `ctx.*` appears
 src/peers/roster.ts      publish own sessions, read others, expire stale entries, scope filter
 src/ask/handshake.ts     pending asks, reply routing, timeouts, late-reply degradation
 src/actions/*.ts         one module per action; each returns result text plus details
-src/handover/generate.ts model-written handover through `ctx.session.generate`
+src/host/handover.ts     model-written handover adapter through `ctx.session.generate`
+src/domain/handover.ts   handover prompt, body validation and message formatting
 src/skill.ts             model-facing usage text
 src/rpc.ts               the versioned roster contract the TUI half (and other plugins) read
 tui.tsx                  TUI package entry — re-exports src/tui/index.tsx
 src/tui/                 the TUI half; same boundary rules, its own host port
-  index.tsx              wiring: one command (slash + palette) opens the roster dialog
+  index.tsx              wiring: `/peers` opens the roster dialog; `/peers-scope` moves the session
   feed.ts                one snapshot, then change events, with a slow refresh as the floor
   view.ts                pure: what the dialog shows, cell by cell
   dialog.tsx             draws the view's blocks; the table is the host's table renderable
@@ -62,9 +64,9 @@ Scripts and humans reach this plugin through the host's own CLI (`opencode sessi
 `opencode run --session <id> "<text>"`, `opencode api`) rather than a CLI of our own; see the scope note
 above.
 
-Dependency rule: `actions -> (peers, ask, handover) -> host -> domain`, and `index -> config + the
-rest`. `domain` never imports `host`. A unit test asserts that rule by scanning imports, so the
-boundary cannot rot silently.
+Dependency rule: `actions -> (peers, ask, host) -> domain`, and `index -> config + the rest`.
+`domain` never imports `host`. A unit test asserts that rule by scanning imports, so the boundary
+cannot rot silently.
 
 ## Key mechanisms
 
@@ -93,9 +95,9 @@ boundary cannot rot silently.
    see ADR-0002 and its amendment.
 5. **Handover.** `ctx.session.generate` with the original's fixed sections, plus a header carrying
    sender, cwd and git branch.
-6. **Configuration.** `inboundTrigger`, busy delivery, reply hint, scope id, ask timeout — all plugin
-   options, defaults taken from the original. `confirmSend` is dropped: it needs a human surface, and
-   this plugin deliberately has none.
+6. **Configuration.** `trigger`, `busyDelivery`, `replyHint`, `scope`, `askTimeoutMs` and
+   `rosterTtlMs` — all plugin options, defaults taken from the original. `confirmSend` is dropped: it
+   needs a human surface, and this plugin deliberately has none.
 
 ## Milestones
 
@@ -120,17 +122,18 @@ Each milestone ends at a gate that must be observed, not assumed.
 - **Isolation** — never touch the developer's live service, its database, or `service.json`; the
   harness owns its own state and cleans up.
 
-## Open questions to settle by measurement, not assumption
+## Questions settled by measurement
 
-1. `ctx.storage` across *processes* (verified across locations and restarts; the shared database
-   strongly implies it, but it is unmeasured) — and the exact API shape and value encoding.
-2. End-to-end cross-location delivery including the reply hop.
-3. Where `steer` actually lands when the recipient is mid-turn — the safe boundary in practice.
-4. Reliability of parked detection: which message records expose a running tool call.
-5. Reclamation of stale roster entries after a session or instance disappears.
-6. ~~Where a `send` to a peer that has gone away waits.~~ Settled: it does not wait. An in-process prompt
-   reaches a session another server process created (`docs/research/cross-process-prompt.md`), so the
-   only miss left is a session id that no longer exists — see ADR-0005.
+The questions this plan originally left open are settled by the research notes under `docs/research/`
+and the implementation:
+
+- `ctx.storage` across processes and its API shape, cross-location delivery and the reply hop —
+  `ask-reply-handshake.md`, `cross-process-prompt.md`, `opencode-2.2.5-stage-one.md`.
+- Where `steer` lands relative to a running turn — `opencode-v2-plugin-api.md` §6.3 and
+  `subagent-background-mode.md`.
+- Parked detection from the transcript — `parked-parent-signal.md` and ADR-0002's amendment.
+- Reclamation of stale roster entries — `src/peers/reclaim.ts` and `test/reclaim.test.ts`.
+- A `send` to a peer that has gone away does not wait — ADR-0005.
 
 ## Risks
 

@@ -25,7 +25,7 @@ import type { ToolSpec } from "./host/tools.ts"
 import type { Roster } from "./peers/roster.ts"
 import type { LocalAskWaits } from "./ask/handshake.ts"
 
-export const PEERS_TOOL_NAME = "peers"
+const PEERS_TOOL_NAME = "peers"
 
 const PEERS_TOOL_DESCRIPTION =
   `Find the other opencode sessions on this machine and check that this one is reachable. ` +

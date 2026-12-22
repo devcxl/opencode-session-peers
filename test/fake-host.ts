@@ -45,7 +45,6 @@ export interface FakeSession {
   /** Defaults to this host's location: sessions live where their instance does. */
   readonly directory?: string
   readonly parentID?: string
-  readonly model?: string
   /** The tool calls this session's transcript shows, oldest first. */
   readonly toolCalls?: readonly FakeToolCall[]
 }
@@ -207,7 +206,6 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
           projectID: "proj_fake",
           location: { directory: session.directory ?? location },
           ...(session.parentID === undefined ? {} : { parentID: session.parentID }),
-          ...(session.model === undefined ? {} : { model: { id: session.model, providerID: "fake" } }),
         }
       },
       prompt: async (input: {

@@ -22,7 +22,8 @@ import type { HarnessClient } from "../client.ts"
 import { explain, type Expectation, type SessionSummary } from "../report.ts"
 import { messageText } from "../sessions.ts"
 import { STUB_ANSWER_TEXT, STUB_REPLY_DIRECTIVE, askPrompt } from "./model-server.ts"
-import { type ToolCall, elapsedInCall, oneLine, promptForResult, waitForCall } from "./transcript.ts"
+import { type ToolCall, elapsedInCall, promptForResult, waitForCall } from "./transcript.ts"
+import { oneLine } from "../text.ts"
 
 /** The configuration the pass runs the ask chain under; the instance is booted with it. */
 export interface AskPlan {
@@ -105,7 +106,7 @@ async function driveUnansweredAsk(
     met: timedOut && text,
     expected: `the unanswered ask returns the timeout text naming the configured ${plan.timeoutMs} ms`,
     observed:
-      `${call.name} ${JSON.stringify(call.input)} — ${oneLine(call.text)} ` +
+      `${call.name} ${JSON.stringify(call.input)} — ${oneLine(call.text, 200)} ` +
       `[answered=${String(call.metadata["answered"])} code=${String(call.metadata["code"])}]`,
   })
 
@@ -179,7 +180,7 @@ async function driveAnsweredAsk(
     name: "ask-answered-returned",
     met: answered && returned,
     expected: `the answered ask returns ${sessionB.title}'s own words`,
-    observed: `${call.name} ${JSON.stringify(call.input)} — ${oneLine(call.text)} [answered=${String(answered)}${waited}]`,
+    observed: `${call.name} ${JSON.stringify(call.input)} — ${oneLine(call.text, 200)} [answered=${String(answered)}${waited}]`,
   })
 
   const reply = await waitForCall(client, sessionB.id, isPeersReply, PEER_CALL_WAIT_MS)
@@ -190,7 +191,7 @@ async function driveAnsweredAsk(
     observed:
       reply === undefined
         ? `no peers reply call appeared in ${sessionB.label}'s transcript within ${PEER_CALL_WAIT_MS} ms`
-        : `${sessionB.label} replied: ${oneLine(reply.text)}`,
+        : `${sessionB.label} replied: ${oneLine(reply.text, 200)}`,
   })
 }
 

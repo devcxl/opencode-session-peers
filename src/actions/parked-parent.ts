@@ -14,10 +14,6 @@ import { parentParking, type ParentParking } from "../domain/parked-parent.ts"
 import type { SessionID, ToolCallRecord } from "../domain/types.ts"
 import type { SessionLookup } from "../host/session.ts"
 
-export interface ParentProbe {
-  readonly parking: ParentParking
-}
-
 export interface ParentProbeInput {
   readonly sessions: SessionLookup
   /** The caller's parent, as the caller's own roster row declares it. */
@@ -28,11 +24,11 @@ export interface ParentProbeInput {
   readonly warn: (message: string) => void
 }
 
-export async function probeParent(input: ParentProbeInput): Promise<ParentProbe> {
+export async function probeParent(input: ParentProbeInput): Promise<ParentParking> {
   const { parentID, targetID } = input
   // Someone other than the caller's parent: there is no supervisor channel in
   // this call, and reading any transcript would be work with no decision in it.
-  if (parentID === undefined || parentID !== targetID) return { parking: "not-parent" }
+  if (parentID === undefined || parentID !== targetID) return "not-parent"
 
   let calls: readonly ToolCallRecord[] | undefined
   try {
@@ -40,8 +36,8 @@ export async function probeParent(input: ParentProbeInput): Promise<ParentProbe>
   } catch (error) {
     const detail = describeError(error)
     input.warn(`could not read ${parentID} before addressing it: ${detail}`)
-    return { parking: "unknown" }
+    return "unknown"
   }
 
-  return { parking: parentParking({ parentID, calls }) }
+  return parentParking({ parentID, calls })
 }

@@ -13,7 +13,7 @@ test("a reply already visible wins over a concurrent cancellation", async () => 
   const storage = fakePluginStorage(fakeStorage())
   const controller = new AbortController()
   await storage.replies.write("ask-1", {
-    askID: "ask-1", fromSessionID: B.id, fromTitle: B.title, text: "answer",
+    fromSessionID: B.id, fromTitle: B.title, text: "answer",
   })
   controller.abort()
   const result = await waitForReply({

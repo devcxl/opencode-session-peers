@@ -15,12 +15,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { HANDOVER_SECTIONS } from "../src/domain/handover.ts"
-import plugin from "../src/index.ts"
-import { fakeHost, type FakeHostOptions } from "./fake-host.ts"
-import { fakeStorage } from "./fake-storage.ts"
-
-const ALPHA = { id: "ses_aaaa1111", title: "Payments API" }
-const BETA = { id: "ses_bbbb2222", title: "Docs site" }
+import type { FakeHostOptions } from "./fake-host.ts"
+import { ALPHA, BETA, loaded, settle, twoLocations, unloadAll, type Instance } from "./support.ts"
 
 /**
  * The sender's directory is a real git repository, because the head commit is
@@ -95,55 +91,9 @@ function writer(options: FakeHostOptions = {}): FakeHostOptions {
   return { generate: SUMMARY, vcsBranch: { [REPO()]: "t7-handover" }, ...options }
 }
 
-/** Load the plugin into a fake host, as the host would, and keep the unload. */
-async function loaded(options: FakeHostOptions) {
-  const host = fakeHost(options)
-  const cleanup = await plugin.setup(host.context)
-  return {
-    host,
-    async unload() {
-      if (typeof cleanup === "function") await cleanup()
-    },
-  }
-}
-
-type Instance = Awaited<ReturnType<typeof loaded>>
-
-/** Let the plugin's subscription and the work it started run to a stop. */
-async function settle(): Promise<void> {
-  for (let turn = 0; turn < 3; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0))
-}
-
 /** Two locations on one machine, both published so each can address the other. */
 async function twoDirectories(options: { alpha?: FakeHostOptions; beta?: FakeHostOptions } = {}) {
-  const storage = fakeStorage()
-  const { alpha: alphaOptions, beta: betaOptions } = options
-  const alpha = await loaded({
-    location: REPO(),
-    caller: ALPHA.id,
-    storage,
-    sessions: [ALPHA],
-    ...writer(alphaOptions),
-    ...alphaOptions,
-  })
-  const beta = await loaded({
-    location: "/work/beta",
-    caller: BETA.id,
-    storage,
-    sessions: [BETA],
-    ...betaOptions,
-  })
-
-  beta.host.emit("session.created", { sessionID: BETA.id })
-  await settle()
-
-  await alpha.host.call("peers", { action: "list" })
-  await beta.host.call("peers", { action: "list" })
-  return { alpha, beta, storage }
-}
-
-async function unloadAll(...instances: Instance[]): Promise<void> {
-  for (const instance of instances) await instance.unload()
+  return twoLocations({ ...options, base: writer(), alphaLocation: REPO() })
 }
 
 /** What the sending host was asked to hand to the receiving session. */

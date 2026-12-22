@@ -25,7 +25,7 @@ import type { Roster } from "../peers/roster.ts"
 import { readAsks } from "../ask/handshake.ts"
 import { deliverTo, refusal } from "./delivery.ts"
 import { readMessage, readText } from "./input.ts"
-import { readRoster, type RosterView } from "./roster-view.ts"
+import { readRosterOrFailure } from "./roster-view.ts"
 
 /** Provenance for an answer that arrived after the asker stopped waiting. */
 const LATE_ANSWER_META = "Reply to your question, arriving after the wait for it had ended."
@@ -47,12 +47,9 @@ export async function replyAction(deps: ReplyDeps, call: ToolCall, input: unknow
   const to = readText(input, "to")
   const replyTo = readText(input, "replyTo")
 
-  let view: RosterView
-  try {
-    view = await readRoster(roster, call.sessionID)
-  } catch (error) {
-    return refusal(failure("E_NOT_CONNECTED", describeError(error)))
-  }
+  const read = await readRosterOrFailure(roster, call.sessionID)
+  if (!read.ok) return refusal(read.failure)
+  const view = read.view
 
   const now = Date.now()
   let choice: ReplyChoice
@@ -91,7 +88,6 @@ export async function replyAction(deps: ReplyDeps, call: ToolCall, input: unknow
     // the whole answer, whatever instance asked the question.
     try {
       await storage.replies.write(ask.askID, {
-        askID: ask.askID,
         fromSessionID: call.sessionID,
         fromTitle: view.self.title,
         text: body.text,

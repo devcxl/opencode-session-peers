@@ -15,7 +15,6 @@
  */
 
 import { describeError, failure } from "../domain/errors.ts"
-import { resolvePeer } from "../domain/addressing.ts"
 import { blockingAsk } from "../domain/policy.ts"
 import type { ActionResult, AskRecord } from "../domain/types.ts"
 import type { Config } from "../config.ts"
@@ -27,7 +26,7 @@ import { readAsks } from "../ask/handshake.ts"
 import { deliverTo, refusal } from "./delivery.ts"
 import { readMessage, readText } from "./input.ts"
 import { probeParent } from "./parked-parent.ts"
-import { readRoster, peerDetails, type RosterView } from "./roster-view.ts"
+import { peerDetails, readRosterOrFailure, resolveTarget } from "./roster-view.ts"
 
 export interface SendDeps {
   readonly config: Config
@@ -47,25 +46,13 @@ export async function sendAction(deps: SendDeps, call: ToolCall, input: unknown)
   if (!message.ok) return refusal(message.failure)
   const target = readText(input, "to")
 
-  let view: RosterView
-  try {
-    view = await readRoster(roster, call.sessionID)
-  } catch (error) {
-    return refusal(failure("E_NOT_CONNECTED", describeError(error)))
-  }
+  const read = await readRosterOrFailure(roster, call.sessionID)
+  if (!read.ok) return refusal(read.failure)
+  const view = read.view
 
-  const resolution = resolvePeer(target, view.peers, call.sessionID)
-  if (resolution.kind === "self") return refusal(failure("E_SELF_TARGET"))
-  if (resolution.kind === "not-found") return refusal(failure("E_TARGET_NOT_FOUND", target))
-  if (resolution.kind === "ambiguous") {
-    return refusal(failure("E_TARGET_AMBIGUOUS", target), {
-      candidates: resolution.candidates.map((peer) => peer.sessionID),
-    })
-  }
-
-  const peer = resolution.peer
-  // The same check catches a target that names the caller by title or prefix.
-  if (peer.sessionID === call.sessionID) return refusal(failure("E_SELF_TARGET"))
+  const resolved = resolveTarget(view, target, call.sessionID)
+  if (!resolved.ok) return resolved.result
+  const peer = resolved.peer
 
   // A session with an unanswered question of its own does not get to talk to
   // anyone else: the answer is what this turn owes, and a send to a third
@@ -98,13 +85,13 @@ export async function sendAction(deps: SendDeps, call: ToolCall, input: unknown)
   // A progress report to a parent that is inside a `subagent` call is admitted
   // now and read when that call returns — the one thing a child cannot see for
   // itself, and the honest answer to "did it arrive".
-  const probe = await probeParent({
+  const parking = await probeParent({
     sessions: deps.sessions,
     parentID: view.self.parentID,
     targetID: peer.sessionID,
     warn: deps.warn,
   })
-  const parked = probe.parking === "parked"
+  const parked = parking === "parked"
 
   return {
     text: parked
@@ -114,7 +101,7 @@ export async function sendAction(deps: SendDeps, call: ToolCall, input: unknown)
       delivered: true,
       outcome: "accepted",
       delivery: attempt.delivery,
-      ...(parked ? { parentProbe: probe.parking } : {}),
+      ...(parked ? { parentProbe: parking } : {}),
       ...peerDetails(peer, call.sessionID),
     },
   }

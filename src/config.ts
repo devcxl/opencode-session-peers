@@ -32,7 +32,7 @@ export const DEFAULT_CONFIG: Config = {
   rosterTtlMs: 90 * 1000,
 }
 
-export interface ConfigParse {
+interface ConfigParse {
   config: Config
   /** Why an option was ignored. Surface once, at load. */
   warnings: readonly string[]

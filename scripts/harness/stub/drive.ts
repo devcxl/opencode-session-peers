@@ -22,7 +22,8 @@ import type { Expectation, SessionSummary } from "../report.ts"
 import { requireModel, messageText } from "../sessions.ts"
 import { driveAskPass, STUB_ASK_PLAN, type AskPlan } from "./ask.ts"
 import { LIST_PROMPT, sendPrompt } from "./model-server.ts"
-import { oneLine, promptForResult } from "./transcript.ts"
+import { promptForResult } from "./transcript.ts"
+import { oneLine } from "../text.ts"
 
 /**
  * The token the harness sends. Fixed, so two runs of the pass produce the same
@@ -128,7 +129,7 @@ export async function driveStubPass(
     name: "peers-visible",
     met: false,
     expected,
-    observed: `${sessionA.label}'s roster view after ${attempts} ask(s) never named both sessions: ${oneLine(last)}`,
+    observed: `${sessionA.label}'s roster view after ${attempts} ask(s) never named both sessions: ${oneLine(last, 200)}`,
   })
   throw new Error(`${sessionA.label} never saw ${sessionB.label} on the roster`)
 }
@@ -156,7 +157,7 @@ async function sendAndCheckDelivery(
       name: "message-delivered",
       met: delivered,
       expected,
-      observed: `${call.name} ${JSON.stringify(call.input)} — ${delivered ? "" : "not delivered: "}${oneLine(call.text)}`,
+      observed: `${call.name} ${JSON.stringify(call.input)} — ${delivered ? "" : "not delivered: "}${oneLine(call.text, 200)}`,
     })
     return delivered
   } catch (error) {

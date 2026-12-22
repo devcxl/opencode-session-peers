@@ -4,7 +4,7 @@
  * The host has a version control surface, and it is used first: `vcs.get` is
  * the host's own answer for a directory, so the branch comes from what the
  * host shows the user rather than from a second opinion. What the host does
- * *not* expose, in the installed `@opencode/plugin` 2.0.16, is the head commit:
+ * *not* expose, in the plugin API typings, is the head commit:
  * `Vcs.Info` carries `{ provider?, branch: { current?, default? } }` and
  * nothing else, `vcs.base` returns a base ref for diffs, and there is no hook
  * or event carrying a revision (`docs/research/opencode-v2-plugin-api.md`

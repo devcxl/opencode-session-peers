@@ -19,10 +19,9 @@ import { pluginStorage, type PluginStorage } from "./storage.ts"
 import { toolRegistrar, type ToolRegistrar } from "./tools.ts"
 import { versionControl, type VersionControl } from "./vcs.ts"
 
-/** The location this plugin instance was loaded for: one directory, one project. */
+/** The location this plugin instance was loaded for: one directory. */
 export interface InstanceLocation {
   readonly directory: string
-  readonly projectID?: string
 }
 
 /** What the plugin may ask of the host it runs inside. */
@@ -49,10 +48,7 @@ export interface Host {
 export function createHost(context: Plugin.Context): Host {
   return {
     options: context.options,
-    location: {
-      directory: context.location.directory,
-      projectID: context.location.project?.id,
-    },
+    location: { directory: context.location.directory },
     sessions: sessionLookup(context.session),
     generation: sessionGeneration(context.session),
     versionControl: versionControl(context.vcs),
