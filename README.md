@@ -378,6 +378,9 @@ bun scripts/harness/cross-process.ts /path/to/existing/scratch  # two isolated s
 bun run harness --help
 ```
 
+The watchdog suites require Bun 1.4.4 or later (embedded SQLite 3.51.3+); older runtimes skip the
+SQLite-gated tests and cannot verify the safety ledger.
+
 `bun run harness` is the structural pass and needs no model and no credentials. `--stub` adds the
 driven pass: the harness starts a tiny OpenAI-compatible stub on loopback, installs it as the
 instance's model provider, and asserts that a message sent from the session in one scratch project
