@@ -1863,13 +1863,35 @@ export function createWatchApplication(options: WatchApplicationOptions): WatchA
     const waitOwnershipOnly =
       gate.stopReason === "wait-ownership-unverified" && missingBeforeGate === 0
     const authorized = missing.length === 0
+    // A child that left the parent's current scope, lost its one-hop link or
+    // has no fresh session facts is named in the missing evidence, but its
+    // current task/grant state is not included in the review view.
+    const visibleChild = (child: CascadeChildRead): boolean => {
+      if (parentScope === null) return false
+      if (
+        child.scope === null ||
+        child.scope.directory !== parentScope.directory ||
+        child.scope.peerScope !== parentScope.peerScope ||
+        child.child.link.parentTaskID !== parent.taskID ||
+        child.child.link.verifiedDirectory !== parentScope.directory ||
+        child.child.link.verifiedScope !== parentScope.peerScope
+      ) {
+        return false
+      }
+      if (child.session === null) return false
+      if (child.session.parentID !== parent.targetSessionID) return false
+      if (child.session.directory !== child.scope.directory) return false
+      return true
+    }
     const review = cascadeReviewFor(
       parent,
       input.mode,
       input.intent,
       input.deployment,
       options.activationID,
-      childReads.map((child) => recoveryChildView(child.child, child.facts, child.sourceGrantState)),
+      childReads
+        .filter(visibleChild)
+        .map((child) => recoveryChildView(child.child, child.facts, child.sourceGrantState)),
       sourceViews,
     )
     return {

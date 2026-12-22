@@ -795,4 +795,24 @@ describeService("delegated recovery service evidence", () => {
       rebind.close()
     }
   })
+
+  test("cascade review names a child whose one-hop link changed without exposing its state", async () => {
+    const clock = { value: 1_000 }
+    const seed = harness(cascadeSeedFn, clock, { evidence: evidence() })
+    try {
+      seed.facts.child = { parentID: "ses_other", directory: DIRECTORY }
+      const view = await seed.app.viewParentCascade({
+        callerSessionID: PARENT,
+        parentTaskID: seed.parent.taskID,
+        expectedParentVersion: seed.parent.version,
+        mode: "alert",
+        intent: "transfer-only",
+      })
+      expect(view.ok).toBe(true)
+      expect(view.missingEvidence).toContain("no fresh one-hop parent match")
+      expect(view.review?.children ?? []).toHaveLength(0)
+    } finally {
+      seed.close()
+    }
+  })
 })
