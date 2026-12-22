@@ -16,8 +16,8 @@ import {
   decodePromote,
   decodeRead,
   GUARDED_ADMISSION_RPC_ID,
-} from "../scripts/research/watchdog-64/guarded-admission-contract.ts"
-import { setupGuardedAdmission } from "../scripts/research/watchdog-64/guarded-admission-plugin.ts"
+} from "../scripts/research/watchdog/64/guarded-admission-contract.ts"
+import { setupGuardedAdmission } from "../scripts/research/watchdog/64/guarded-admission-plugin.ts"
 
 const SECRET = "HARNESS_W9_SECRET"
 

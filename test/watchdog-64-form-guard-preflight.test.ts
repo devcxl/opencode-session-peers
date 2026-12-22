@@ -7,8 +7,8 @@ import { describe, expect, test } from "bun:test"
 import {
   FORM_GUARD_ARTIFACT,
   FORM_GUARD_PREVIOUS,
-} from "../scripts/research/watchdog-64/form-guard-artifact.ts"
-import { formGuardPreflight } from "../scripts/research/watchdog-64/form-guard-preflight.ts"
+} from "../scripts/research/watchdog/64/form-guard-artifact.ts"
+import { formGuardPreflight } from "../scripts/research/watchdog/64/form-guard-preflight.ts"
 
 const hashes = {
   candidate: FORM_GUARD_ARTIFACT.sha256,

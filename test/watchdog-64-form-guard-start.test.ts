@@ -8,16 +8,16 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { InstanceLedger } from "../scripts/research/watchdog-64/cleanup.ts"
+import { InstanceLedger } from "../scripts/research/watchdog/64/cleanup.ts"
 import type { InstanceHandle } from "../scripts/harness/instance.ts"
-import { finalizeScratch } from "../scripts/research/watchdog-64/form-guard-report.ts"
+import { finalizeScratch } from "../scripts/research/watchdog/64/form-guard-report.ts"
 import {
   awaitFormGuardBoot,
   cleanupTrackedPhase,
   spawnFormGuardInstance,
   stopFormGuardInstance,
   type FormGuardStartDeps,
-} from "../scripts/research/watchdog-64/form-guard-start.ts"
+} from "../scripts/research/watchdog/64/form-guard-start.ts"
 
 const scratch: string[] = []
 afterEach(() => {

@@ -23,10 +23,10 @@ import {
   hashMatches,
   normalizeVersionOutput,
   versionIssue,
-} from "../scripts/research/watchdog-64/artifact.ts"
-import { Checks } from "../scripts/research/watchdog-64/checks.ts"
-import { InstanceLedger, stopOrThrow, type StopFacts } from "../scripts/research/watchdog-64/cleanup.ts"
-import { verifiedCoverage, type CoverageClaim } from "../scripts/research/watchdog-64/coverage.ts"
+} from "../scripts/research/watchdog/64/artifact.ts"
+import { Checks } from "../scripts/research/watchdog/64/checks.ts"
+import { InstanceLedger, stopOrThrow, type StopFacts } from "../scripts/research/watchdog/64/cleanup.ts"
+import { verifiedCoverage, type CoverageClaim } from "../scripts/research/watchdog/64/coverage.ts"
 import {
   KEEP_SCRATCH_ENV,
   PROBE_LOG_ENV,
@@ -34,11 +34,11 @@ import {
   probeEnvironment,
   scenariosFromValue,
   versionEnvironment,
-} from "../scripts/research/watchdog-64/environment.ts"
-import { movePayload } from "../scripts/research/watchdog-64/host-api.ts"
-import probePlugin from "../scripts/research/watchdog-64/probe-plugin/index.ts"
-import { parseProbeLog, parseProbeLogEntry } from "../scripts/research/watchdog-64/probe-log.ts"
-import { probeRpcUrl } from "../scripts/research/watchdog-64/rpc.ts"
+} from "../scripts/research/watchdog/64/environment.ts"
+import { movePayload } from "../scripts/research/watchdog/64/host-api.ts"
+import probePlugin from "../scripts/research/watchdog/64/probe-plugin/index.ts"
+import { parseProbeLog, parseProbeLogEntry } from "../scripts/research/watchdog/64/probe-log.ts"
+import { probeRpcUrl } from "../scripts/research/watchdog/64/rpc.ts"
 import {
   CONTRACT_VERSION,
   JOURNAL_COLUMNS,
@@ -55,7 +55,7 @@ import {
   projectSnapshot,
   projectStart,
   type JournalRowView,
-} from "../scripts/research/watchdog-64/probe-plugin/protocol.ts"
+} from "../scripts/research/watchdog/64/probe-plugin/protocol.ts"
 
 const SENTINEL = "WATCH64_TEST_SENTINEL_DO_NOT_LEAK"
 
@@ -894,7 +894,7 @@ describe("probe plugin read composition", () => {
 
 describe("probe plugin static boundary", () => {
   test("the in-host plugin never opens the DB and never prompts", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "probe-plugin", "index.ts"), "utf8")
+    const source = readFileSync(join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "probe-plugin", "index.ts"), "utf8")
     expect(source).not.toContain("bun:sqlite")
     expect(source).not.toContain("new Database")
     expect(source).not.toContain(".prompt(")
@@ -903,18 +903,18 @@ describe("probe plugin static boundary", () => {
 
   test("the harness only admits a non-resuming input in the journal group", () => {
     const core = readFileSync(
-      join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "scenarios-core.ts"),
+      join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "scenarios-core.ts"),
       "utf8",
     )
     const journal = readFileSync(
-      join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "scenarios-journal.ts"),
+      join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "scenarios-journal.ts"),
       "utf8",
     )
     expect(journal).toContain("resume: false")
     expect(core).not.toContain("resume: true")
     expect(journal).not.toContain("resume: true")
     const runner = readFileSync(
-      join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "run-probe.ts"),
+      join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "run-probe.ts"),
       "utf8",
     )
     expect(runner).toContain("WATCH64_PROBE_CONFIRM")
@@ -923,11 +923,11 @@ describe("probe plugin static boundary", () => {
 
   test("the core move scenario keeps its source placement and never admits a user prompt", () => {
     const core = readFileSync(
-      join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "scenarios-core.ts"),
+      join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "scenarios-core.ts"),
       "utf8",
     )
     const support = readFileSync(
-      join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "scenario-support.ts"),
+      join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "scenario-support.ts"),
       "utf8",
     )
     expect(core).not.toContain("removeDirectory")
@@ -940,7 +940,7 @@ describe("probe plugin static boundary", () => {
     expect(movePayload("/tmp/project-b")).toEqual({ directory: "/tmp/project-b" })
 
     const typed = readFileSync(
-      join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "scenarios-typed.ts"),
+      join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "scenarios-typed.ts"),
       "utf8",
     )
     expect(typed).not.toContain(".prompt(")

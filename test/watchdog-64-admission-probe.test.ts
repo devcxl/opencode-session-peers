@@ -13,7 +13,7 @@ import {
   observedAdmission,
   sameGrantSnapshot,
   type AdmissionFacts,
-} from "../scripts/research/watchdog-64/admission-facts.ts"
+} from "../scripts/research/watchdog/64/admission-facts.ts"
 
 function unsafeFacts(overrides: Partial<AdmissionFacts> = {}): AdmissionFacts {
   return {

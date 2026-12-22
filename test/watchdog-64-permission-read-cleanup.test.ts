@@ -5,7 +5,7 @@
 
 import { describe, expect, test } from "bun:test"
 
-import { decideLegacyScratchRemoval } from "../scripts/research/watchdog-64/permission-read-cleanup.ts"
+import { decideLegacyScratchRemoval } from "../scripts/research/watchdog/64/permission-read-cleanup.ts"
 
 const base = {
   hasScratch: true,

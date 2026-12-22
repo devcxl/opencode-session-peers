@@ -15,15 +15,15 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { PROBE_LOG_ENV } from "../scripts/research/watchdog-64/environment.ts"
-import { captureSnapshotSummaries } from "../scripts/research/watchdog-64/safe-facts.ts"
+import { PROBE_LOG_ENV } from "../scripts/research/watchdog/64/environment.ts"
+import { captureSnapshotSummaries } from "../scripts/research/watchdog/64/safe-facts.ts"
 import {
   captureChildInspection,
   captureWaitTask,
-} from "../scripts/research/watchdog-64/wait-facts.ts"
-import { sessionCreatePayload } from "../scripts/research/watchdog-64/host-api.ts"
-import { WATCH_RPC_ID } from "../scripts/research/watchdog-64/watch-plugin/protocol.ts"
-import { setupWatchProbe } from "../scripts/research/watchdog-64/watch-plugin/index.ts"
+} from "../scripts/research/watchdog/64/wait-facts.ts"
+import { sessionCreatePayload } from "../scripts/research/watchdog/64/host-api.ts"
+import { WATCH_RPC_ID } from "../scripts/research/watchdog/64/watch-plugin/protocol.ts"
+import { setupWatchProbe } from "../scripts/research/watchdog/64/watch-plugin/index.ts"
 import { fakeHost } from "./fake-host.ts"
 
 const PARENT = "ses_w3_parent"
@@ -555,7 +555,7 @@ describe("W3 actual-module child composition", () => {
   })
 
   test("the W3 runner refuses to start without confirmation", () => {
-    const runner = join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "run-child-probe.ts")
+    const runner = join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "run-child-probe.ts")
     const result = spawnSync(process.execPath, [runner], {
       encoding: "utf8",
       timeout: 15_000,

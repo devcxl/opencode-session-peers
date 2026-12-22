@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { scratchLayout } from "../scripts/harness/paths.ts"
-import { candidateLayout } from "../scripts/research/watchdog-61/candidate-layout.ts"
+import { candidateLayout } from "../scripts/research/watchdog/61/candidate-layout.ts"
 
 test("research channel changes only the expected scratch database filename", () => {
   const original = scratchLayout("/tmp/opencode/research-layout", "probe")

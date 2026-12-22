@@ -10,7 +10,7 @@ import {
   GUARDED_ADMISSION_PREVIOUS,
   hashMatches,
   versionIssue,
-} from "../scripts/research/watchdog-64/guarded-admission-artifact.ts"
+} from "../scripts/research/watchdog/64/guarded-admission-artifact.ts"
 import {
   GUARDED_ADMISSION_RPC_ID,
   type GuardCapability,
@@ -19,13 +19,13 @@ import {
   type GuardedHello,
   type GuardedPromote,
   type GuardedRead,
-} from "../scripts/research/watchdog-64/guarded-admission-contract.ts"
+} from "../scripts/research/watchdog/64/guarded-admission-contract.ts"
 import {
   classifyGuardedAdmission,
   confirmedGuardedAdmissions,
   type GuardedDbFacts,
   type W9ExperimentFacts,
-} from "../scripts/research/watchdog-64/guarded-admission-verdict.ts"
+} from "../scripts/research/watchdog/64/guarded-admission-verdict.ts"
 
 const CAPABILITY: GuardCapability = {
   version: 1,

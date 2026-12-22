@@ -11,25 +11,25 @@ import {
   FORM_GUARD_SOURCE_SNAPSHOTS,
   artifactPinIssue,
   candidateArtifactIssue,
-} from "../scripts/research/watchdog-64/form-guard-artifact.ts"
-import type { FormGuardDbFacts } from "../scripts/research/watchdog-64/form-guard-db.ts"
+} from "../scripts/research/watchdog/64/form-guard-artifact.ts"
+import type { FormGuardDbFacts } from "../scripts/research/watchdog/64/form-guard-db.ts"
 import {
   classifyFormGuard,
   confirmedFormGuardAdmissions,
   type W10ExperimentFacts,
-} from "../scripts/research/watchdog-64/form-guard-verdict.ts"
+} from "../scripts/research/watchdog/64/form-guard-verdict.ts"
 import {
   formGuardScaffoldStatus,
   FORM_GUARD_DRIVER_READY,
   FORM_GUARD_PLANNED_STEPS,
-} from "../scripts/research/watchdog-64/form-guard-runner.ts"
-import { runFormGuardProbe } from "../scripts/research/watchdog-64/form-guard-driver.ts"
+} from "../scripts/research/watchdog/64/form-guard-runner.ts"
+import { runFormGuardProbe } from "../scripts/research/watchdog/64/form-guard-driver.ts"
 import type {
   FormGuardAdmit,
   FormGuardCapability,
   FormGuardPromote,
   FormGuardRead,
-} from "../scripts/research/watchdog-64/form-guard-contract.ts"
+} from "../scripts/research/watchdog/64/form-guard-contract.ts"
 
 const CAPABILITY: FormGuardCapability = {
   version: 2,

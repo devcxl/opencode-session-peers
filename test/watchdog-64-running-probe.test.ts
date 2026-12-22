@@ -6,15 +6,15 @@
 
 import { describe, expect, test } from "bun:test"
 
-import { Checks } from "../scripts/research/watchdog-64/checks.ts"
-import { verifiedCoverage, type CoverageClaim } from "../scripts/research/watchdog-64/coverage.ts"
+import { Checks } from "../scripts/research/watchdog/64/checks.ts"
+import { verifiedCoverage, type CoverageClaim } from "../scripts/research/watchdog/64/coverage.ts"
 import {
   attemptClosure,
   evaluateResumeAttempt,
   stopStubHandle,
   type ResumeAttemptFact,
   type ResumeFacts,
-} from "../scripts/research/watchdog-64/running-facts.ts"
+} from "../scripts/research/watchdog/64/running-facts.ts"
 import { isCorrectionAttemptOpen } from "../src/domain/watch.ts"
 
 const RESUME_CLAIM: CoverageClaim = {

@@ -12,17 +12,17 @@ import {
   decodePermissionSnapshot,
   decodeStreamFailure,
   type SafeSnapshot,
-} from "../scripts/research/watchdog-64/permission-read-contract.ts"
+} from "../scripts/research/watchdog/64/permission-read-contract.ts"
 import {
   foldPermissionEvents,
   initialVerdict,
   mayClaimClear,
   readyForEmptyJournalExperiment,
-} from "../scripts/research/watchdog-64/permission-read-facts.ts"
+} from "../scripts/research/watchdog/64/permission-read-facts.ts"
 import {
   PERMISSION_READ_RPC_ID,
   setupPermissionRead,
-} from "../scripts/research/watchdog-64/permission-read-plugin.ts"
+} from "../scripts/research/watchdog/64/permission-read-plugin.ts"
 
 const KEY_A = "a".repeat(32)
 const KEY_B = "b".repeat(32)

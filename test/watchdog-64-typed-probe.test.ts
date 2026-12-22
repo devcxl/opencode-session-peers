@@ -12,9 +12,9 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { WATCH64_ARTIFACT } from "../scripts/research/watchdog-64/artifact.ts"
-import { PROBE_LOG_ENV } from "../scripts/research/watchdog-64/environment.ts"
-import probePlugin from "../scripts/research/watchdog-64/probe-plugin/index.ts"
+import { WATCH64_ARTIFACT } from "../scripts/research/watchdog/64/artifact.ts"
+import { PROBE_LOG_ENV } from "../scripts/research/watchdog/64/environment.ts"
+import probePlugin from "../scripts/research/watchdog/64/probe-plugin/index.ts"
 
 const REQUESTED = "ses_watchdog64_typed"
 const OBSERVED = "/tmp/opencode/typed-observed-real"

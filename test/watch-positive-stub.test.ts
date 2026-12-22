@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 
-import { plan, BEGIN_MARKER, DUPLICATE_MARKER, WRONG_CALLER_MARKER, STUB_DONE_TEXT } from "../scripts/research/watchdog-61/positive-stub.ts"
+import { plan, BEGIN_MARKER, DUPLICATE_MARKER, WRONG_CALLER_MARKER, STUB_DONE_TEXT } from "../scripts/research/watchdog/61/positive-stub.ts"
 
 const correction = [
   "[session-peers correction]",

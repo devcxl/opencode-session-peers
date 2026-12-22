@@ -22,8 +22,8 @@ import {
   directiveFields,
   parseCorrectionCall,
   scenarioFromValue,
-} from "../scripts/research/watchdog-63/protocol.ts"
-import { planWatch63, shouldLatch } from "../scripts/research/watchdog-63/stub.ts"
+} from "../scripts/research/watchdog/63/protocol.ts"
+import { planWatch63, shouldLatch } from "../scripts/research/watchdog/63/stub.ts"
 
 const CORRECTION_PROMPT = [
   "[session-peers correction]",

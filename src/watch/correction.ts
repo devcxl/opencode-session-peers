@@ -21,7 +21,7 @@ import {
   type WatchTaskRecord,
 } from "../domain/watch.ts"
 
-/** Exact repaired-host protocol evidence: docs/research/watchdog-61-protocol-plan.md. */
+/** Exact repaired-host protocol evidence: docs/research/watchdog/61-protocol-plan.md. */
 const VERIFIED_APP_TUPLES: readonly string[] = ["2.3.0-watchdog-location.1/linux/x64"]
 
 /** Local filesystem allowlist; unknown or network filesystems stay closed. */

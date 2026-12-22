@@ -8,7 +8,7 @@ import {
   classifyEvidenceRace,
   securityGapFor,
   shouldPausePermissionRound,
-} from "../scripts/research/watchdog-64/evidence-race-facts.ts"
+} from "../scripts/research/watchdog/64/evidence-race-facts.ts"
 
 describe("the permission-read barrier", () => {
   test("pauses only on the armed session's second empty read", () => {

@@ -25,7 +25,7 @@ dependencies. Messaging is developed and measured against opencode 2.0.29; the w
 runtime was additionally measured on opencode 2.3.0 with embedded SQLite 3.53.4.
 Stock 2.3.0 failed lifecycle provenance verification; only the separately built
 `2.3.0-watchdog-location.1/linux/x64` passed the automatic-correction protocol.
-See [the exact source, artifact and evidence](docs/research/watchdog-61-protocol-plan.md).
+See [the exact source, artifact and evidence](docs/research/watchdog/61-protocol-plan.md).
 `docs/research/README.md` records the pinned versions and the host drift behind
 each measurement.
 

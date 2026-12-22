@@ -13,7 +13,7 @@ import {
   GuardedDbError,
   inspectGuardedDb,
   parseSafeCount,
-} from "../scripts/research/watchdog-64/guarded-admission-db.ts"
+} from "../scripts/research/watchdog/64/guarded-admission-db.ts"
 
 const scratch: string[] = []
 afterEach(() => {

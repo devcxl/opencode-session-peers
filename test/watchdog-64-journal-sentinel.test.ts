@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 
-import { openJournalSentinel } from "../scripts/research/watchdog-64/sentinel.ts"
+import { openJournalSentinel } from "../scripts/research/watchdog/64/sentinel.ts"
 
 test("the read-only journal sentinel initializes its SQLite pragmas without changing the database", () => {
   const root = mkdtempSync("/tmp/opencode/watch64-sentinel-")

@@ -16,8 +16,8 @@ import {
   decodeRead,
   FORM_GUARD_RPC_ID,
   type FormGuardCapability,
-} from "../scripts/research/watchdog-64/form-guard-contract.ts"
-import { setupFormGuard } from "../scripts/research/watchdog-64/form-guard-plugin.ts"
+} from "../scripts/research/watchdog/64/form-guard-contract.ts"
+import { setupFormGuard } from "../scripts/research/watchdog/64/form-guard-plugin.ts"
 
 const SECRET = "HARNESS_W10_SECRET"
 

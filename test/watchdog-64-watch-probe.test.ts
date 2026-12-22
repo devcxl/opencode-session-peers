@@ -15,14 +15,14 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { PROBE_LOG_ENV } from "../scripts/research/watchdog-64/environment.ts"
+import { PROBE_LOG_ENV } from "../scripts/research/watchdog/64/environment.ts"
 import {
   captureRecoveryFacts,
   captureSnapshotSummaries,
   snapshotMismatchSuspected,
-} from "../scripts/research/watchdog-64/safe-facts.ts"
-import { W1_CANDIDATE_TUPLE, WATCH_RPC_ID } from "../scripts/research/watchdog-64/watch-plugin/protocol.ts"
-import { setupWatchProbe } from "../scripts/research/watchdog-64/watch-plugin/index.ts"
+} from "../scripts/research/watchdog/64/safe-facts.ts"
+import { W1_CANDIDATE_TUPLE, WATCH_RPC_ID } from "../scripts/research/watchdog/64/watch-plugin/protocol.ts"
+import { setupWatchProbe } from "../scripts/research/watchdog/64/watch-plugin/index.ts"
 import { fakeHost } from "./fake-host.ts"
 
 const INITIATOR = "ses_watch64_watch_initiator"
@@ -594,7 +594,7 @@ describe("W1 actual host + actual modules composition", () => {
   })
 
   test("the runner captures prepare facts before the challenge", () => {
-    const runner = join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "run-watch-probe.ts")
+    const runner = join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "run-watch-probe.ts")
     const text = readFileSync(runner, "utf8")
     const capture = text.indexOf("const prepareFacts = captureRecoveryFacts")
     const challenge = text.indexOf('const challenge = string(prepared["challenge"]')
@@ -644,7 +644,7 @@ describe("W1 actual host + actual modules composition", () => {
   })
 
   test("the runner refuses to start without confirmation", () => {
-    const runner = join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "run-watch-probe.ts")
+    const runner = join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "run-watch-probe.ts")
     const result = spawnSync(process.execPath, [runner], {
       encoding: "utf8",
       timeout: 15_000,

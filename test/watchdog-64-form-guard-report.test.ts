@@ -13,7 +13,7 @@ import {
   finalizeScratch,
   reportWriteFailure,
   writeReportExclusive,
-} from "../scripts/research/watchdog-64/form-guard-report.ts"
+} from "../scripts/research/watchdog/64/form-guard-report.ts"
 
 const scratch: string[] = []
 afterEach(() => {

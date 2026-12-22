@@ -9,8 +9,8 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { GuardedDbError } from "../scripts/research/watchdog-64/guarded-admission-db.ts"
-import { inspectFormGuardDb } from "../scripts/research/watchdog-64/form-guard-db.ts"
+import { GuardedDbError } from "../scripts/research/watchdog/64/guarded-admission-db.ts"
+import { inspectFormGuardDb } from "../scripts/research/watchdog/64/form-guard-db.ts"
 
 const scratch: string[] = []
 afterEach(() => {

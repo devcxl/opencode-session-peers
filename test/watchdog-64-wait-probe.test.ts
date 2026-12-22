@@ -15,8 +15,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { Checks } from "../scripts/research/watchdog-64/checks.ts"
-import { PROBE_LOG_ENV } from "../scripts/research/watchdog-64/environment.ts"
+import { Checks } from "../scripts/research/watchdog/64/checks.ts"
+import { PROBE_LOG_ENV } from "../scripts/research/watchdog/64/environment.ts"
 import {
   createHostApi,
   formCollectionPath,
@@ -32,16 +32,16 @@ import {
   permissionReplyPayload,
   sessionPermissionsPath,
   sessionPermissionsPayload,
-} from "../scripts/research/watchdog-64/host-api.ts"
-import { captureRecoveryFacts, captureSnapshotSummaries } from "../scripts/research/watchdog-64/safe-facts.ts"
+} from "../scripts/research/watchdog/64/host-api.ts"
+import { captureRecoveryFacts, captureSnapshotSummaries } from "../scripts/research/watchdog/64/safe-facts.ts"
 import {
   captureInspection,
   containsAnyNonce,
   recoveryAttemptDecision,
   redactNonces,
-} from "../scripts/research/watchdog-64/wait-facts.ts"
-import { WATCH_RPC_ID } from "../scripts/research/watchdog-64/watch-plugin/protocol.ts"
-import { setupWatchProbe } from "../scripts/research/watchdog-64/watch-plugin/index.ts"
+} from "../scripts/research/watchdog/64/wait-facts.ts"
+import { WATCH_RPC_ID } from "../scripts/research/watchdog/64/watch-plugin/protocol.ts"
+import { setupWatchProbe } from "../scripts/research/watchdog/64/watch-plugin/index.ts"
 import { fakeHost } from "./fake-host.ts"
 
 const INITIATOR = "ses_watch64_wait_initiator"
@@ -226,7 +226,7 @@ describe("W2 public host payloads", () => {
     expect(recoveryAttemptDecision({ ok: false, stale: true, attempt: 1, maxAttempts: 2 })).toBe("failed")
     expect(recoveryAttemptDecision({ ok: false, stale: false, attempt: 0, maxAttempts: 2 })).toBe("failed")
     const runner = readFileSync(
-      join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "run-wait-probe.ts"),
+      join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "run-wait-probe.ts"),
       "utf8",
     )
     expect(runner).not.toContain(".staleRetry")
@@ -453,7 +453,7 @@ describe("W2 actual-module composition", () => {
   })
 
   test("the W2 runner refuses to start without confirmation", () => {
-    const runner = join(import.meta.dir, "..", "scripts", "research", "watchdog-64", "run-wait-probe.ts")
+    const runner = join(import.meta.dir, "..", "scripts", "research", "watchdog", "64", "run-wait-probe.ts")
     const result = spawnSync(process.execPath, [runner], {
       encoding: "utf8",
       timeout: 15_000,

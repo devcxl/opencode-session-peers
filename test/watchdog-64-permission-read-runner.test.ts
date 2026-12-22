@@ -14,18 +14,18 @@ import {
   FROZEN_LIFECYCLE_SHA256,
   permissionHashMatches,
   permissionVersionIssue,
-} from "../scripts/research/watchdog-64/permission-read-artifact.ts"
+} from "../scripts/research/watchdog/64/permission-read-artifact.ts"
 import {
   decodePermissionEvent,
   decodePermissionSnapshot,
   type SafeEvent,
   type SafeSnapshot,
-} from "../scripts/research/watchdog-64/permission-read-contract.ts"
-import { initialVerdict } from "../scripts/research/watchdog-64/permission-read-facts.ts"
+} from "../scripts/research/watchdog/64/permission-read-contract.ts"
+import { initialVerdict } from "../scripts/research/watchdog/64/permission-read-facts.ts"
 import {
   classifyPermissionReadExperiment,
   type W8ExperimentFacts,
-} from "../scripts/research/watchdog-64/permission-read-verdict.ts"
+} from "../scripts/research/watchdog/64/permission-read-verdict.ts"
 
 const KEY = "c".repeat(32)
 const OTHER_KEY = "d".repeat(32)
