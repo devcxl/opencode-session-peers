@@ -35,32 +35,6 @@ export const STUB_REPLY_DIRECTIVE = "HARNESS_STUB_REPLY"
 /** Marks a prompt whose turn must ask `peers` for the roster instead. */
 export const STUB_LIST_DIRECTIVE = "HARNESS_STUB_LIST"
 
-/**
- * Marks a prompt whose model response stays open until the probe releases it.
- * The turn is genuinely in flight at the host while the stub waits; this is a
- * scripted delay, not a fake host call.
- */
-export const STUB_HOLD_DIRECTIVE = "HARNESS_STUB_HOLD"
-
-/**
- * Marks a prompt whose turn must call the host tool named on the directive.
- * The arguments follow as one base64url-encoded JSON object, so a directive
- * line stays a sequence of whitespace-free words like the older markers:
- * `HARNESS_STUB_TOOL name=question args=<base64url>`. The probe can therefore
- * drive a real tool that asks for permission (or a real `peers` watch report)
- * without the stub knowing anything about the probe's intent.
- */
-export const STUB_TOOL_DIRECTIVE = "HARNESS_STUB_TOOL"
-
-/** The text a released hold answers with. */
-export const STUB_HELD_TEXT = "HARNESS_STUB_HELD"
-
-/** The fixed text after a correction turn's progress report. */
-export const STUB_CORRECTION_TEXT = "HARNESS_STUB_CORRECTION_DONE"
-
-/** Marker inside the correction turn's progress summary, so the next round is final. */
-export const STUB_CORRECTION_PROGRESS = "HARNESS_STUB_CORRECTION_PROGRESS"
-
 /** The answer the peer's reply carries; the asker's result must show it. */
 export const STUB_ANSWER_TEXT = "HARNESS_OFFLINE_ANSWER_OK"
 
@@ -75,64 +49,16 @@ export interface StubHandle {
   url: string
   /** Every request path the stub was asked for, in order; the tests assert on it. */
   requests: readonly string[]
-  /** Responses currently parked by a hold; zero when none is in flight. */
-  held(): number
-  /** Resolves once at least one response is held, or rejects after `timeoutMs`. */
-  waitForHeld(timeoutMs?: number): Promise<number>
-  /** Release every response parked right now; idempotent and never a no-op error. */
-  release(): number
-  /** Make correction-prompt receipt responses hold before they are answered. */
-  setHoldCorrections(enabled: boolean): void
   stop(): Promise<void>
-}
-
-/** One parked response, resolved by an explicit release or by `stop()`. */
-interface Hold {
-  readonly release: () => void
 }
 
 export async function startStubModel(): Promise<StubHandle> {
   const hostname = "127.0.0.1"
   const requests: string[] = []
-  const holds = new Set<Hold>()
-  let holdCorrections = false
-  let closed = false
-  const releaseAll = (): number => {
-    const released = holds.size
-    for (const hold of [...holds]) hold.release()
-    holds.clear()
-    return released
-  }
 
   const server = createServer((request, response) => {
     requests.push(`${request.method ?? "?"} ${request.url ?? "?"}`)
-    handle(request, response, {
-      plan: (body) => planReply(body, { holdCorrections }),
-      release: releaseAll,
-      setHoldCorrections: (enabled) => {
-        holdCorrections = enabled
-      },
-      hold: () => {
-        let done!: () => void
-        const promise = new Promise<void>((resolve) => {
-          done = resolve
-        })
-        const hold: Hold = {
-          release: () => {
-            holds.delete(hold)
-            done()
-          },
-        }
-        holds.add(hold)
-        if (closed) hold.release()
-        return {
-          promise,
-          cancel: () => {
-            holds.delete(hold)
-          },
-        }
-      },
-    }).catch((error: unknown) => {
+    handle(request, response).catch((error: unknown) => {
       // A stub that cannot answer is a failed turn, not a hang: drop the
       // connection so the host reports the turn as an error.
       response.destroy(error instanceof Error ? error : undefined)
@@ -152,22 +78,7 @@ export async function startStubModel(): Promise<StubHandle> {
     port: address.port,
     url: `http://${hostname}:${address.port}`,
     requests,
-    held: () => holds.size,
-    async waitForHeld(timeoutMs = 10_000) {
-      const deadline = Date.now() + timeoutMs
-      for (;;) {
-        if (holds.size > 0) return holds.size
-        if (Date.now() >= deadline) throw new Error(`no held response appeared within ${timeoutMs} ms`)
-        await sleep(20)
-      }
-    },
-    release: releaseAll,
-    setHoldCorrections(enabled) {
-      holdCorrections = enabled
-    },
     async stop() {
-      closed = true
-      releaseAll()
       await new Promise<void>((resolve) => {
         server.close(() => resolve())
         // The host may be holding an idle keep-alive connection; closing the
@@ -178,51 +89,8 @@ export async function startStubModel(): Promise<StubHandle> {
   }
 }
 
-async function sleep(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-interface StubRuntime {
-  plan(body: ChatRequest): Reply
-  /** Park the current response until an explicit release; `stop()` releases it too. */
-  hold(): { readonly promise: Promise<void>; readonly cancel: () => void }
-  release(): number
-  setHoldCorrections(enabled: boolean): void
-}
-
-async function handle(
-  request: IncomingMessage,
-  response: ServerResponse,
-  runtime: StubRuntime,
-): Promise<void> {
-  const path = request.url ?? ""
-  if (request.method === "POST" && path.endsWith("/release")) {
-    const released = runtime.release()
-    response.writeHead(200, { "content-type": "application/json" })
-    response.end(JSON.stringify({ released }))
-    return
-  }
-
-  if (request.method === "POST" && path.endsWith("/control")) {
-    let control: Record<string, unknown>
-    try {
-      const parsed = JSON.parse(await readBody(request)) as unknown
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object")
-      control = parsed as Record<string, unknown>
-    } catch (error) {
-      response.writeHead(400, { "content-type": "application/json" })
-      response.end(JSON.stringify({ error: { message: `unreadable control body: ${String(error)}` } }))
-      return
-    }
-    if (typeof control["holdCorrections"] === "boolean") {
-      runtime.setHoldCorrections(control["holdCorrections"])
-    }
-    response.writeHead(200, { "content-type": "application/json" })
-    response.end(JSON.stringify({ holdCorrections: control["holdCorrections"] === true }))
-    return
-  }
-
-  if (request.method !== "POST" || !path.endsWith("/chat/completions")) {
+async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  if (request.method !== "POST" || !(request.url ?? "").endsWith("/chat/completions")) {
     response.writeHead(404, { "content-type": "application/json" })
     response.end(JSON.stringify({ error: { message: "the stub only answers POST */chat/completions" } }))
     return
@@ -237,38 +105,24 @@ async function handle(
     return
   }
 
-  let reply = runtime.plan(body)
-  if (reply.kind === "hold") {
-    const parked = runtime.hold()
-    try {
-      await parked.promise
-    } finally {
-      parked.cancel()
-    }
-    reply = reply.reply
-  }
-  if (response.destroyed || response.writableEnded) return
-  const plain = reply as PlainReply
-
+  const reply = planReply(body)
   if (body.stream === true) {
     response.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-cache",
       connection: "keep-alive",
     })
-    response.end(streamedReply(plain, body.model ?? "harness-stub"))
+    response.end(streamedReply(reply, body.model ?? "harness-stub"))
     return
   }
 
   response.writeHead(200, { "content-type": "application/json" })
-  response.end(JSON.stringify(jsonReply(plain, body.model ?? "harness-stub")))
+  response.end(JSON.stringify(jsonReply(reply, body.model ?? "harness-stub")))
 }
 
-type PlainReply =
+type Reply =
   | { kind: "text"; text: string }
   | { kind: "tool-call"; name: string; arguments: string }
-
-type Reply = PlainReply | { kind: "hold"; reply: PlainReply }
 
 interface ChatRequest {
   model?: string
@@ -281,169 +135,24 @@ interface ChatMessage {
   content?: unknown
 }
 
-/** Extra, probe-controlled script choices. They never change an existing directive. */
-export interface PlanOptions {
-  /** Hold a correction prompt's receipt response until the probe releases it. */
-  readonly holdCorrections?: boolean
-}
-
 /**
  * The script. Deterministic by construction: it reads the directive from the
  * messages and whether a tool result is already in the conversation, and
  * nothing else.
  */
-export function planReply(body: ChatRequest, options: PlanOptions = {}): Reply {
+export function planReply(body: ChatRequest): Reply {
   const messages = body.messages ?? []
   const lastUser = lastIndexOf(messages, (message) => message.role === "user")
-  const lastUserText = lastUser < messages.length ? contentOf(messages[lastUser]!) : ""
+  const directive = messages.slice(lastUser).map(directiveOf).find((value) => value !== undefined)
   // The tool result for the last user turn is what makes the next call final,
   // so the stub answers one tool call per turn and cannot loop on itself.
-  const afterLastUser = messages.slice(lastUser)
-  const toolResults = afterLastUser.filter((message) => message.role === "tool")
-  const calledInTurn = toolResults.length > 0
+  const calledInTurn = messages
+    .slice(lastUser)
+    .some((message) => message.role === "tool")
 
-  // A hold is an explicit probe instruction written into the prompt. The
-  // response is parked, not ended: the host turn is genuinely in flight.
-  if (lastUserText.includes(STUB_HOLD_DIRECTIVE)) {
-    if (!calledInTurn) return { kind: "hold", reply: { kind: "text", text: STUB_HELD_TEXT } }
-    return { kind: "text", text: STUB_SENT_TEXT }
-  }
-
-  // A tool directive names a host tool and carries its arguments as base64url
-  // JSON. It is how the probe drives a real `question`/`shell` permission or a
-  // real `peers` watch report without teaching the stub a probe-specific name.
-  const tool = toolDirectiveOf(lastUserText)
-  if (tool !== undefined) {
-    if (!calledInTurn) return { kind: "tool-call", name: tool.name, arguments: tool.arguments }
-    return { kind: "text", text: STUB_SENT_TEXT }
-  }
-
-  // A correction prompt is generated by the watchdog, not the harness. Its own
-  // concrete receipt JSON is the only input to the scripted receipt; the next
-  // round reports a real progress result after a genuine continue permit.
-  const correction = correctionPromptOf(lastUserText)
-  if (correction !== undefined) {
-    const reply = correctionReply(correction, toolResults.map(contentOf))
-    if (
-      options.holdCorrections === true &&
-      reply.kind === "tool-call" &&
-      isReceiptArguments(reply.arguments)
-    ) {
-      return { kind: "hold", reply }
-    }
-    return reply
-  }
-
-  const directive = afterLastUser.map(directiveOf).find((value) => value !== undefined)
   if (directive !== undefined && !calledInTurn) return toolCallFor(directive)
   if (directive !== undefined) return { kind: "text", text: STUB_SENT_TEXT }
   return { kind: "text", text: STUB_IDLE_TEXT }
-}
-
-interface ToolDirective {
-  readonly name: string
-  readonly arguments: string
-}
-
-/** `HARNESS_STUB_TOOL name=<tool> args=<base64url JSON>`; invalid forms are idle. */
-function toolDirectiveOf(text: string): ToolDirective | undefined {
-  const start = text.indexOf(STUB_TOOL_DIRECTIVE)
-  if (start === -1) return undefined
-  const rest = text.slice(start + STUB_TOOL_DIRECTIVE.length)
-  const name = /(?:^|\s)name=(\S+)/.exec(rest)?.[1]
-  const encoded = /(?:^|\s)args=(\S+)/.exec(rest)?.[1]
-  if (name === undefined || encoded === undefined) return undefined
-  try {
-    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as unknown
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined
-    return { name, arguments: JSON.stringify(parsed) }
-  } catch {
-    return undefined
-  }
-}
-
-interface CorrectionPrompt {
-  readonly taskID: string
-  readonly attemptID: string
-  readonly correlation: string
-  readonly stateVersion: number
-}
-
-/** The correction prompt's own concrete receipt call, or undefined for any other turn. */
-function correctionPromptOf(text: string): CorrectionPrompt | undefined {
-  if (!text.includes("[session-peers correction]")) return undefined
-  const parsed = /peers\((\{.*\})\)/.exec(text)?.[1]
-  if (parsed === undefined) return undefined
-  try {
-    const call = JSON.parse(parsed) as { watch?: { taskID?: unknown; attemptID?: unknown; correlation?: unknown } }
-    const version = Number(/task state version after reservation: (\d+)/.exec(text)?.[1])
-    if (
-      typeof call.watch?.taskID !== "string" ||
-      typeof call.watch.attemptID !== "string" ||
-      typeof call.watch.correlation !== "string" ||
-      !Number.isSafeInteger(version)
-    ) {
-      return undefined
-    }
-    return {
-      taskID: call.watch.taskID,
-      attemptID: call.watch.attemptID,
-      correlation: call.watch.correlation,
-      stateVersion: version,
-    }
-  } catch {
-    return undefined
-  }
-}
-
-function correctionReply(correction: CorrectionPrompt, toolTexts: readonly string[]): Reply {
-  const toolText = toolTexts.join("\n")
-  if (toolTexts.length === 0) {
-    return {
-      kind: "tool-call",
-      name: "peers",
-      arguments: JSON.stringify({
-        action: "watch",
-        watch: {
-          operation: "receipt",
-          taskID: correction.taskID,
-          attemptID: correction.attemptID,
-          correlation: correction.correlation,
-        },
-      }),
-    }
-  }
-  if (toolTexts.length >= 2) return { kind: "text", text: STUB_CORRECTION_TEXT }
-  if (toolText.includes("One continue permit")) {
-    return {
-      kind: "tool-call",
-      name: "peers",
-      arguments: JSON.stringify({
-        action: "watch",
-        watch: {
-          operation: "report",
-          taskID: correction.taskID,
-          expectedVersion: correction.stateVersion,
-          reportId: `harness-stub-progress-${correction.attemptID}`,
-          kind: "progress",
-          evidence: {
-            summary: `${STUB_CORRECTION_PROGRESS}: the target completed the smallest next step`,
-            reference: `harness-stub-result-${correction.attemptID}`,
-          },
-        },
-      }),
-    }
-  }
-  return { kind: "text", text: STUB_CORRECTION_TEXT }
-}
-
-function isReceiptArguments(argumentsText: string): boolean {
-  try {
-    const parsed = JSON.parse(argumentsText) as { watch?: { operation?: unknown } }
-    return parsed.watch?.operation === "receipt"
-  } catch {
-    return false
-  }
 }
 
 function toolCallFor(directive: Directive): Reply {
@@ -544,7 +253,7 @@ function contentText(content: unknown): string {
     .join("")
 }
 
-function jsonReply(reply: PlainReply, model: string): unknown {
+function jsonReply(reply: Reply, model: string): unknown {
   return {
     id: "chatcmpl-harness-stub",
     object: "chat.completion",
@@ -555,7 +264,7 @@ function jsonReply(reply: PlainReply, model: string): unknown {
   }
 }
 
-function messageOf(reply: PlainReply): unknown {
+function messageOf(reply: Reply): unknown {
   if (reply.kind === "text") return { role: "assistant", content: reply.text }
   return {
     role: "assistant",
@@ -566,12 +275,12 @@ function messageOf(reply: PlainReply): unknown {
   }
 }
 
-function finishOf(reply: PlainReply): string {
+function finishOf(reply: Reply): string {
   return reply.kind === "text" ? "stop" : "tool_calls"
 }
 
 /** The same answer as an SSE stream, which is how a chat client asks by default. */
-function streamedReply(reply: PlainReply, model: string): string {
+function streamedReply(reply: Reply, model: string): string {
   const chunk = (delta: unknown, finish: string | null): string =>
     `data: ${JSON.stringify({
       id: "chatcmpl-harness-stub",

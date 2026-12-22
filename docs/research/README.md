@@ -18,9 +18,6 @@ before relying on it.
 | `parked-parent-signal.md` | A running `subagent` call names no child (input and progress metadata both empty) — the parking is the observable signal; the skill surface registers and reaches the model | host `2.0.29` |
 | `opencode-2.2.5-stage-one.md` | Stage-one offline baseline and instrumented two-process ask/reply; explicitly unmeasured host behaviours | host `2.2.5` |
 
-Watchdog research notes and their companion probes are grouped under
-[`watchdog/`](watchdog/README.md) and `scripts/research/watchdog/`.
-
 ## Host drift
 
 The installed binary at `/usr/bin/opencode` was **replaced overnight on 2026-10-15** while this project

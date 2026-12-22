@@ -23,8 +23,6 @@ export type ErrorCode =
   | "E_TARGET_REPLIES_ONLY"
   | "E_TARGET_POLICY_UNKNOWN"
   | "E_TARGET_UNREACHABLE"
-  | "E_ASK_ABORTED_BEFORE_DELIVERY"
-  | "E_ASK_WAIT_UNAVAILABLE"
   | "E_ASK_IN_FLIGHT"
   | "E_MUTUAL_ASK"
   | "E_NO_PENDING_ASK"
@@ -96,10 +94,6 @@ function reasonFor(code: ErrorCode, detail: string): string {
       return `Session "${detail}" has not declared what it accepts from peers, so this message is refused. It may still be running an older build.`
     case "E_TARGET_UNREACHABLE":
       return `"${detail}" is your parent session and cannot answer inside this turn: it is inside a subagent call that has not returned. Use "send" to hand it the question together with your recommendation, or raise it in your final report.`
-    case "E_ASK_ABORTED_BEFORE_DELIVERY":
-      return "Your turn was aborted before the question was sent. The local waiter/journal state may be unknown; do not infer that it was rolled back."
-    case "E_ASK_WAIT_UNAVAILABLE":
-      return "The local ask waiter is unavailable; the question was not sent. Its journal state may be unknown."
     case "E_ASK_IN_FLIGHT":
       return "Already waiting for a reply; one ask at a time."
     case "E_MUTUAL_ASK":
