@@ -1241,4 +1241,41 @@ describeExecutor("cross-round cooldown boundary", () => {
     }
   })
 
+  test("observing another activation's active task never blocks this executor's own quiescence", async () => {
+    const clock = { value: 1_000 }
+    const ledger = open(clock)
+    try {
+      const task = seed(ledger, clock)
+      const sent: CorrectionDeliveryRequest[] = []
+      const base = authority(ledger)
+      const executor = createCorrectionExecutor({
+        authority: {
+          ...base,
+          liveTasks: () => base.liveTasks(),
+          stopInventory: () => ({ ok: true, tasks: [] }),
+        },
+        observationFor: () => observation(),
+        sameLocation: async () => true,
+        runtime: () => runtime,
+        gate: correctionGateWithVerifiedTuples(["2.3.0/linux/x64"]),
+        delivery: {
+          async send(request) {
+            sent.push(request)
+            return { kind: "accepted", admissionID: "must-not-send" }
+          },
+        },
+        activationID: "activation-new",
+        now: () => clock.value,
+        warn: () => {},
+      })
+      executor.kick(task.taskID)
+      await executor.settle()
+      expect(sent).toHaveLength(0)
+      await executor.close()
+      const final = await executor.finalizeQuiescence({ allDrained: true })
+      expect(final).toMatchObject({ quiesced: true, proof: "empty", tasks: [] })
+    } finally {
+      ledger.close()
+    }
+  })
 })

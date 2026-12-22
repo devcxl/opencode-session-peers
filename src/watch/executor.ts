@@ -280,7 +280,10 @@ export function createCorrectionExecutor(options: CorrectionExecutorOptions): Co
     if (
       initialTask === undefined ||
       initialTask.watchState !== "active" ||
-      initialTask.taskState === "completed"
+      initialTask.taskState === "completed" ||
+      // A new activation observes another owner's active task; touching it
+      // would make this executor's own stop inventory look unknown.
+      initialTask.ownerActivation !== options.activationID
     ) {
       return
     }
