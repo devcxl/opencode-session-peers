@@ -41,6 +41,8 @@
     "typescript": "^7.0.2"
   },
   "scripts": {
+    "graph": "bun scripts/dependency-graph.ts",
+    "graph:check": "bun scripts/dependency-graph.ts --check",
     "harness": "bun scripts/harness.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"

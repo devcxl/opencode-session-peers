@@ -238,6 +238,9 @@ cancellation or atomicity of concurrent calls.
 
 The harness owns its own XDG directories, database and port, hashes the developer's
 `~/.local/state/opencode/service.json` before and after the run, and never touches the live service.
+[`docs/package-dependency-graph.md`](./docs/package-dependency-graph.md) is the generated package
+dependency graph and layer table; `bun run graph` regenerates it and `bun run graph:check` fails on
+an upward dependency, a cycle, or a stale document.
 [`docs/development-plan.md`](./docs/development-plan.md) describes the module boundaries and the
 milestones; [`CONTEXT.md`](./CONTEXT.md) and [`docs/adr/`](./docs/adr) record the vocabulary and the
 decisions.
