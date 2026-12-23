@@ -66,7 +66,9 @@ above.
 
 Dependency rule: `actions -> (peers, ask, host) -> domain`, and `index -> config + the rest`.
 `domain` never imports `host`. A unit test asserts that rule by scanning imports, so the boundary
-cannot rot silently.
+cannot rot silently. [`package-dependency-graph.md`](./package-dependency-graph.md) is the generated
+layer table and dependency graph for every logical package; `bun run graph:check` rejects upward or
+same-layer cross-package imports, cycles, and a stale document.
 
 ## Key mechanisms
 
