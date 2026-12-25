@@ -100,7 +100,7 @@ server log; `trigger` fails closed to `"never"`.
 | `handover` | Summarise this session with this session's own model and send the summary to one peer, which continues the work. |
 | `status` | This session's id, its scope, and whether the host is answering. |
 
-`to` accepts a full session id, the short id `list` shows in parentheses, or a session title. An
+`to` accepts a full session id, the session id `list` shows in parentheses, or a session title. An
 address that matches more than one peer is refused, never guessed. A message carries text and
 optional inline attachments (`file`, `snippet`, `context`); `handover` refuses attachments and a
 reply reference, because its body is written by the model and it starts a new exchange.

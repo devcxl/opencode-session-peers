@@ -187,7 +187,7 @@ describe("reading the roster", () => {
     await alpha.unload()
   })
 
-  test("list names the session in the other directory, with its addressable prefix", async () => {
+  test("list names the session in the other directory with its full id", async () => {
     const storage = fakeStorage()
     const alpha = await loaded({ location: "/work/alpha", caller: ALPHA.id, storage, sessions: [ALPHA] })
     const beta = await loaded({ location: "/work/beta", caller: BETA.id, storage, sessions: [BETA] })

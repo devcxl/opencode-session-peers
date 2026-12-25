@@ -1,10 +1,8 @@
 /**
- * Session calls: reading one, and handing one a message.
+ * Session calls: reading one, handing one a message, reading its transcript.
  *
  * A tool call says which session invoked the tool; whether the host still knows
- * that session is the host's to answer. `docs/development-plan.md` gives this
- * file the session adapters — prompt, context, get, wait, rename — of which
- * `get` and `prompt` exist so far.
+ * that session is the host's to answer.
  */
 
 import type { Plugin } from "@opencode/plugin"

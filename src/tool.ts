@@ -59,8 +59,8 @@ const PEERS_TOOL_INPUT = {
     to: {
       type: "string",
       description:
-        `Target for "send", "ask" and "handover": a session id, the short id shown in ` +
-        `parentheses by "list", or a session title. For "reply": the peer whose question you ` +
+        `Target for "send", "ask" and "handover": a session id, the id shown in parentheses ` +
+        `by "list", or a session title. For "reply": the peer whose question you ` +
         `are answering, when more than one is waiting.`,
     },
     message: {
