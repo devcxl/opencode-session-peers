@@ -32,7 +32,7 @@
     "bun": ">=1.2.0"
   },
   "devDependencies": {
-    "@opencode/plugin": "2.6.4",
+    "@opencode/plugin": "2.6.6",
     "@opencode/theme": "2.2.5",
     "@opentui/core": "0.8.2",
     "@opentui/solid": "0.8.2",
