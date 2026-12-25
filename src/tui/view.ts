@@ -83,47 +83,33 @@ export interface ViewInput {
 export function viewContent(input: ViewInput): ViewContent {
   switch (input.state.kind) {
     case "loading":
-      return {
+      return notice({
         title: "Session peers",
         contextLines: ["reading the roster…"],
         columns: COLUMNS,
-        selfRows: [],
-        rows: [],
         notes: [],
         noteTone: "muted",
-      }
+      })
     case "failed":
-      return {
+      return notice({
         title: "Session peers is unavailable",
-        contextLines: [],
-        columns: [],
-        selfRows: [],
-        rows: [],
         notes: [input.state.reason],
         noteTone: "error",
-      }
+      })
     case "unreadable":
-      return {
+      return notice({
         title: "Session peers is unavailable",
-        contextLines: [],
-        columns: [],
-        selfRows: [],
-        rows: [],
         notes: ["the answer was not a roster this view understands"],
         noteTone: "error",
-      }
+      })
     case "payload": {
       const payload = input.state.payload
       if (!payload.enabled) {
-        return {
+        return notice({
           title: "Session peers",
-          contextLines: [],
-          columns: [],
-          selfRows: [],
-          rows: [],
           notes: ["off here: enabled is false, so nothing is published"],
           noteTone: "muted",
-        }
+        })
       }
       // This session is drawn once, above the pages, so it stays visible while
       // the reader flips through everyone else.
@@ -160,6 +146,25 @@ export function viewContent(input: ViewInput): ViewContent {
         noteTone: "muted",
       }
     }
+  }
+}
+
+/** A dialog with something to say instead of a roster table. */
+function notice(input: {
+  readonly title: string
+  readonly contextLines?: readonly string[]
+  readonly columns?: readonly TableCell[]
+  readonly notes: readonly string[]
+  readonly noteTone: Tone
+}): ViewContent {
+  return {
+    title: input.title,
+    contextLines: input.contextLines ?? [],
+    columns: input.columns ?? [],
+    selfRows: [],
+    rows: [],
+    notes: input.notes,
+    noteTone: input.noteTone,
   }
 }
 
