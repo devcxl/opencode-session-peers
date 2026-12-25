@@ -23,10 +23,10 @@ import type { PluginStorage } from "../host/storage.ts"
 import type { ToolCall } from "../host/tools.ts"
 import type { Roster } from "../peers/roster.ts"
 import { readAsks } from "../ask/handshake.ts"
-import { deliverTo, refusal } from "./delivery.ts"
+import { acceptedResult, deliverTo, refusal } from "./delivery.ts"
 import { readMessage, readText } from "./input.ts"
 import { probeParent } from "./parked-parent.ts"
-import { peerDetails, readRosterOrFailure, resolveTarget } from "./roster-view.ts"
+import { readRosterOrFailure, resolveTarget } from "./roster-view.ts"
 
 export interface SendDeps {
   readonly config: Config
@@ -93,16 +93,13 @@ export async function sendAction(deps: SendDeps, call: ToolCall, input: unknown)
   })
   const parked = parking === "parked"
 
-  return {
+  return acceptedResult({
     text: parked
       ? `Message accepted by the host for ${peer.title}; its turn is inside a subagent call, so processing is deferred until that call returns. This does not mean it was read.`
       : `Message accepted by the host for ${peer.title}; this does not mean it was read or processed.`,
-    details: {
-      delivered: true,
-      outcome: "accepted",
-      delivery: attempt.delivery,
-      ...(parked ? { parentProbe: parking } : {}),
-      ...peerDetails(peer, call.sessionID),
-    },
-  }
+    fromID: call.sessionID,
+    peer,
+    delivery: attempt.delivery,
+    ...(parked ? { extra: { parentProbe: parking } } : {}),
+  })
 }

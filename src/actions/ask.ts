@@ -17,17 +17,17 @@ import { randomUUID } from "node:crypto"
 import { askInterrupted, askTimeout, describeError, failure } from "../domain/errors.ts"
 import { replyResult } from "../domain/format.ts"
 import { admitInbound, canStartAsk, outstandingAsksFrom } from "../domain/policy.ts"
-import type { ActionResult, AskRecord } from "../domain/types.ts"
+import type { ActionResult, AskRecord, Delivery, Peer, SessionID } from "../domain/types.ts"
 import type { Config } from "../config.ts"
 import type { SessionLookup } from "../host/session.ts"
 import type { PluginStorage } from "../host/storage.ts"
 import type { ToolCall } from "../host/tools.ts"
 import type { Roster } from "../peers/roster.ts"
 import { readAsks, replyPollMs, waitForReply, type LocalAskWaits, type ReplyWait } from "../ask/handshake.ts"
-import { deliverTo, refusal } from "./delivery.ts"
+import { acceptedResult, deliverTo, peerDetails, refusal } from "./delivery.ts"
 import { readMessage, readText } from "./input.ts"
 import { probeParent } from "./parked-parent.ts"
-import { peerDetails, readRosterOrFailure, resolveTarget } from "./roster-view.ts"
+import { readRosterOrFailure, resolveTarget } from "./roster-view.ts"
 
 export interface AskDeps {
   readonly config: Config
@@ -150,20 +150,15 @@ export async function askAction(deps: AskDeps, call: ToolCall, input: unknown): 
     // any more, so a late answer has to arrive as an ordinary message.
     const recordError = await endWait(storage, ask)
     const stopped = failure("E_NOT_CONNECTED", describeError(error))
-    return {
-      text: stopped.reason,
-      details: {
-        answered: false,
-        delivered: true,
-        outcome: "accepted",
-        delivery: attempt.delivery,
-        code: stopped.code,
-        reason: stopped.reason,
-        askID,
-        ...(recordError === undefined ? {} : { recordError }),
-        ...peerDetails(peer, call.sessionID),
-      },
-    }
+    return waitEnded({
+      peer,
+      selfID: call.sessionID,
+      delivery: attempt.delivery,
+      askID,
+      code: stopped.code,
+      reason: stopped.reason,
+      ...(recordError === undefined ? {} : { recordError }),
+    })
   } finally {
     deps.waits.delete(askID)
   }
@@ -190,57 +185,77 @@ export async function askAction(deps: AskDeps, call: ToolCall, input: unknown): 
       timeoutMs: deps.config.askTimeoutMs,
       delivery: attempt.delivery,
     })
-    return {
-      text: stop.reason,
-      details: {
-        answered: false,
-        delivered: true,
-        outcome: "accepted",
-        delivery: attempt.delivery,
-        code: stop.code,
-        reason: stop.reason,
-        retryable: false,
-        askID,
-        ...peerDetails(peer, call.sessionID),
-      },
-    }
+    return waitEnded({
+      peer,
+      selfID: call.sessionID,
+      delivery: attempt.delivery,
+      askID,
+      code: stop.code,
+      reason: stop.reason,
+      retryable: false,
+    })
   }
 
   if (cancellation.signal.aborted) {
     const recordError = await endWait(storage, ask)
-    return {
-      text: `Local wait for ${askID} was cancelled. The question was not withdrawn; the recipient may still act on it.`,
-      details: {
-        answered: false,
-        cancelled: true,
-        delivered: true,
-        outcome: "accepted",
-        code: "E_ASK_CANCELLED",
-        askID,
-        ...(recordError === undefined ? {} : { recordError }),
-        ...peerDetails(peer, call.sessionID),
-      },
-    }
+    return waitEnded({
+      peer,
+      selfID: call.sessionID,
+      delivery: attempt.delivery,
+      askID,
+      code: "E_ASK_CANCELLED",
+      reason: `Local wait for ${askID} was cancelled. The question was not withdrawn; the recipient may still act on it.`,
+      cancelled: true,
+      ...(recordError === undefined ? {} : { recordError }),
+    })
   }
 
   // Interrupted: the wait is over, so the record must stop saying otherwise —
   // a reply that arrives afterwards is delivered as an ordinary message.
   const recordError = await endWait(storage, ask)
   const stop = askInterrupted({ target: peer.title, askID })
-  return {
-    text: stop.reason,
-    details: {
+  return waitEnded({
+    peer,
+    selfID: call.sessionID,
+    delivery: attempt.delivery,
+    askID,
+    code: stop.code,
+    reason: stop.reason,
+    ...(recordError === undefined ? {} : { recordError }),
+  })
+}
+
+/**
+ * What a blocked asker reads when its wait ends without an answer. Every way
+ * the wait can stop reports the same base facts — the question was admitted,
+ * nobody is waiting for it any more — plus the stop's own code and reason.
+ */
+function waitEnded(input: {
+  readonly peer: Peer
+  readonly selfID: SessionID
+  readonly delivery: Delivery
+  readonly askID: string
+  readonly code: string
+  readonly reason: string
+  readonly retryable?: boolean
+  readonly cancelled?: boolean
+  readonly recordError?: string
+}): ActionResult {
+  return acceptedResult({
+    text: input.reason,
+    fromID: input.selfID,
+    peer: input.peer,
+    delivery: input.delivery,
+    extra: {
       answered: false,
-      delivered: true,
-      outcome: "accepted",
-      delivery: attempt.delivery,
-      code: stop.code,
-      reason: stop.reason,
-      askID,
-      ...(recordError === undefined ? {} : { recordError }),
-      ...peerDetails(peer, call.sessionID),
+      ...(input.cancelled === true ? { cancelled: true } : {}),
+      code: input.code,
+      reason: input.reason,
+      ...(input.retryable === undefined ? {} : { retryable: input.retryable }),
+      askID: input.askID,
+      ...(input.recordError === undefined ? {} : { recordError: input.recordError }),
     },
-  }
+  })
 }
 
 /**

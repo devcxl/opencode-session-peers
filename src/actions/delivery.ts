@@ -1,19 +1,20 @@
 /**
- * Handing one message to one peer.
+ * Handing one message to one peer, and the result shapes around it.
  *
  * Every message this plugin delivers ends the same way — a question, an answer,
  * or a plain send: the recipient's own declaration decides whether it is
  * admitted at all, the roster decides when it lands, and the body is rendered
- * identically, so a peer reads the same shape from every path. The refusal
- * shapes live here too, because `send`, `ask` and `reply` report them the same
- * way: the text the model reads, the code and reason in the details.
+ * identically, so a peer reads the same shape from every path. The refusal and
+ * admission shapes live here too, because `send`, `ask`, `reply` and `handover`
+ * report them the same way: the text the model reads, the code and reason in
+ * the details, and the peer fields every result carries.
  */
 
 import type { Config } from "../config.ts"
 import { describeError, failure, type Failure } from "../domain/errors.ts"
 import { inboundMessage } from "../domain/format.ts"
 import { admitInbound, deliveryFor } from "../domain/policy.ts"
-import type { ActionResult, Delivery, MessageBody, Peer } from "../domain/types.ts"
+import type { ActionResult, Delivery, MessageBody, Peer, SessionID } from "../domain/types.ts"
 import type { SessionLookup } from "../host/session.ts"
 
 export interface DeliveryDeps {
@@ -93,6 +94,52 @@ export function refusal(f: Failure, extra: Readonly<Record<string, unknown>> = {
       reason: f.reason,
       retryable: f.retryable,
       ...extra,
+    },
+  }
+}
+
+/**
+ * What a peer's roster row carries into the tool result's details, for a
+ * caller that reads them.
+ *
+ * Absent fields are left out rather than set to `undefined`: opencode 2.0.29
+ * never delivers a tool result whose metadata holds an `undefined` value — the
+ * call stays running and the model sees no output at all — and `test/fake-host.ts`
+ * refuses one, so this cannot come back.
+ */
+export function peerDetails(peer: Peer, selfID: SessionID): Readonly<Record<string, unknown>> {
+  const details: Record<string, unknown> = {
+    sessionID: peer.sessionID,
+    title: peer.title,
+    directory: peer.directory,
+    self: peer.sessionID === selfID,
+  }
+  if (peer.model !== undefined) details.model = peer.model
+  if (peer.status !== undefined) details.status = peer.status
+  if (peer.parentID !== undefined) details.parentID = peer.parentID
+  return details
+}
+
+/**
+ * A message the host accepted for a peer. `delivered: true` means host
+ * admission, not that the recipient read or processed it; `extra` carries the
+ * facts particular to the action that delivered it.
+ */
+export function acceptedResult(input: {
+  readonly text: string
+  readonly fromID: SessionID
+  readonly peer: Peer
+  readonly delivery: Delivery
+  readonly extra?: Readonly<Record<string, unknown>>
+}): ActionResult {
+  return {
+    text: input.text,
+    details: {
+      delivered: true,
+      outcome: "accepted",
+      delivery: input.delivery,
+      ...peerDetails(input.peer, input.fromID),
+      ...input.extra,
     },
   }
 }

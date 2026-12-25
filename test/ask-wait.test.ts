@@ -39,7 +39,16 @@ describe("a wait that ends without an answer", () => {
       const cancellation = await alpha.host.call("peers", { action: "cancel" })
       expect(cancellation.details).toMatchObject({ requested: true, cancelled: false })
       const stopped = await asking
-      expect(stopped.details).toMatchObject({ code: "E_ASK_CANCELLED", cancelled: true })
+      expect(stopped.details).toMatchObject({
+        answered: false,
+        delivered: true,
+        outcome: "accepted",
+        delivery: "queue",
+        code: "E_ASK_CANCELLED",
+        cancelled: true,
+        reason: stopped.text,
+        sessionID: BETA.id,
+      })
       expect(stopped.text).toContain("not withdrawn")
 
       const answer = await beta.host.call("peers", { action: "reply", message: "Found it" })

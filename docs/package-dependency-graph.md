@@ -133,7 +133,7 @@ flowchart TB
 - Production source files mapped: 48
 - Logical packages: 13
 - Inter-package dependency edges: 35
-- File-level dependency edges: 183
+- File-level dependency edges: 184
 - Upward dependencies: 0
 - Same-layer cross-package dependencies: 0
 - Package cycles: 0

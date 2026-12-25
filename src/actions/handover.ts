@@ -24,8 +24,9 @@ import type { HandoverSupport } from "../host/handover.ts"
 import type { SessionLookup } from "../host/session.ts"
 import type { ToolCall } from "../host/tools.ts"
 import type { Roster } from "../peers/roster.ts"
-import { peerDetails, readRosterOrFailure, resolveTarget } from "./roster-view.ts"
-import { deliverTo, refusal } from "./delivery.ts"
+import { acceptedResult, deliverTo, refusal } from "./delivery.ts"
+import { readText } from "./input.ts"
+import { readRosterOrFailure, resolveTarget } from "./roster-view.ts"
 
 export interface HandoverDeps {
   readonly config: Config
@@ -113,15 +114,12 @@ export async function handoverAction(
   if (attempt.kind === "refused") return attempt.refusal
   if (attempt.kind === "unknown") return attempt.result
 
-  return {
+  return acceptedResult({
     text: `Handover accepted by the host for ${peer.title}; this does not mean it was read or processed.`,
-    details: {
-      delivered: true,
-      outcome: "accepted",
-      delivery: attempt.delivery,
-      ...peerDetails(peer, call.sessionID),
-    },
-  }
+    fromID: call.sessionID,
+    peer,
+    delivery: attempt.delivery,
+  })
 }
 
 interface HandoverRequest {
@@ -139,29 +137,19 @@ interface HandoverRequest {
  * to do next.
  */
 function readRequest(input: unknown): HandoverRequest | undefined {
-  if (typeof input !== "object" || input === null) return undefined
-  const fields = input as Record<string, unknown>
-
-  const goal = readString(fields["message"]).trim()
+  const goal = readText(input, "message")
   if (goal.length === 0) return undefined
+  const fields = typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {}
 
   return {
-    target: readString(fields["to"]).trim(),
+    target: readText(input, "to"),
     goal,
-    attachments: readArray(fields["attachments"]),
-    replyTo: readString(fields["replyTo"]),
+    // Only emptiness is decided here. A malformed attachment is a `send`
+    // concern (`E_ATTACHMENT_INVALID`); a handover refuses the key outright,
+    // whatever it holds, so the refusal text is the same either way.
+    attachments: Array.isArray(fields["attachments"])
+      ? (fields["attachments"] as readonly Attachment[])
+      : [],
+    replyTo: readText(input, "replyTo"),
   }
-}
-
-function readString(value: unknown): string {
-  return typeof value === "string" ? value : ""
-}
-
-/**
- * Only emptiness is decided here. A malformed attachment is a `send` concern
- * (`E_ATTACHMENT_INVALID`); a handover refuses the key outright, whatever it
- * holds, so the refusal text is the same either way.
- */
-function readArray(value: unknown): readonly Attachment[] {
-  return Array.isArray(value) ? (value as readonly Attachment[]) : []
 }
