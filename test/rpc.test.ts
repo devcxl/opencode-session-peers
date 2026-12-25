@@ -242,6 +242,72 @@ describe("announcing changes", () => {
     await alpha.unload()
   })
 
+  test("a session moved to another scope is announced there too", async () => {
+    const storage = fakeStorage()
+    const alpha = await loaded({
+      location: "/work/alpha",
+      caller: ALPHA.id,
+      storage,
+      sessions: [ALPHA],
+    })
+    const rpc = alpha.host.rpcs[0]
+    if (rpc === undefined) throw new Error("the plugin registered no RPC surface")
+    await rpc.call("setScope", { sessionID: ALPHA.id, scope: "team-b" })
+    await settle()
+
+    // Read the roster once after the move so the signature recorded before the
+    // status change already includes the new scope; otherwise the scope change
+    // itself could be what fires the event below.
+    await alpha.host.call("peers", { action: "list" })
+    await settle()
+    const announced = rpc.events.length
+
+    // The configured scope is still `default`; a change in the scope this
+    // session moved to is what readers of that scope need to hear about.
+    alpha.host.emit("session.execution.started", { sessionID: ALPHA.id })
+    await settle()
+
+    expect(rpc.events.length).toBeGreaterThan(announced)
+    expect(await readRoster(alpha.host, { sessionID: ALPHA.id })).toMatchObject({
+      scope: "team-b",
+      peers: [{ sessionID: ALPHA.id, status: "busy" }],
+    })
+    await alpha.unload()
+  })
+
+  test("a scope move still notifies readers when the roster check cannot read storage", async () => {
+    const raw = fakeStorage()
+    let failScans = false
+    const storage = {
+      ...raw,
+      async scan(options: Parameters<typeof raw.scan>[0]) {
+        if (failScans) throw new Error("storage read failed")
+        return raw.scan(options)
+      },
+    }
+    const alpha = await loaded({
+      location: "/work/alpha",
+      caller: ALPHA.id,
+      storage,
+      sessions: [ALPHA],
+    })
+    const rpc = alpha.host.rpcs[0]
+    if (rpc === undefined) throw new Error("the plugin registered no RPC surface")
+
+    const original = console.warn
+    console.warn = () => {}
+    try {
+      const before = rpc.events.length
+      failScans = true
+      await rpc.call("setScope", { sessionID: ALPHA.id, scope: "team-b" })
+      await settle()
+      expect(rpc.events.length).toBeGreaterThan(before)
+    } finally {
+      console.warn = original
+      await alpha.unload()
+    }
+  })
+
   test("a peer going quiet is announced within a beat", async () => {
     const storage = fakeStorage()
     const ttl = 600

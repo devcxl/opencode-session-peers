@@ -170,22 +170,19 @@ class LiveRoster implements Roster {
   async report(scope: string = this.deps.config.scope): Promise<RosterReport> {
     const { rosterTtlMs } = this.deps.config
     const now = Date.now()
-    const stored = await this.deps.storage.peers.list()
-    const records = stored.map((record) => record.value)
+    const records = (await this.deps.storage.peers.list()).map((record) => record.value)
+    const inScope = records.filter((peer) => peer.scope === scope)
+    const live = inScope.filter((peer) => isLive(peer, now, rosterTtlMs))
 
     // A record from another scope is not a peer, and one whose heartbeats
     // stopped belongs to a session (or an instance) that has gone away. The two
     // counts are what tells those cases apart from a scope with nobody in it,
     // which is the difference the view has to report.
     return {
-      peers: records
-        .filter((peer) => peer.scope === scope && now - peer.updatedAt <= rosterTtlMs)
-        .sort(byDirectoryThenTitle),
-      quietInScope: records.filter(
-        (peer) => peer.scope === scope && now - peer.updatedAt > rosterTtlMs,
-      ).length,
+      peers: live.sort(byDirectoryThenTitle),
+      quietInScope: inScope.length - live.length,
       liveInOtherScopes: records.filter(
-        (peer) => peer.scope !== scope && now - peer.updatedAt <= rosterTtlMs,
+        (peer) => peer.scope !== scope && isLive(peer, now, rosterTtlMs),
       ).length,
     }
   }
@@ -226,9 +223,9 @@ class LiveRoster implements Roster {
     this.scopes.set(sessionID, scope)
     const peer = this.row(session, scope)
     await this.store(peer)
-    // The signature is computed against the configured scope, so a move between
-    // two other scopes would not look like a change; readers still need the nudge.
-    this.notify()
+    // The row is already written; if the signature check cannot read storage,
+    // the move still has to reach readers now rather than at the next beat.
+    if (!(await this.announce())) this.notify()
     return peer
   }
 
@@ -272,21 +269,24 @@ class LiveRoster implements Roster {
    * Tells the listeners when a read would say something new: a session joining
    * or leaving the roster, or a row's title or status changing. A refresh that
    * leaves a row reading the same is not news, so the signature of what a
-   * reader would see is what decides.
+   * reader would see is what decides. Returns false when the signature could
+   * not be checked, so a caller that must announce a change can still do so.
    */
-  private async announce(): Promise<void> {
+  private async announce(): Promise<boolean> {
     let signature: string
     try {
-      signature = signatureOf(await this.report())
+      const records = (await this.deps.storage.peers.list()).map((record) => record.value)
+      signature = signatureOf(records, Date.now(), this.deps.config.rosterTtlMs)
     } catch (error) {
       // A reader's own call reports the failure it sees, and the next beat
       // tries again: a roster that cannot be read is not made worse here.
       this.deps.warn(`could not check the roster for changes: ${describeError(error)}`)
-      return
+      return false
     }
-    if (signature === this.announced) return
+    if (signature === this.announced) return true
     this.announced = signature
     this.notify()
+    return true
   }
 
   /** Tells every reader that a fresh read may say something different. */
@@ -388,19 +388,34 @@ function byDirectoryThenTitle(left: Peer, right: Peer): number {
   return left.sessionID < right.sessionID ? -1 : left.sessionID > right.sessionID ? 1 : 0
 }
 
+function isLive(peer: Peer, now: number, rosterTtlMs: number): boolean {
+  return now - peer.updatedAt <= rosterTtlMs
+}
+
 /**
- * What a reader would see, as one string — no timestamps: every heartbeat
- * rewrites `updatedAt`, and a row that still reads the same is not a change.
+ * What any reader would see, as one string — across every scope, because a
+ * reader can be looking at a session that was moved out of the configured one.
+ * Timestamps are left out: every heartbeat rewrites `updatedAt`, and a row
+ * that still reads the same is not a change. A scope's stale count is part of
+ * the signature so a reclaimed row changing what an empty view says still
+ * counts as news.
  */
-function signatureOf(report: RosterReport): string {
-  return JSON.stringify({
-    peers: report.peers.map((peer) => [
-      peer.sessionID,
-      peer.title,
-      peer.directory,
-      peer.status ?? null,
-    ]),
-    quietInScope: report.quietInScope,
-    liveInOtherScopes: report.liveInOtherScopes,
-  })
+function signatureOf(records: readonly Peer[], now: number, rosterTtlMs: number): string {
+  const inScope = new Map<string, Peer[]>()
+  for (const peer of records) {
+    const list = inScope.get(peer.scope)
+    if (list === undefined) inScope.set(peer.scope, [peer])
+    else list.push(peer)
+  }
+  return JSON.stringify(
+    [...inScope.keys()].sort().map((scope) => {
+      const peers = inScope.get(scope)!
+      const live = peers.filter((peer) => isLive(peer, now, rosterTtlMs)).sort(byDirectoryThenTitle)
+      return [
+        scope,
+        live.map((peer) => [peer.sessionID, peer.title, peer.directory, peer.status ?? null]),
+        peers.length - live.length,
+      ]
+    }),
+  )
 }
