@@ -1,10 +1,9 @@
 /**
  * The `list` action.
  *
- * Everything the calling session can address, itself included: the original's
- * split of "Current session" from "Other sessions" is kept, because the model
- * needs the self row to check that it is on the roster at all, and the id
- * prefix is the target it will write back.
+ * Everything the calling session can address, itself included. The "Current
+ * session" / "Other sessions" split keeps the self row readable so the model
+ * can check it is on the roster at all and copy its own id.
  */
 
 import { rosterRow } from "../domain/format.ts"
@@ -32,8 +31,7 @@ export async function listAction(deps: ListDeps, call: ToolCall): Promise<Action
         "**Current session:**",
         selfRow,
         "",
-        // The original's wording: with nobody else connected there is no
-        // "Other sessions" block to head.
+        // With nobody else connected there is no "Other sessions" block to head.
         others.length > 0 ? `**Other sessions:**\n${others.join("\n")}` : "No other sessions connected.",
       ].join("\n"),
       peers: view.peers,

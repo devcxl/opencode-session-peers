@@ -53,9 +53,8 @@ export interface ToolCallRecord {
 export type InboundTrigger = "always" | "replies" | "never"
 
 /**
- * Content carried along with a message. The original keeps these inline in the
- * message body rather than referring to files, so a peer can read them without
- * sharing a filesystem view.
+ * Content carried along with a message, inline in its body rather than by file
+ * reference, so a peer can read it without sharing a filesystem view.
  */
 export interface Attachment {
   type: "file" | "snippet" | "context"

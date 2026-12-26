@@ -11,7 +11,7 @@
 
 import type { Attachment } from "./types.ts"
 
-/** The sections the original demands, in its order. */
+/** The required sections, in order. */
 export const HANDOVER_SECTIONS: readonly string[] = [
   "Next task",
   "Key context and decisions",
@@ -20,16 +20,15 @@ export const HANDOVER_SECTIONS: readonly string[] = [
   "Open questions and risks",
 ]
 
-/** The original's 4096 output tokens, in characters. */
+/** A 4096-token output budget expressed in characters (4 chars/token estimate). */
 export const HANDOVER_MAX_CHARS = 16384
 
 /**
  * The prompt for the session's own model.
  *
- * The host's generate call takes one prompt and no system prompt, so the
- * instructions that the original passed as a system prompt are carried here,
- * followed by the goal. The conversation is not repeated: generate answers
- * inside the session, with its history.
+ * The host's generate call takes one prompt and no separate system prompt, so
+ * the instructions are carried here, followed by the goal. The conversation is
+ * not repeated: generate answers inside the session, with its history.
  */
 export function buildHandoverPrompt(goal: string): string {
   const wanted = HANDOVER_SECTIONS.map((section) => `## ${section}`).join("\n")
@@ -86,7 +85,7 @@ export interface HandoverHeader {
   readonly versionControl?: VersionControlFacts
 }
 
-/** The header prepended to the generated body, the original's shape minus the session file path. */
+/** The header prepended to the generated body; there is no session file path to include. */
 export function handoverMessage(header: HandoverHeader, body: string): string {
   const lines = [`# Handover from ${header.sender}`, "", `Sender working directory: ${header.directory}`]
   const versionControl = versionControlLine(header.versionControl)

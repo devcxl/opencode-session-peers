@@ -120,7 +120,7 @@ export async function handoverAction(
 
 interface HandoverRequest {
   readonly target: string
-  /** The next task for the receiver; the original made this the whole message field. */
+  /** The next task for the receiver, carried in the message field. */
   readonly goal: string
   readonly attachments: readonly Attachment[]
   readonly replyTo: string
@@ -128,9 +128,8 @@ interface HandoverRequest {
 
 /**
  * The tool's input as plain data. A handover without a goal is refused rather
- * than generated from the conversation alone: the original allowed that in its
- * human flow, but a tool call is explicit, and the receiver needs to know what
- * to do next.
+ * than generated from the conversation alone: a tool call is explicit, and the
+ * receiver needs to know what to do next.
  */
 function readRequest(input: unknown): HandoverRequest | undefined {
   const goal = readText(input, "message")

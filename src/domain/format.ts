@@ -1,10 +1,9 @@
 /**
  * How peers are shown to the model.
  *
- * Shapes are ported from pi-intercom: the roster row and the body a peer
- * receives. What is missing here relative to the original is metadata we do not
- * have (context percentage, terminal panes) and the delivery-metadata line,
- * which existed for a broker that reported receipts.
+ * The roster row and inbound body shapes are ported from pi-intercom
+ * (`docs/research/pi-intercom.md`). Host metadata not available here (context
+ * percentage, terminal panes) and broker delivery receipts are not included.
  */
 
 import type { AskRecord, Attachment, MessageBody, Peer } from "./types.ts"
@@ -66,9 +65,8 @@ export function inboundMessage(options: InboundMessageOptions): string {
 }
 
 /**
- * What a blocked asker reads when the answer arrives — the original's result
- * (`pi-intercom` `index.ts:2804`), attachments and all. The body is the
- * answerer's own words, so it is not squeezed into one line.
+ * What a blocked asker reads when the answer arrives, attachments included.
+ * The body is the answerer's own words, so it is not squeezed into one line.
  */
 export function replyResult(fromTitle: string, body: MessageBody): string {
   const lines = [`**Reply from ${fromTitle}:**`, body.text]
@@ -79,8 +77,8 @@ export function replyResult(fromTitle: string, body: MessageBody): string {
 
 /**
  * One pending ask as `pending` lists it: sender, question id, how long it has
- * been waiting, and a preview — the original's row (`index.ts:2884-2888`),
- * which is also what a session copies into `replyTo` when several are waiting.
+ * been waiting, and a preview. A session copies this row's id into `replyTo`
+ * when several are waiting.
  */
 export function pendingAskRow(ask: AskRecord, now: number): string {
   const preview = ask.question.replace(/\s+/g, " ").trim().slice(0, 80) || "(no text)"

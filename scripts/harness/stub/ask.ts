@@ -1,11 +1,10 @@
 /**
  * The ask phases of the offline pass.
  *
- * A user reported that an `ask` never returned, and the code alone cannot say
- * which of two things happened: nobody answered and the caller waited out its
- * timeout, or the ask chain itself is broken. The offline pass drives both
- * outcomes on the real chain, under one short configured `askTimeoutMs`, so a
- * run tells them apart:
+ * An `ask` can end without a reply in two ways that look alike from the result
+ * alone: nobody answered and the caller waited out its timeout, or the ask
+ * chain itself is broken. The offline pass drives both outcomes on the real
+ * chain, under one short configured `askTimeoutMs`, so a run tells them apart:
  *
  *   - a question the peer's script leaves unanswered must come back as the
  *     timeout text, about the configured timeout after the call started — not
@@ -41,7 +40,7 @@ export const STUB_ASK_PLAN: AskPlan = { timeoutMs: 10_000 }
 /** The plugin's own default (`DEFAULT_CONFIG.askTimeoutMs`), named so the pass can say what it is not. */
 const DEFAULT_ASK_TIMEOUT_MS = 600_000
 
-/** The sentence a timed-out ask must carry, ported from pi-intercom with the text. */
+/** The sentence a timed-out ask must carry (`docs/research/pi-intercom.md` §6). */
 const TIMEOUT_MARKER = "This waiter timeout is not cancellation"
 
 /** The question body the peer's script leaves unanswered. */

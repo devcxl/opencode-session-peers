@@ -1,11 +1,8 @@
 /**
  * Handover generation: the session's own model writes the summary.
  *
- * The original asked the host's model registry to complete one request against
- * the session's model with the conversation serialized into it
- * (`handover.ts:38-77`). The v2 host has a session-scoped call for exactly this
- * purpose — `session.generate`, whose hook is `SessionGenerate` and which runs
- * against the session's own agent and model — so the prompt goes there and the
+ * The v2 host's session-scoped `session.generate` (hook `SessionGenerate`) runs
+ * against the session's own agent and model, so the prompt goes there and the
  * conversation stays where it already is.
  */
 

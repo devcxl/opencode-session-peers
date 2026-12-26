@@ -1,11 +1,9 @@
 /**
  * The `list-cwd` action: only the peers working in this session's directory.
  *
- * The original also takes a `cwd` parameter to look into another directory and
- * opens a Herdr pane when nobody is there; panes are out of scope, and the
- * caller's own directory is the one a session can speak about, so that is the
- * filter. The header names the directory because the same rows mean different
- * things in a different directory.
+ * Panes and other directories are out of scope; the caller's own directory is
+ * the one a session can speak about. The header names the directory because
+ * the same rows mean different things in a different directory.
  */
 
 import { rosterRow } from "../domain/format.ts"

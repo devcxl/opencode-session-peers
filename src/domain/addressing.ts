@@ -1,10 +1,10 @@
 /**
  * Turning what the model wrote into a peer.
  *
- * The order — exact session id, then a case-insensitive exact title, then an id
- * prefix — is ported from pi-intercom: in particular every step fails closed on
- * more than one match instead of picking one, because guessing a recipient is
- * how a message ends up in the wrong session.
+ * Resolution tries exact session id, then a case-insensitive exact title, then
+ * an id prefix, and fails closed on more than one match instead of guessing:
+ * a guessed recipient is how a message ends up in the wrong session. (The
+ * order is ported; see `docs/research/pi-intercom.md`.)
  */
 
 import type { Peer, SessionID } from "./types.ts"

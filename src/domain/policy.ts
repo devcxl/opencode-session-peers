@@ -78,9 +78,8 @@ export function outstandingAsksFrom(
  * The ask that makes a `send` to `targetSessionID` a misdirected answer, if
  * there is one.
  *
- * The original refused a non-reply send to anyone but the asker *inside the
- * turn that ask triggered*; this host reports no turn context, so any send from
- * a session holding an unanswered ask is refused unless it goes to the asker
+ * This host reports no turn context, so any send from a session holding an
+ * unanswered ask is refused unless it goes to the asker
  * (`docs/research/ask-reply-handshake.md`). Fails closed by design: answering
  * the question is what the session is expected to do next.
  */

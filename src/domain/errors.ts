@@ -1,11 +1,10 @@
 /**
  * The failure surface.
  *
- * Codes exist for our own branching; the texts are for the model, and are ported
- * from pi-intercom v0.17.0 so that the same situation reads the same way here
- * (see `docs/research/pi-intercom.md`, "Failure modes"). Codes that exist only
- * because the original had a broker — delivery receipts, mailbox eviction,
- * supersession — are deliberately absent.
+ * Codes exist for our own branching; the texts are for the model, ported from
+ * pi-intercom v0.17.0 (`docs/research/pi-intercom.md`, "Failure modes"). Codes
+ * that existed only for pi-intercom's broker — delivery receipts, mailbox
+ * eviction, supersession — are deliberately absent.
  */
 
 import { HANDOVER_MAX_CHARS } from "./handover.ts"
@@ -83,9 +82,8 @@ function reasonFor(code: ErrorCode, detail: string): string {
       return `Session "${detail}" is not connected. Blocking asks are not queued; use "send" or retry once it reconnects.`
     case "E_TARGET_AMBIGUOUS":
       return `Multiple sessions match "${detail}". Address one by the session id shown in parentheses by "list".`
-    // The recipient's own declaration, honoured by the sender: the original
-    // enforced it on the receiving side, which this host gives no hook for, so
-    // the refusal has to name the policy that caused it.
+    // The recipient's own declaration, honoured by the sender: this host gives no
+    // receiving-side hook, so the refusal has to name the policy that caused it.
     case "E_TARGET_REFUSES":
       return `Session "${detail}" does not accept peer messages.`
     case "E_TARGET_REPLIES_ONLY":
@@ -102,8 +100,7 @@ function reasonFor(code: ErrorCode, detail: string): string {
       return "No pending ask matches that reply."
     case "E_REPLY_AMBIGUOUS":
       return `More than one peer is waiting for a reply: ${detail}. Name the one you are answering with "to", or its question with "replyTo".`
-    // The original kept this rule inside a turn it knew was answering an ask;
-    // this host reports no turn context, so the plugin refuses any send from a
+    // This host reports no turn context, so the plugin refuses any send from a
     // session whose inbox holds an unanswered ask (see `docs/research/ask-reply-handshake.md`).
     case "E_ASK_UNANSWERED":
       return `This session has an unanswered question from ${quote(detail)}. Answer it with "reply" before sending to another peer.`
@@ -113,8 +110,7 @@ function reasonFor(code: ErrorCode, detail: string): string {
         : "This session has no active local ask wait."
     case "E_CANCEL_AMBIGUOUS":
       return "More than one local wait matches. Specify its question id with replyTo."
-    // The original refused these three shape violations with its own text; the
-    // reader of a refused handover is the model that asked for it, so it is
+    // The reader of a refused handover is the model that asked for it, so it is
     // told which combination is impossible and what to do instead.
     case "E_HANDOVER_NO_GOAL":
       return `A handover needs the next task for the receiving session in "message".`
@@ -138,8 +134,8 @@ function reasonFor(code: ErrorCode, detail: string): string {
 }
 
 /**
- * The ported timeout text (pi-intercom v0.17.0 `index.ts:777-780`), including
- * its duration rule: whole minutes are spelled as minutes, anything else in
+ * The ported timeout text (`docs/research/pi-intercom.md` §6), including its
+ * duration rule: whole minutes are spelled as minutes, anything else in
  * milliseconds, because the timeout is configurable.
  *
  * "This waiter timeout is not cancellation" is the load-bearing sentence: the
