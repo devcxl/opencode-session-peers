@@ -13,7 +13,6 @@ import type { ActionResult, SessionID } from "../domain/types.ts"
 
 /** One tool call, as the host reports it. */
 export interface ToolCall {
-  /** The session that invoked the tool. */
   readonly sessionID: SessionID
   /** Cancelled when the invoking turn is interrupted. */
   readonly signal: AbortSignal

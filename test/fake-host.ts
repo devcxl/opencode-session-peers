@@ -112,7 +112,6 @@ export interface FakeHostOptions {
 }
 
 export interface FakeHost {
-  /** The context handed to the plugin's `setup`. */
   readonly context: Plugin.Context
   /** Session ids the plugin looked up, in order. */
   readonly lookups: readonly string[]

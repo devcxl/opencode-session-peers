@@ -83,10 +83,8 @@ describe("the dialog draws the roster as a table", () => {
     const { frame, text } = await rendered({ kind: "payload", payload: payload() })
     expect(text()).toContain("Session peers")
     expect(text()).toContain("scope: default")
-    // The table frame itself.
     expect(frame()).toContain("┌")
     expect(frame()).toContain("┤")
-    // The header row.
     expect(text()).toContain("Session")
     expect(text()).toContain("Marks")
     // One row per peer: title, folded id, directory, status, marks.
