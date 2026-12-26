@@ -1,16 +1,12 @@
 /**
  * The handover: its fixed sections, its prompt, its bound, and its header.
  *
- * A 交接 is written by the sending session's own model, so the only lever over
- * its shape is the prompt, and the only lever over its size is a cap applied to
- * what comes back. The original capped the generation at 4096 output tokens
- * (`handover.ts:11`), which this host's generate call has no knob for; the bound
- * below is the same budget expressed as characters (4 characters per token is
- * the working estimate for prose and code together).
- *
- * The header is the original's, minus what this build cannot know: no session
- * file path (the host keeps no transcript file), and version control facts only
- * when a directory is actually under version control.
+ * A 交接 is written by the sending session's own model, so the prompt is the
+ * only lever over its shape and a character cap is the only lever over its
+ * size. A 4096-token budget is the source bound (`docs/research/pi-intercom.md`);
+ * the host's generate call has no token knob, so `HANDOVER_MAX_CHARS` expresses
+ * it in characters. The header carries no session file path (the host keeps no
+ * transcript file) and includes version control facts only when available.
  */
 
 import type { Attachment } from "./types.ts"

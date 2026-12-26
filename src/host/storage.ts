@@ -1,11 +1,9 @@
 /**
  * The host's plugin storage, as this plugin sees it.
  *
- * The host keeps one JSON namespace per plugin id, shared by every location
- * instance on the machine and durable across process restarts
- * (`docs/research/plugin-instance-scoping.md` §4), so this is the only place a
- * machine-wide rendezvous can live. The key layout is owned here and nowhere
- * else, because a change to it has to be made in one file:
+ * One JSON namespace per plugin id, shared by every location instance on the
+ * machine and durable across restarts (`docs/research/plugin-instance-scoping.md`
+ * §4). The key layout is owned here and nowhere else:
  *
  *   v1/peers/<sessionID>   one roster record per session, written by the
  *                          instance that serves it (`peers/roster.ts`)
@@ -16,7 +14,7 @@
  *                          answering session and read by the blocked asker
  *
  * `v1` is the layout version: records written by an incompatible earlier build
- * simply fail to appear rather than being half-understood.
+ * fail to appear rather than being half-understood.
  */
 
 import type { Plugin } from "@opencode/plugin"

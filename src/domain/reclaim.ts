@@ -1,16 +1,7 @@
 /**
- * Reclaiming records that outlived their owner.
- *
- * Nothing deletes a record when its owner dies uncleanly — a SIGKILL, a crash,
- * a reboot, a session deleted while no instance was listening — so stale keys
- * accumulate: ignored by every reader, but still scanned by each one, so the
- * cost of a roster read grows with the number of records ever written rather
- * than the number of live peers.
- *
- * The rule is deliberately timid. A record must be expired by a wide margin
- * before it is worth deleting, because the two mistakes are not symmetrical:
- * keeping one too long costs a slightly larger scan, while deleting one that is
- * merely late makes a live peer vanish from the roster of everyone who reads it.
+ * Reclaiming records that outlived their owner: the sweep only bounds storage
+ * growth, because readers already ignore expired records. The wide margin is
+ * deliberate — see ADR-0008.
  */
 
 /** How many record lifetimes past expiry a key must sit before it is reclaimed. */

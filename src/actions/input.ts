@@ -3,8 +3,8 @@
  *
  * The actions that carry a message — `send`, `ask`, `reply` — take the same
  * fields and must refuse the same malformed input with the same text, so the
- * parsing is one function and the failures stay the ported ones. A field an
- * action does not take is simply not read.
+ * parsing is one function and the failures stay identical across actions. A
+ * field an action does not take is simply not read.
  */
 
 import { failure, type Failure } from "../domain/errors.ts"

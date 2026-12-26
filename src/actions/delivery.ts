@@ -1,13 +1,9 @@
 /**
  * Handing one message to one peer, and the result shapes around it.
  *
- * Every message this plugin delivers ends the same way — a question, an answer,
- * or a plain send: the recipient's own declaration decides whether it is
- * admitted at all, the roster decides when it lands, and the body is rendered
- * identically, so a peer reads the same shape from every path. The refusal and
- * admission shapes live here too, because `send`, `ask`, `reply` and `handover`
- * report them the same way: the text the model reads, the code and reason in
- * the details, and the peer fields every result carries.
+ * Every message path — a question, an answer, a send or a handover — checks the
+ * recipient's declared policy, renders the same inbound body and reports the
+ * same accepted/refused details.
  */
 
 import type { Config } from "../config.ts"

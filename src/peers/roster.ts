@@ -1,17 +1,12 @@
 /**
  * The roster: the rendezvous that makes peers visible to each other.
  *
- * A plugin instance is created per project directory, with its own module
- * instance, and module-level state dies with it
- * (`docs/research/plugin-instance-scoping.md` §1). The one namespace every
- * instance on the machine shares is plugin storage, so a session's row is
- * published there: the instance that serves a session writes one record per
- * session, refreshes it on a heartbeat, and reads the whole registry back —
- * dropping records whose heartbeat stopped and records outside its scope.
- *
- * Records are keyed by session id, so an instance that reloads overwrites its
- * predecessor's rows instead of doubling them, and a session is on the roster
- * at most once.
+ * Instances are per directory with no shared module state, so they meet in
+ * shared plugin storage: the instance serving a session writes one record per
+ * session, refreshes it on a heartbeat, and reads the registry back filtered by
+ * TTL and scope. Records are keyed by session id, so a reload overwrites its
+ * predecessor's rows instead of doubling them. Host scoping is recorded in
+ * `docs/research/plugin-instance-scoping.md`.
  */
 
 import { randomUUID } from "node:crypto"

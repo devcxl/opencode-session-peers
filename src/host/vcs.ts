@@ -1,20 +1,10 @@
 /**
  * Version control facts for a handover header.
  *
- * The host has a version control surface, and it is used first: `vcs.get` is
- * the host's own answer for a directory, so the branch comes from what the
- * host shows the user rather than from a second opinion. What the host does
- * *not* expose, in the plugin API typings, is the head commit:
- * `Vcs.Info` carries `{ provider?, branch: { current?, default? } }` and
- * nothing else, `vcs.base` returns a base ref for diffs, and there is no hook
- * or event carrying a revision (`docs/research/opencode-v2-plugin-api.md`
- * §9.3, `@opencode/schema/vcs.d.ts`). The head is therefore read with `git
- * rev-parse` — the smallest honest alternative, and the one the original used
- * for both facts (`handover.ts:87-98`).
- *
- * No version control facts is a legitimate outcome, not an error: a session
- * working outside a repository gets a header without that line, as the
- * original's did.
+ * The host's `vcs.get` supplies the branch. Its plugin API exposes no head
+ * commit (`docs/research/opencode-v2-plugin-api.md` §9.3), so `git rev-parse`
+ * reads both facts locally. A directory outside a repository has no facts to
+ * report, which is a legitimate outcome, not an error.
  */
 
 import { execFile } from "node:child_process"

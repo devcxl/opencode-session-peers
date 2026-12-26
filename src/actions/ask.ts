@@ -2,14 +2,11 @@
  * The `ask` action: one question, one peer, and the call blocks until it is
  * answered (询问).
  *
- * A question is a message plus a record: the record is what lets an answer find
- * its way back even when a *different* instance serves the answering session,
- * so it is published before the question is delivered and nothing is left
- * behind if the delivery is refused.
- *
- * A wait may end with an answer, a timeout, interruption or a local cancellation.
- * Once the waiter has stopped, later answers normally use an ordinary message;
- * a reply racing that transition can still land in the old slot (ADR-0007).
+ * The ask record is published before delivery so another instance can route the
+ * reply back, and is removed if delivery is refused. A wait can end by answer,
+ * timeout, interruption or local cancellation; a late reply arrives as an
+ * ordinary message, though one racing the transition can still land in the old
+ * slot (ADR-0007).
  */
 
 import { randomUUID } from "node:crypto"

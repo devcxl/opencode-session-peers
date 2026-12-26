@@ -1,17 +1,10 @@
 /**
  * The `reply` action: the answer to a question someone is waiting on (应答).
  *
- * Which question is being answered is resolved, never guessed: the input may
- * name it (`replyTo`) or name the asker (`to`), and otherwise the single
- * question this session is holding decides — with several of them the answer is
- * refused and the candidates are named, because an answer that lands with the
- * wrong asker is worse than one that has to be asked for again.
- *
- * The answer travels through storage, which is the point: the instance that
- * serves the answering session is usually *not* the one blocked on the
- * question, and the reply record is what reaches across that boundary. When the
- * asker has already stopped waiting, there is nothing to reach: the answer is
- * delivered to its session as an ordinary message instead of being dropped.
+ * Resolves which ask is being answered without guessing (named by `replyTo` or
+ * `to`, or the single pending ask). A live wait gets the answer through its
+ * storage slot; once the asker has stopped waiting, the answer degrades to an
+ * ordinary message instead of being dropped.
  */
 
 import { describeError, failure } from "../domain/errors.ts"

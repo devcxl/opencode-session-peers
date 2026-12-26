@@ -3,17 +3,12 @@
 /**
  * The dialog content: the roster as a table.
  *
- * The dialog chrome belongs to the host — this component draws the four blocks
- * `view.ts` produces inside it: the title, the context lines, the table, and
- * the notes. The table is the host's own `TextTableRenderable`, the same one
- * the host's markdown tables draw with; `extend` adds it to the component
- * catalogue that the plugin's JSX is created in.
- *
- * Measured: an element whose *content* changes is redrawn, while inserting or
- * removing elements was not reliably redrawn on its own (measured in the
- * former sidebar panel's slot; the dialog keeps the same shape rather than
- * re-testing it). So this draws its four elements always and changes only what
- * they say — a table whose content is empty draws nothing at all.
+ * The host owns the dialog chrome; this component draws the title, context
+ * lines, two tables and the notes from `view.ts`. The table is the host's
+ * `TextTableRenderable`; `extend` adds it to the component catalogue the
+ * plugin's JSX is created in. The element tree stays fixed and only its
+ * content changes — see `docs/development-plan.md`, "TUI roster feed and
+ * dialog constraints".
  */
 
 import { createMemo, createSignal } from "solid-js"

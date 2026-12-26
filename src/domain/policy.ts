@@ -1,11 +1,8 @@
 /**
  * Inbound policy and admission rules — the pure decisions, separated from the
- * host calls that carry them out.
- *
- * The defaults behind these types come from pi-intercom v0.17.0: peer messages
- * trigger a turn by default, a recipient that is mid-turn gets a steering
- * delivery, one ask is outstanding at a time, and two sessions may not ask each
- * other simultaneously.
+ * host calls that carry them out. Ported defaults (`docs/research/pi-intercom.md`):
+ * messages trigger a turn, busy recipients steer, one ask is outstanding at a
+ * time, and two sessions cannot ask each other simultaneously.
  */
 
 import type { ErrorCode } from "./errors.ts"

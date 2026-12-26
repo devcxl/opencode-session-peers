@@ -101,6 +101,22 @@ same-layer cross-package imports, cycles, and a stale document.
    `rosterTtlMs` — all plugin options, defaults taken from the original. `confirmSend` is dropped: it
    needs a human surface, and this plugin deliberately has none.
 
+### TUI roster feed and dialog constraints
+
+- **Feed ordering.** The feed installs the RPC event subscription before its first read, so the
+  snapshot is at least as new as the start of the subscription. Events replay nothing: an event
+  after the snapshot marks the state stale, and a read in flight when an event arrives is followed
+  by exactly one more read. A failed read is its own state — never silence or an old roster shown
+  as current. A slow refresh (60 s) is the floor under events, not the primary mechanism. The
+  snapshot is of the open session's scope; a preview asks for another scope until the next read
+  returns to the session.
+- **Dialog layout.** The host owns the dialog chrome; the plugin draws the title, context lines,
+  two tables (the session's own row above the peers' page) and the notes. Measured in the former
+  sidebar panel's slot: an element whose *content* changes is redrawn, while inserting or removing
+  elements was not reliably redrawn on its own. The dialog therefore keeps a fixed element tree and
+  changes only what its blocks say. Both tables measure their column widths against the same cells
+  so the two sections line up.
+
 ## Milestones
 
 Each milestone ends at a gate that must be observed, not assumed.

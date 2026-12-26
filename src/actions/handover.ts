@@ -1,13 +1,9 @@
 /**
  * The `handover` action: summarise this session and send the summary (交接).
  *
- * The body is written by the sending session's own model, the header is
- * assembled from what the host knows about this session, and the result is a
- * message: it goes out through the same delivery path as `send` — resolution,
- * the recipient's declared inbound policy, the inbound body, the delivery
- * outcome — because to the receiving session that is exactly what it is. A
- * handover starts a new message by construction: attachments and a reply
- * reference are refused before anything is generated.
+ * The body is written by this session's own model and delivered through the
+ * same path as `send`. A handover starts a new message by construction:
+ * attachments and a reply reference are refused before anything is generated.
  */
 
 import { describeError, failure } from "../domain/errors.ts"

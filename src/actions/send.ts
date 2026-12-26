@@ -1,17 +1,9 @@
 /**
  * The `send` action: one message, one peer, no waiting (直发).
  *
- * The target is resolved through the domain's addressing rules — exact session
- * id, then a case-insensitive title, then an id prefix — and every `send`
- * fails closed rather than guessing a recipient. The delivery is decided from
- * what the roster last saw of the target and from the recipient's declared
- * policy, and the body is what the receiver reads: sender, directory, message,
- * attachments. A plain message asks nothing, so it carries no reply
- * instruction (issue #24).
- *
- * Nothing waits here: a message the host refuses is reported undelivered
- * instead of being held for a session that has already exited — the mailbox
- * the original had lived in a broker this build does not have (ADR-0001).
+ * Resolves the target with the fail-closed addressing rules, applies the
+ * recipient's declared inbound policy and last observed status, and reports
+ * host admission only: a send is never queued (ADR-0001, ADR-0005).
  */
 
 import { describeError, failure } from "../domain/errors.ts"

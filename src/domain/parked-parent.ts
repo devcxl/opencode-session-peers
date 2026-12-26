@@ -1,25 +1,11 @@
 /**
  * The parked-parent rule (ADR-0002).
  *
- * A foreground `subagent` call parks the parent's turn in `Job.block`, with no
- * timeout: its inbox still admits a child's message, but nothing is delivered
- * until the tool returns, and the tool returns only when the child's run ends
- * (`docs/research/subagent-lifecycle.md` §3). A child that asks its parent in
- * that state waits for a decision that cannot come until it has stopped waiting
- * — the one deadlock the supervisor channel must not walk into.
- *
- * The evidence is the parent's own transcript: a `subagent` tool call that has
- * not returned. ADR-0002 expected such a call to name this child, and on
- * opencode 2.0.29 it does not: a running call carries no child id in its input
- * (a new spawn is never given one) and its progress metadata is empty for the
- * whole run (measured), so the child cannot be attributed to the call at all.
- * The running call is therefore read as the parking itself, which is what it is:
- * while any subagent call of the parent is running, that turn cannot drain its
- * inbox, and no ask addressed to it can be answered inside that time.
- *
- * Anything less than a running call is not proof, and an unprovable parent is
- * asked, not refused: a wrong refusal would take a decision away from a parent
- * that could still answer.
+ * A parent inside a running `subagent` call cannot drain its inbox until that
+ * call returns, so an ask to it would stall for the full timeout. The rule
+ * therefore reads any running `subagent` call in the parent's transcript as
+ * parked; an unprovable parent is still asked, not refused. Measurements and
+ * the decision are in ADR-0002 and `docs/research/parked-parent-signal.md`.
  */
 
 import type { SessionID, ToolCallRecord } from "./types.ts"

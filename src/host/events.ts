@@ -1,16 +1,11 @@
 /**
  * The host's event stream, and the live session index built from it.
  *
- * Events are live-only and scoped to the server process: an instance sees what
- * happens after it subscribes, never a replay, and only for turns this process
- * runs (`docs/research/opencode-multiprocess-topology.md` §5). Within the
- * process the stream is *not* filtered by location, so seeing an event is no
- * evidence that the session belongs to this instance's directory
- * (`docs/research/plugin-instance-scoping.md` §3).
- *
- * The index is therefore a cache, not a list of sessions: storage seeds it and
- * events correct it. A session nobody has mentioned stays unknown even though
- * it exists.
+ * Events are live-only and process-scoped, and within the process they are not
+ * filtered by location (`docs/research/opencode-multiprocess-topology.md` §5,
+ * `docs/research/plugin-instance-scoping.md` §3). The index is therefore a
+ * cache, not a list of sessions: storage seeds it and events correct it, so a
+ * session nobody has mentioned stays unknown even though it exists.
  */
 
 import type { Plugin } from "@opencode/plugin"

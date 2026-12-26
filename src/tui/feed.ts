@@ -1,20 +1,9 @@
 /**
- * What the dialog reads: one snapshot when the view opens, then the plugin's
- * own events keep it current, with a slow refresh as the floor under them
- * rather than a second mechanism. The snapshot is of the open session's scope;
- * a preview asks for another scope until the next read returns to the session.
- *
- * The order is what makes the snapshot trustworthy. Events replay nothing, so a
- * reader that subscribed after taking its snapshot could miss a change that
- * happened in between and show it forever. Here the subscription is installed
- * first and the first read happens after it, so the snapshot is at least as new
- * as the moment the subscription began; every event after that marks the state
- * stale, and a stale state takes one more read — if a read was already in
- * flight when the event arrived, its answer may predate the event, so exactly
- * one more read follows it.
- *
- * A failed read is a state, not silence: the view says the call failed and why,
- * rather than rendering an old roster as if it were current.
+ * What the dialog reads: one snapshot on open, plugin events on top, and a slow
+ * refresh floor underneath. The subscription is installed before the first read
+ * and an event during a read triggers exactly one more; a failed read is a
+ * state, not an old roster shown as current. See `docs/development-plan.md`,
+ * "TUI roster feed and dialog constraints".
  */
 
 import { createSignal } from "solid-js"
@@ -24,10 +13,8 @@ import { readRosterPayload } from "../rpc.ts"
 import type { RosterState } from "./view.ts"
 
 /**
- * How often the feed re-reads even when nothing has been announced. Events are
- * live-only and measured to arrive in milliseconds, but they can be missed — a
- * dropped event would otherwise freeze the view forever — so this is the floor
- * under them, at one request a minute, not the mechanism.
+ * Slow floor under the live events: events can be missed, and one request a
+ * minute keeps a missed event from freezing the view forever.
  */
 const REFRESH_MS = 60_000
 
@@ -98,7 +85,7 @@ export function createRosterFeed(
       })
   }
 
-  // Before the first read, never after: see the note at the top of this file.
+  // Before the first read, never after: see docs/development-plan.md, "TUI roster feed and dialog constraints".
   const stop = source.onChange(() => read())
 
   return {
