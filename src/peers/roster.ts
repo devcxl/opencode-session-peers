@@ -98,8 +98,9 @@ class LiveRoster implements Roster {
   /** The sessions this instance publishes, and what it last wrote for each. */
   private readonly served = new Map<SessionID, Peer>()
   /**
-   * The scope each session belongs to, when it is not the configured one. Seeded
-   * from the records a predecessor left behind, so a move survives a restart.
+   * The scope each session this instance has resolved belongs to, seeded from
+   * the records a predecessor left behind and updated by a move; a session
+   * with no entry yet reads its scope from storage.
    */
   private readonly scopes = new Map<SessionID, string>()
   private readonly listeners: (() => void)[] = []

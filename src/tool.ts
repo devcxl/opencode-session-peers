@@ -4,8 +4,8 @@
  * One tool with an action enum, registered directly for the model (ADR-0003).
  * The enum is part of the model-facing contract, so it lists only what this
  * build can do: an action that exists but answers "not implemented" is a lie
- * the model has no way to see through. Later tickets add their actions here,
- * one enum member and one case each.
+ * the model has no way to see through. Each action has one enum member here and
+ * one dispatch case below.
  */
 
 import { askAction } from "./actions/ask.ts"

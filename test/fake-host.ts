@@ -1,7 +1,7 @@
 /**
  * A fake opencode plugin context: the server-side host.
  *
- * `Plugin.Context` is a large, branded surface; the plugin reads nine of its
+ * `Plugin.Context` is a large, branded surface; the plugin reads ten of its
  * members. The fake implements exactly those, so a test can call `setup`, drive
  * the registered tool the way the host would, emit events into the subscription,
  * call a registered RPC the way the host would, and inspect the storage the

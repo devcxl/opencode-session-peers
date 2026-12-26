@@ -110,9 +110,9 @@ async function driveUnansweredAsk(
       `[answered=${String(call.metadata["answered"])} code=${String(call.metadata["code"])}]`,
   })
 
-  // The measurement the ticket asks for: the configured timeout, not the
-  // default. The host's own record of the call is the tightest one; the wall
-  // clock around the prompt is the fallback, and it includes the turn's start.
+  // The measurement is against the configured timeout, not the default. The
+  // host's own record of the call is the tightest one; the wall clock around
+  // the prompt is the fallback, and it includes the turn's start.
   const measured = inCallMs ?? wallClockMs
   const source = inCallMs === undefined ? "wall clock around the prompt" : "the host's own ran to completed"
   const tracked = measured >= plan.timeoutMs * ELAPSED_FLOOR && measured <= plan.timeoutMs + ELAPSED_CEILING_MS

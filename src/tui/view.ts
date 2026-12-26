@@ -6,7 +6,7 @@
  * host's table renderable and its colours, and `test/tui-view.test.ts` asserts
  * the cells themselves.
  *
- * The vocabulary is the ticket's: this is a read-only view of one scope, a peer
+ * The vocabulary follows `CONTEXT.md`: this is a read-only view of one scope, a peer
  * with no live status says `unknown` and why, and an empty view names which of
  * the three reasons it is.
  */
